@@ -12,57 +12,64 @@ static_assert(MOE_WARPS == 4 || MOE_WARPS == 8);
 namespace i2m {
 namespace {
 constexpr int H=2304, I=1152;
-// Count and pack in expert-major order without host synchronization.
-__global__ void count_routes(const int* ids,int p,int rank,int tp,int ne,int* counts) {
-    int e=blockIdx.x, lane=threadIdx.x; if(e>=ne) return;
-    int count=0; for(int i=lane;i<p;i+=128) count+=ids[i]==e*tp+rank;
-    __shared__ int part[128]; part[lane]=count; __syncthreads();
-    for(int n=64;n;n>>=1) { if(lane<n) part[lane]+=part[lane+n]; __syncthreads(); }
-    if(!lane) counts[e]=part[0];
+// Each chunk preserves route order; prefix converts chunk counts to absolute bases.
+__global__ void chunk_histogram(const int* ids,int p,int rank,int tp,int ne,int* counts) {
+    extern __shared__ int hist[];
+    for(int e=threadIdx.x;e<ne;e+=blockDim.x) hist[e]=0;
+    __syncthreads();
+    int i=blockIdx.x*256+threadIdx.x;
+    if(i<p) { int id=ids[i]; if(id>=0 && id%tp==rank && id/tp<ne) atomicAdd(hist+id/tp,1); }
+    __syncthreads();
+    for(int e=threadIdx.x;e<ne;e+=blockDim.x) counts[blockIdx.x*ne+e]=hist[e];
 }
-__global__ void prefix_routes(int ne,int* offsets,int* active,int* nactive) {
-    // One warp scans four 32-expert segments; all reads precede writes.
-    int lane=threadIdx.x, total=0, na=0;
-    for(int base=0;base<ne;base+=32) {
-        int e=base+lane, count=e<ne ? offsets[e] : 0;
-        int sum=count, flag=count!=0, n=flag;
-        for(int d=1;d<32;d*=2) {
-            int v=__shfl_up_sync(0xffffffff,sum,d);
-            int f=__shfl_up_sync(0xffffffff,n,d);
-            if(lane>=d) { sum+=v; n+=f; }
+__global__ void chunk_prefix(int ne,int chunks,MoeWorkspace w) {
+    // One thread per expert scans chunks; one thread then constructs the tile list.
+    int e=threadIdx.x;
+    for(;e<ne;e+=blockDim.x) { int sum=0; for(int c=0;c<chunks;c++) { int &v=w.chunk_counts[c*ne+e]; int n=v; v=sum; sum+=n; } w.expert_offsets[e]=sum; }
+    __syncthreads();
+    if(threadIdx.x==0) { int total=0,active=0,tiles=0;
+        for(int j=0;j<ne;j++) { int n=w.expert_offsets[j]; w.expert_offsets[j]=total;
+            if(n) w.active_experts[active++]=j;
+            for(int k=0;k<n;k+=32) { w.tile_expert[tiles]=j; w.tile_base[tiles]=total+k; w.tile_len[tiles++]=min(32,n-k); }
+            total+=n;
         }
-        if(e<ne) { offsets[e]=total+sum-count; if(flag) active[na+n-1]=e; }
-        total+=__shfl_sync(0xffffffff,sum,31);
-        na+=__shfl_sync(0xffffffff,n,31);
+        w.expert_offsets[ne]=total; *w.num_active=active; *w.num_tiles=tiles;
     }
-    if(!lane) { offsets[ne]=total; *nactive=na; }
 }
-__global__ void pack_routes(const int* ids,const float* weights,int p,int rank,int tp,int ne,MoeWorkspace w) {
-    int e=blockIdx.x, lane=threadIdx.x; if(e>=ne) return;
-    __shared__ int scan[128], base;
-    if(!lane) base=w.expert_offsets[e]; __syncthreads();
-    for(int chunk=0;chunk<p;chunk+=128) {
-        int i=chunk+lane, hit=i<p && ids[i]==e*tp+rank;
-        scan[lane]=hit; __syncthreads();
-        for(int d=1;d<128;d*=2) {
-            int prev=lane>=d ? scan[lane-d] : 0; __syncthreads();
-            scan[lane]+=prev; __syncthreads();
-        }
-        if(hit) { int o=base+scan[lane]-1; w.sorted_token_ids[o]=i/8; w.sorted_expert_ids[o]=e; w.sorted_weights[o]=weights[i]; }
-        __syncthreads(); if(!lane) base+=scan[127]; __syncthreads();
+__global__ void chunk_scatter(const int* ids,const float* weights,int p,int rank,int tp,int ne,MoeWorkspace w) {
+    extern __shared__ int hist[]; // eight warp histograms
+    int lane=threadIdx.x%32, warp=threadIdx.x/32;
+    for(int j=threadIdx.x;j<8*ne;j+=256) hist[j]=0;
+    __syncthreads();
+    int i=blockIdx.x*256+threadIdx.x, id=i<p?ids[i]:-1;
+    int e=(id>=0 && id%tp==rank && id/tp<ne)?id/tp:-1;
+    unsigned same=__match_any_sync(0xffffffffu,e);
+    if(e>=0 && lane==__ffs(same)-1) hist[warp*ne+e]=__popc(same);
+    __syncthreads();
+    if(e>=0) { int prior=0; for(int j=0;j<warp;j++) prior+=hist[j*ne+e];
+        int pos=w.expert_offsets[e]+w.chunk_counts[blockIdx.x*ne+e]+prior+__popc(same & ((1u<<lane)-1));
+        w.sorted_token_ids[pos]=i/8; w.sorted_expert_ids[pos]=e; w.sorted_weights[pos]=weights[i]; w.sorted_slot_ids[pos]=i;
     }
+}
+
+__global__ void route_masks(const int* ids,uint8_t* masks,int t,int rank,int tp,int ne) {
+    int token=blockIdx.x*blockDim.x+threadIdx.x;
+    if(token<t){unsigned mask=0;for(int k=0;k<8;++k){int id=ids[token*8+k];if(id>=0 && id%tp==rank && id/tp<ne) mask|=1u<<k;}masks[token]=uint8_t(mask);}
 }
 
 __global__ void route_pack_fused(const int* ids,const float* weights,int p,int rank,int tp,int ne,MoeWorkspace w) {
     __shared__ int counts[128], offsets[129], cursors[128];
+    __shared__ unsigned masks[128];
     int tid=threadIdx.x;
     if(tid<ne) counts[tid]=0;
+    if(tid<p/8) masks[tid]=0;
     __syncthreads();
     for(int i=tid;i<p;i+=256) {
         int id=ids[i];
-        if(id>=0 && id%tp==rank && id/tp<ne) atomicAdd(&counts[id/tp],1);
+        if(id>=0 && id%tp==rank && id/tp<ne) { atomicAdd(&counts[id/tp],1); atomicOr(&masks[i/8],1u<<(i%8)); }
     }
     __syncthreads();
+    if(tid<p/8) w.local_route_mask[tid]=uint8_t(masks[tid]);
     if(tid<32) {
         int total=0, na=0;
         for(int base=0;base<ne;base+=32) {
@@ -88,7 +95,7 @@ __global__ void route_pack_fused(const int* ids,const float* weights,int p,int r
         int id=ids[i];
         if(id>=0 && id%tp==rank && id/tp<ne) {
             int e=id/tp, o=atomicAdd(&cursors[e],1);
-            w.sorted_token_ids[o]=i/8; w.sorted_expert_ids[o]=e; w.sorted_weights[o]=weights[i];
+            w.sorted_token_ids[o]=i/8; w.sorted_expert_ids[o]=e; w.sorted_weights[o]=weights[i]; w.sorted_slot_ids[o]=i;
         }
     }
 }
@@ -185,9 +192,9 @@ __device__ __forceinline__ void load_tile_async(const __half* x, MoeWorkspace ws
     asm volatile("cp.async.commit_group;" ::: "memory");
 }
 
-template<bool FP4, bool FIRST, int NT>
+template<bool FP4, bool FIRST, int NT, bool DET=false>
 __device__ __forceinline__ void run_tile(const __half* x, MoeWeights w, MoeWorkspace ws,
-        int e, int mt, int base, int mb, __half* tile, const int* tid, const float* rw) {
+        int e, int mt, int base, int mb, __half* tile, const int* tid, const float* rw, const int* slots=nullptr) {
     constexpr int K=FIRST ? H : I;
     int lane=threadIdx.x%32, gid=lane/4, tg=lane%4;
     float acc[NT][4]={};
@@ -217,18 +224,23 @@ __device__ __forceinline__ void run_tile(const __half* x, MoeWeights w, MoeWorks
                     ws.activated[int64_t(base+t)*I+mt*8+gid]=__float2half_rn(fminf(65504.0f,fmaxf(-65504.0f,v)));
                 } else {
                     int row=mt*16+gid;
-                    atomicAdd(ws.accum+int64_t(tid[t])*H+row,acc[n][j]);
-                    atomicAdd(ws.accum+int64_t(tid[t])*H+row+8,acc[n][j+2]);
+                    if constexpr(DET) {
+                        ws.w2_slots[int64_t(slots[t])*H+row]=acc[n][j];
+                        ws.w2_slots[int64_t(slots[t])*H+row+8]=acc[n][j+2];
+                    } else {
+                        atomicAdd(ws.accum+int64_t(tid[t])*H+row,acc[n][j]);
+                        atomicAdd(ws.accum+int64_t(tid[t])*H+row+8,acc[n][j+2]);
+                    }
                 }
             }
         }
     }
 }
 
-template<bool FP4, bool FIRST>
+template<bool FP4, bool FIRST, bool DET=false>
 __global__ void grouped(const __half* x,MoeWeights w,MoeWorkspace ws) {
     __shared__ __align__(16) __half tile[2*MOE_DECODE_BM*136];
-    __shared__ int tid[MOE_DECODE_BM];
+    __shared__ int tid[MOE_DECODE_BM], slots[MOE_DECODE_BM];
     __shared__ float rw[MOE_DECODE_BM];
     if(blockIdx.y>=*ws.num_active) return;
     int e=ws.active_experts[blockIdx.y], mt=blockIdx.x*MOE_WARPS+threadIdx.x/32;
@@ -236,36 +248,30 @@ __global__ void grouped(const __half* x,MoeWeights w,MoeWorkspace ws) {
     if(start==end) return;
     for(int base=start;base<end;base+=MOE_DECODE_BM) {
         int mb=min(MOE_DECODE_BM,end-base);
-        if(threadIdx.x<mb) { tid[threadIdx.x]=ws.sorted_token_ids[base+threadIdx.x]; rw[threadIdx.x]=ws.sorted_weights[base+threadIdx.x]; }
+        if(threadIdx.x<mb) { tid[threadIdx.x]=ws.sorted_token_ids[base+threadIdx.x]; rw[threadIdx.x]=ws.sorted_weights[base+threadIdx.x]; if constexpr(DET) slots[threadIdx.x]=ws.sorted_slot_ids[base+threadIdx.x]; }
         __syncthreads();
         if constexpr(MOE_DECODE_BM == 32) {
-            if(mb>16) { run_tile<FP4,FIRST,4>(x,w,ws,e,mt,base,mb,tile,tid,rw); }
-            else if(mb>8) { run_tile<FP4,FIRST,2>(x,w,ws,e,mt,base,mb,tile,tid,rw); }
-            else { run_tile<FP4,FIRST,1>(x,w,ws,e,mt,base,mb,tile,tid,rw); }
-        } else if(mb>8) run_tile<FP4,FIRST,2>(x,w,ws,e,mt,base,mb,tile,tid,rw);
-        else run_tile<FP4,FIRST,1>(x,w,ws,e,mt,base,mb,tile,tid,rw);
+            if(mb>16) { run_tile<FP4,FIRST,4,DET>(x,w,ws,e,mt,base,mb,tile,tid,rw,slots); }
+            else if(mb>8) { run_tile<FP4,FIRST,2,DET>(x,w,ws,e,mt,base,mb,tile,tid,rw,slots); }
+            else { run_tile<FP4,FIRST,1,DET>(x,w,ws,e,mt,base,mb,tile,tid,rw,slots); }
+        } else if(mb>8) run_tile<FP4,FIRST,2,DET>(x,w,ws,e,mt,base,mb,tile,tid,rw,slots);
+        else run_tile<FP4,FIRST,1,DET>(x,w,ws,e,mt,base,mb,tile,tid,rw,slots);
         __syncthreads();
     }
 }
-template<bool FP4, bool FIRST>
+template<bool FP4, bool FIRST, bool DET=false>
 __global__ void grouped_prefill(const __half* x,MoeWeights w,MoeWorkspace ws) {
-    __shared__ __align__(16) __half tile[2*64*136];
-    __shared__ int tid[64];
-    __shared__ float rw[64];
-    if(blockIdx.y>=*ws.num_active) return;
-    int e=ws.active_experts[blockIdx.y], mt=blockIdx.x*MOE_WARPS+threadIdx.x/32;
-    int start=ws.expert_offsets[e], end=ws.expert_offsets[e+1];
-    if(start==end) return;
-    for(int base=start;base<end;base+=64) {
-        int mb=min(64,end-base);
-        if(threadIdx.x<mb) { tid[threadIdx.x]=ws.sorted_token_ids[base+threadIdx.x]; rw[threadIdx.x]=ws.sorted_weights[base+threadIdx.x]; }
-        __syncthreads();
-        if(mb>32) run_tile<FP4,FIRST,8>(x,w,ws,e,mt,base,mb,tile,tid,rw);
-        else if(mb>16) run_tile<FP4,FIRST,4>(x,w,ws,e,mt,base,mb,tile,tid,rw);
-        else if(mb>8) run_tile<FP4,FIRST,2>(x,w,ws,e,mt,base,mb,tile,tid,rw);
-        else run_tile<FP4,FIRST,1>(x,w,ws,e,mt,base,mb,tile,tid,rw);
-        __syncthreads();
-    }
+    __shared__ __align__(16) __half tile[2*32*136];
+    __shared__ int tid[32], slots[32];
+    __shared__ float rw[32];
+    if(blockIdx.y>=*ws.num_tiles) return;
+    int e=ws.tile_expert[blockIdx.y], base=ws.tile_base[blockIdx.y], mb=ws.tile_len[blockIdx.y];
+    int mt=blockIdx.x*MOE_WARPS+threadIdx.x/32;
+    if(threadIdx.x<mb) { tid[threadIdx.x]=ws.sorted_token_ids[base+threadIdx.x]; rw[threadIdx.x]=ws.sorted_weights[base+threadIdx.x]; if constexpr(DET) slots[threadIdx.x]=ws.sorted_slot_ids[base+threadIdx.x]; }
+    __syncthreads();
+    if(mb>16) run_tile<FP4,FIRST,4,DET>(x,w,ws,e,mt,base,mb,tile,tid,rw,slots);
+    else if(mb>8) run_tile<FP4,FIRST,2,DET>(x,w,ws,e,mt,base,mb,tile,tid,rw,slots);
+    else run_tile<FP4,FIRST,1,DET>(x,w,ws,e,mt,base,mb,tile,tid,rw,slots);
 }
 __global__ void cast_input(const __nv_bfloat16* x, __half* out, int n) {
     int i=(blockIdx.x*blockDim.x+threadIdx.x)*8;
@@ -290,29 +296,35 @@ __global__ void cast_out(float* a,__nv_bfloat16* out,int64_t n) {
 }
 
 }
-void launch_moe(const __nv_bfloat16* x,const int* ids,const float* rw,__nv_bfloat16* out,int t,int rank,int tp,int ne,const MoeWeights& w,const MoeWorkspace& ws,cudaStream_t stream,bool skip_cast_out) {
+void launch_moe(const __nv_bfloat16* x,const int* ids,const float* rw,__nv_bfloat16* out,int t,int rank,int tp,int ne,const MoeWeights& w,const MoeWorkspace& ws,cudaStream_t stream,bool skip_cast_out,bool det_w2) {
     if(t<=0 || ne<=0) return;
     int p=t*8;
     if(p<=1024 && ne<=128) route_pack_fused<<<1,256,0,stream>>>(ids,rw,p,rank,tp,ne,ws);
     else {
-        count_routes<<<ne,128,0,stream>>>(ids,p,rank,tp,ne,ws.expert_offsets);
-        prefix_routes<<<1,32,0,stream>>>(ne,ws.expert_offsets,ws.active_experts,ws.num_active);
-        pack_routes<<<ne,128,0,stream>>>(ids,rw,p,rank,tp,ne,ws);
+        int chunks=(p+255)/256;
+        chunk_histogram<<<chunks,256,ne*sizeof(int),stream>>>(ids,p,rank,tp,ne,ws.chunk_counts);
+        chunk_prefix<<<1,1024,0,stream>>>(ne,chunks,ws);
+        chunk_scatter<<<chunks,256,8*ne*sizeof(int),stream>>>(ids,rw,p,rank,tp,ne,ws);
+        if(det_w2) route_masks<<<(t+255)/256,256,0,stream>>>(ids,ws.local_route_mask,t,rank,tp,ne);
     }
     cast_input<<<(size_t(t)*H/8+255)/256,256,0,stream>>>(x,ws.x_fp16,t*H);
     if(t>128 && w.nvfp4) {
-        grouped_prefill<true,true><<<dim3(144/MOE_WARPS,ne),32*MOE_WARPS,0,stream>>>(ws.x_fp16,w,ws);
-        grouped_prefill<true,false><<<dim3(144/MOE_WARPS,ne),32*MOE_WARPS,0,stream>>>(ws.x_fp16,w,ws);
+        grouped_prefill<true,true><<<dim3(144/MOE_WARPS,(p+31)/32+ne),32*MOE_WARPS,0,stream>>>(ws.x_fp16,w,ws);
+        if(det_w2) grouped_prefill<true,false,true><<<dim3(144/MOE_WARPS,(p+31)/32+ne),32*MOE_WARPS,0,stream>>>(ws.x_fp16,w,ws);
+        else grouped_prefill<true,false><<<dim3(144/MOE_WARPS,(p+31)/32+ne),32*MOE_WARPS,0,stream>>>(ws.x_fp16,w,ws);
     } else if(t>128) {
-        grouped_prefill<false,true><<<dim3(144/MOE_WARPS,ne),32*MOE_WARPS,0,stream>>>(ws.x_fp16,w,ws);
-        grouped_prefill<false,false><<<dim3(144/MOE_WARPS,ne),32*MOE_WARPS,0,stream>>>(ws.x_fp16,w,ws);
+        grouped_prefill<false,true><<<dim3(144/MOE_WARPS,(p+31)/32+ne),32*MOE_WARPS,0,stream>>>(ws.x_fp16,w,ws);
+        if(det_w2) grouped_prefill<false,false,true><<<dim3(144/MOE_WARPS,(p+31)/32+ne),32*MOE_WARPS,0,stream>>>(ws.x_fp16,w,ws);
+        else grouped_prefill<false,false><<<dim3(144/MOE_WARPS,(p+31)/32+ne),32*MOE_WARPS,0,stream>>>(ws.x_fp16,w,ws);
     } else if(w.nvfp4) {
         grouped<true,true><<<dim3(144/MOE_WARPS,ne),32*MOE_WARPS,0,stream>>>(ws.x_fp16,w,ws);
-        grouped<true,false><<<dim3(144/MOE_WARPS,ne),32*MOE_WARPS,0,stream>>>(ws.x_fp16,w,ws);
+        if(det_w2 && ne<=128) grouped<true,false,true><<<dim3(144/MOE_WARPS,ne),32*MOE_WARPS,0,stream>>>(ws.x_fp16,w,ws);
+        else grouped<true,false><<<dim3(144/MOE_WARPS,ne),32*MOE_WARPS,0,stream>>>(ws.x_fp16,w,ws);
     } else {
         grouped<false,true><<<dim3(144/MOE_WARPS,ne),32*MOE_WARPS,0,stream>>>(ws.x_fp16,w,ws);
-        grouped<false,false><<<dim3(144/MOE_WARPS,ne),32*MOE_WARPS,0,stream>>>(ws.x_fp16,w,ws);
+        if(det_w2 && ne<=128) grouped<false,false,true><<<dim3(144/MOE_WARPS,ne),32*MOE_WARPS,0,stream>>>(ws.x_fp16,w,ws);
+        else grouped<false,false><<<dim3(144/MOE_WARPS,ne),32*MOE_WARPS,0,stream>>>(ws.x_fp16,w,ws);
     }
-    if (!skip_cast_out) cast_out<<<(size_t(t)*H/4+255)/256,256,0,stream>>>(ws.accum,out,int64_t(t)*H);
+    if (!skip_cast_out && !det_w2) cast_out<<<(size_t(t)*H/4+255)/256,256,0,stream>>>(ws.accum,out,int64_t(t)*H);
 }
 }

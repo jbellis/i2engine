@@ -33,9 +33,11 @@ __device__ __forceinline__ __half2 fp4x2_to_half2(uint8_t packed) {
         : "h"(in16));
     return *reinterpret_cast<__half2*>(&out);
 #else
-    float lo = e2m1_nibble_to_f32_sw(packed & 0xFu);
-    float hi = e2m1_nibble_to_f32_sw((packed >> 4) & 0xFu);
-    return __floats2half2_rn(lo, hi);
+    uint32_t p = packed;
+    uint32_t raw = ((p & 0x08u) << 12) | ((p & 0x07u) << 9) |
+                   ((p & 0x80u) << 24) | ((p & 0x70u) << 21);
+    const uint32_t scale = 0x74007400u;
+    return __hmul2(*reinterpret_cast<const __half2*>(&raw), *reinterpret_cast<const __half2*>(&scale));
 #endif
 }
 
@@ -82,8 +84,16 @@ __device__ __forceinline__ __half2 fp8x2_e4m3_to_half2(uint16_t packed2) {
     asm volatile("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(out) : "h"(packed2));
     return *reinterpret_cast<__half2*>(&out);
 #else
-    return __floats2half2_rn(fp8_e4m3_to_f32(static_cast<uint8_t>(packed2 & 0xFFu)),
-                             fp8_e4m3_to_f32(static_cast<uint8_t>(packed2 >> 8)));
+    uint32_t p = packed2;
+    uint32_t raw = ((p & 0x0080u) << 8) | ((p & 0x007fu) << 7) |
+                   ((p & 0x8000u) << 16) | ((p & 0x7f00u) << 15);
+    const uint32_t scale = 0x5c005c00u;
+    __half2 result = __hmul2(*reinterpret_cast<const __half2*>(&raw), *reinterpret_cast<const __half2*>(&scale));
+    // E4M3FN reserves both 0x7f and 0xff for NaNs.
+    uint32_t bits = *reinterpret_cast<uint32_t*>(&result);
+    if ((p & 0x7fu) == 0x7fu) bits = (bits & 0xffff0000u) | 0x7fffu;
+    if ((p & 0x7f00u) == 0x7f00u) bits = (bits & 0x0000ffffu) | 0x7fff0000u;
+    return *reinterpret_cast<__half2*>(&bits);
 #endif
 }
 

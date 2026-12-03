@@ -53,7 +53,8 @@ int main(int argc, char** argv) {
     std::string suite_name = "short";
     std::string mode = "tp2"; // single | dp2 | tp2
     std::string dump_out;
-    int dev0 = 0, dev1 = 1;
+    int dev0 = 0, dev1 = 1, dev2 = 2, dev3 = 0;
+    int het_split = 7, pair2_tree_size = 0;
     int max_tokens = 512;
     int top_l = 64;
     int tree_size = 8;
@@ -64,6 +65,9 @@ int main(int argc, char** argv) {
     int iters = 3;
     int num_prompts = 8;
     bool use_dspark = true;
+    bool det_w2 = true;
+    bool precomp_bank = true;
+    bool fuse_wo_sconv = false;
     bool also_long0_check = false;
     bool profile = false;
 
@@ -79,6 +83,10 @@ int main(int argc, char** argv) {
         else if (a == "--mode") mode = next();
         else if (a == "--dev0") dev0 = std::stoi(next());
         else if (a == "--dev1") dev1 = std::stoi(next());
+        else if (a == "--dev2") dev2 = std::stoi(next());
+        else if (a == "--dev3") dev3 = std::stoi(next());
+        else if (a == "--het-split") het_split = std::stoi(next());
+        else if (a == "--pair2-tree-size") pair2_tree_size = std::stoi(next());
         else if (a == "--max-tokens") max_tokens = std::stoi(next());
         else if (a == "--top-l") top_l = std::stoi(next());
         else if (a == "--tree-size") tree_size = std::stoi(next());
@@ -88,6 +96,9 @@ int main(int argc, char** argv) {
         else if (a == "--warmup") warmup = std::stoi(next());
         else if (a == "--iters") iters = std::stoi(next());
         else if (a == "--num-prompts") num_prompts = std::stoi(next());
+        else if (a == "--fuse-wo-sconv") { auto v=next(); if(v!="0" && v!="1") throw std::runtime_error("--fuse-wo-sconv expects 0 or 1"); fuse_wo_sconv=(v=="1"); }
+        else if (a == "--precomp-bank") { auto v=next(); if(v!="0" && v!="1") throw std::runtime_error("--precomp-bank expects 0 or 1"); precomp_bank=(v=="1"); }
+        else if (a == "--det-w2") { auto v=next(); if(v!="0" && v!="1") throw std::runtime_error("--det-w2 expects 0 or 1"); det_w2=(v=="1"); }
         else if (a == "--dspark") use_dspark = (std::stoi(next()) != 0);
         else if (a == "--dump-out") dump_out = next();
         else if (a == "--also-long0") also_long0_check = true;
@@ -108,14 +119,24 @@ int main(int argc, char** argv) {
         active_prompts.resize(num_prompts);
     }
 
+    if (mode == "het4" && (het_split <= 0 || het_split >= static_cast<int>(active_prompts.size()) ||
+        (pair2_tree_size != 0 && (pair2_tree_size < 1 || pair2_tree_size > 16)) ||
+        dev0 == dev1 || dev0 == dev2 || dev0 == dev3 || dev1 == dev2 || dev1 == dev3 || dev2 == dev3)) {
+        std::cerr << "Invalid het4 split, tree size, or duplicate device\n"; return 2;
+    }
+    if (!pair2_tree_size) pair2_tree_size = active_prompts.size() - het_split <= 4 ? 16 : 8;
+
     int max_seq_len = (suite_name == "long" || also_long0_check) ? 6144 : 2048;
     int max_tok = (suite_name == "long" || also_long0_check) ? 4608 : 2048;
     int max_b = (mode == "dp2") ? std::max(1, num_prompts / 2) : num_prompts;
 
     double t_load0 = i2m::now_ms();
-    i2m::DualGpuComm comm;
-    i2m::Inkling2Worker w0, w1;
-    w0.markov_top_l = w1.markov_top_l = top_l;
+    i2m::DualGpuComm comm, comm23;
+    i2m::Inkling2Worker w0, w1, w2, w3;
+    w0.markov_top_l = w1.markov_top_l = w2.markov_top_l = w3.markov_top_l = top_l;
+    w0.det_w2 = w1.det_w2 = w2.det_w2 = w3.det_w2 = det_w2;
+    w0.precomp_bank = w1.precomp_bank = w2.precomp_bank = w3.precomp_bank = precomp_bank;
+    w0.fuse_wo_sconv = w1.fuse_wo_sconv = w2.fuse_wo_sconv = w3.fuse_wo_sconv = fuse_wo_sconv;
 
     if (mode == "single") {
         w0.init(model_dir, dev0, 1, 0, nullptr, max_b, max_seq_len, max_tok);
@@ -130,6 +151,18 @@ int main(int argc, char** argv) {
         std::thread t1([&]() { w1.init(model_dir, dev1, 2, 1, &comm, max_b, max_seq_len, max_tok); });
         w0.init(model_dir, dev0, 2, 0, &comm, max_b, max_seq_len, max_tok);
         t1.join();
+    } else if (mode == "het4") {
+        const int b2 = static_cast<int>(active_prompts.size()) - het_split;
+        const int tok2 = suite_name == "long" ? 4608 : 2048;
+        const int seq2 = suite_name == "long" ? 6144 : 2048;
+        comm.init(dev0, dev1, static_cast<size_t>(max_tok) * 2304 * sizeof(__nv_bfloat16));
+        comm23.init(dev2, dev3, static_cast<size_t>(tok2) * 2304 * sizeof(__nv_bfloat16));
+        std::fprintf(stderr, "het4 comm: pair1 p2p=%d pair2 p2p=%d\n", comm.p2p_enabled, comm23.p2p_enabled);
+        std::thread t1([&]() { w1.init(model_dir, dev1, 2, 1, &comm, het_split, max_seq_len, max_tok); });
+        std::thread t2([&]() { w2.init(model_dir, dev2, 2, 0, &comm23, b2, seq2, tok2); });
+        std::thread t3([&]() { w3.init(model_dir, dev3, 2, 1, &comm23, b2, seq2, tok2); });
+        w0.init(model_dir, dev0, 2, 0, &comm, het_split, max_seq_len, max_tok);
+        t1.join(); t2.join(); t3.join();
     } else {
         std::cerr << "Invalid mode: " << mode << "\n";
         return 2;
@@ -141,6 +174,7 @@ int main(int argc, char** argv) {
     auto run_once = [&](const std::vector<i2m::BenchPrompt>& ps, int ntok) -> i2m::GenMetrics {
         if (mode == "single") return w0.generate_batch(ps, ntok, use_dspark, tree_size, tail_tree_size, tree_tau, tree_urgency);
         if (mode == "dp2") return i2m::generate_batch_dp2(w0, w1, ps, ntok, use_dspark, tree_size, tail_tree_size, tree_tau, tree_urgency);
+        if (mode == "het4") return i2m::generate_batch_het4(w0, w1, w2, w3, ps, het_split, ntok, use_dspark, tree_size, pair2_tree_size, tail_tree_size, tree_tau, tree_urgency);
         return i2m::generate_batch_tp2(w0, w1, ps, ntok, use_dspark, tree_size, tail_tree_size, tree_tau, tree_urgency);
     };
 
@@ -222,9 +256,9 @@ int main(int argc, char** argv) {
     if (!dump_out.empty()) {
         if (also_long0_check && suite_name == "short" && !suite.long_ctx.empty()) {
             std::vector<i2m::BenchPrompt> l0 = {suite.long_ctx[0]};
-            i2m::GenMetrics lm = (mode == "dp2")
+            i2m::GenMetrics lm = (mode == "dp2" || mode == "single")
                 ? w0.generate_batch(l0, 64, use_dspark, tree_size, tail_tree_size, tree_tau, tree_urgency)
-                : run_once(l0, 64);
+                : i2m::generate_batch_tp2(w0, w1, l0, 64, use_dspark, tree_size, tail_tree_size, tree_tau, tree_urgency);
             write_outputs_json(dump_out, active_prompts, last_gm, &l0, &lm);
         } else {
             write_outputs_json(dump_out, active_prompts, last_gm);
@@ -233,6 +267,7 @@ int main(int argc, char** argv) {
 
     w0.destroy();
     if (mode != "single") w1.destroy();
-    if (mode == "tp2") comm.destroy();
+    if (mode == "het4") { w2.destroy(); w3.destroy(); comm23.destroy(); }
+    if (mode == "tp2" || mode == "het4") comm.destroy();
     return 0;
 }

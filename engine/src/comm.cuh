@@ -70,9 +70,9 @@ struct DualGpuComm {
                     void* h_buf = nullptr;
                     void* h_flg = nullptr;
                     void* h_sca = nullptr;
-                    CUDA_CHECK(cudaHostAlloc(&h_buf, max_bytes, cudaHostAllocMapped));
-                    CUDA_CHECK(cudaHostAlloc(&h_flg, kMaxChunks * sizeof(uint32_t), cudaHostAllocMapped));
-                    CUDA_CHECK(cudaHostAlloc(&h_sca, 4096 * sizeof(uint64_t), cudaHostAllocMapped));
+                    CUDA_CHECK(cudaHostAlloc(&h_buf, max_bytes, cudaHostAllocMapped | cudaHostAllocPortable));
+                    CUDA_CHECK(cudaHostAlloc(&h_flg, kMaxChunks * sizeof(uint32_t), cudaHostAllocMapped | cudaHostAllocPortable));
+                    CUDA_CHECK(cudaHostAlloc(&h_sca, 4096 * sizeof(uint64_t), cudaHostAllocMapped | cudaHostAllocPortable));
                     std::memset(h_flg, 0, kMaxChunks * sizeof(uint32_t));
                     recv_buf[r][s] = reinterpret_cast<__nv_bfloat16*>(h_buf);
                     recv_flags[r][s] = reinterpret_cast<uint32_t*>(h_flg);
@@ -115,6 +115,9 @@ void launch_allreduce_bf16_2gpu(
     cudaStream_t stream);
 
 // Cast and zero FP32 MoE accumulators before BF16 all-reduce.
+void launch_allreduce_wo_sconv_2gpu(const DualGpuComm&,int,const __nv_bfloat16*,const __nv_bfloat16*,__nv_bfloat16*,const int32_t*,const int32_t*,const int32_t*,const int16_t*,__nv_bfloat16*,int,int,cudaStream_t);
+void launch_reduce_w2_slots_to_bf16(const float*,const uint8_t*,__nv_bfloat16*,int,cudaStream_t);
+void launch_allreduce_w2_slots_to_bf16_2gpu(const DualGpuComm&,int,const float*,const uint8_t*,__nv_bfloat16*,int,cudaStream_t);
 void launch_allreduce_f32_zero_to_bf16_2gpu(const DualGpuComm&, int, float*, __nv_bfloat16*, int, cudaStream_t);
 
 // Exchanges per-token (max_val_f32, argmax_id_i32) packed into uint64 across 2 GPUs

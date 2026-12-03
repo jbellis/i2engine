@@ -317,6 +317,193 @@ __global__ void attention_tensor(AttentionParams p, int splits, float* tmp, bool
     }
 }
 
+// Wide prefill tile: 32 tokens, three query heads and 32 keys per iteration.
+__global__ void attention_prefill(AttentionParams p, int splits, float* tmp, bool draft) {
+    __shared__ __align__(16) __nv_bfloat16 sq[96][136], sk[32][136], sv[32][136];
+    __shared__ __align__(16) __nv_bfloat16 sr[96][16], srp[64][16];
+    extern __shared__ float rel_dynamic[];
+    auto rel = reinterpret_cast<float (*)[64]>(rel_dynamic);
+    auto srp_tree = srp;
+    auto rel_tree = reinterpret_cast<float (*)[8]>(rel_dynamic);
+    int b = blockIdx.y / p.local_kv_heads, kvh = blockIdx.y % p.local_kv_heads;
+    int qstart = blockIdx.x * 32, qlen = p.cu_seqlens_q[b+1] - p.cu_seqlens_q[b];
+    if (qstart >= qlen) return;
+    int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, gid = lane / 4, tg = lane % 4;
+    int split = blockIdx.z;
+    bool tree = !draft && p.tree_mask != nullptr;
+    int blk_first = p.is_local ? max(0, p.start_pos[b] + (draft ? -1024 : (tree ? 0 : qstart) - 1023)) : 0;
+    int blk_last = draft ? p.start_pos[b] + 7 : p.start_pos[b] + (tree ? qlen : min(qstart + 32, qlen)) - 1;
+    int count = blk_last - blk_first + 1;
+    int begin = blk_first + int(int64_t(count) * split / splits);
+    int end = blk_first + int(int64_t(count) * (split + 1) / splits);
+    for (int i = tid; i < 96 * 16; i += 192) {
+        int row = i / 16, col = i % 16, qi = qstart + row / 3;
+        uint4 v = make_uint4(0,0,0,0);
+        if (row < 96 && qi < qlen) {
+            int t = p.cu_seqlens_q[b] + qi, h = kvh * 3 + row % 3;
+            v = *reinterpret_cast<const uint4*>(p.q + (int64_t(t)*p.local_q_heads+h)*128 + col*8);
+        }
+        *reinterpret_cast<uint4*>(&sq[row][col*8]) = v;
+    }
+    if (!draft) for (int i = tid; i < 96 * 2; i += 192) {
+        int row = i / 2, qi = qstart + row / 3;
+        uint4 v = make_uint4(0,0,0,0);
+        if (row < 96 && qi < qlen) {
+            int t = p.cu_seqlens_q[b] + qi, h = kvh*3 + row%3;
+            v = *reinterpret_cast<const uint4*>(p.r + (int64_t(t)*p.local_q_heads+h)*16 + (i%2)*8);
+        }
+        *reinterpret_cast<uint4*>(&sr[row][(i%2)*8]) = v;
+    }
+    if (tree) for (int i = tid; i < 8 * 2; i += 192) {
+        *reinterpret_cast<uint4*>(&srp_tree[i / 2][(i % 2) * 8]) =
+            *reinterpret_cast<const uint4*>(p.rel_proj + (i / 2) * 16 + (i % 2) * 8);
+    }
+    __syncthreads();
+    if (tree) relative_mma(sr, srp_tree, &rel_tree[0][0], 8);
+    __syncthreads();
+    float o[16][4] = {};
+    float m[2] = {-CUDART_INF_F, -CUDART_INF_F}, l[2] = {0,0};
+    int rows[2] = {warp*16+gid, warp*16+gid+8};
+    constexpr float scale = 0.08838834764831845f * 1.4426950408889634f;
+    constexpr float log2e = 1.4426950408889634f;
+    for (int base = begin; base < end; base += 32) {
+        int nk = min(32, end-base), dlo = p.start_pos[b] + (tree ? 0 : qstart) - (base+31);
+        for (int i = tid; i < 32*16; i += 192) {
+            int kr = i/16, col = i%16;
+            uint4 k = make_uint4(0,0,0,0), v = k;
+            if (kr < nk) {
+                int pos = base+kr, ci = p.is_ring ? pos % p.kv_stride : pos;
+                int64_t off = ((int64_t(p.seq_ids[b])*p.kv_stride+ci)*p.local_kv_heads+kvh)*128+col*8;
+                k = *reinterpret_cast<const uint4*>(p.k_cache+off);
+                v = *reinterpret_cast<const uint4*>(p.v_cache+off);
+            }
+            *reinterpret_cast<uint4*>(&sk[kr][col*8]) = k;
+            *reinterpret_cast<uint4*>(&sv[kr][col*8]) = v;
+        }
+        if (!draft && dlo < 1024 && dlo+62 >= 0) for (int i = tid; i < 64*2; i += 192) {
+            int dr = i/2, dist = dlo+dr;
+            uint4 v = make_uint4(0,0,0,0);
+            if (dr < 63 && dist >= 0 && dist < 1024) v = *reinterpret_cast<const uint4*>(p.rel_proj+dist*16+(i%2)*8);
+            *reinterpret_cast<uint4*>(&srp[dr][(i%2)*8]) = v;
+        }
+        __syncthreads();
+        if (!draft && dlo < 1024 && dlo+62 >= 0) relative_mma(sr, srp, &rel[0][0], 64);
+        __syncthreads();
+        float s[4][4] = {};
+        #pragma unroll
+        for (int d=0; d<128; d+=16) {
+            uint32_t a0=*reinterpret_cast<uint32_t*>(&sq[rows[0]][d+tg*2]);
+            uint32_t a1=*reinterpret_cast<uint32_t*>(&sq[rows[1]][d+tg*2]);
+            uint32_t a2=*reinterpret_cast<uint32_t*>(&sq[rows[0]][d+tg*2+8]);
+            uint32_t a3=*reinterpret_cast<uint32_t*>(&sq[rows[1]][d+tg*2+8]);
+            #pragma unroll
+            for (int half=0; half<4; ++half) {
+                uint32_t b0=*reinterpret_cast<uint32_t*>(&sk[gid+half*8][d+tg*2]);
+                uint32_t b1=*reinterpret_cast<uint32_t*>(&sk[gid+half*8][d+tg*2+8]);
+                mma_bf16_m16n8k16(s[half][0],s[half][1],s[half][2],s[half][3],a0,a1,a2,a3,b0,b1,s[half][0],s[half][1],s[half][2],s[half][3]);
+            }
+        }
+        #pragma unroll
+        for (int row=0; row<2; ++row) {
+            int qr=rows[row], qi=qstart+qr/3;
+            int depth = tree && qi < qlen ? p.tree_depth[p.cu_seqlens_q[b] + qi] : qi;
+            uint32_t mask = tree && qi < qlen ? p.tree_mask[p.cu_seqlens_q[b] + qi] : 0;
+            int pos=p.start_pos[b]+depth;
+            int first=p.is_local ? max(0,draft ? p.start_pos[b]-1024 : pos-1023) : 0;
+            int last=draft ? p.start_pos[b]+7 : pos;
+            #pragma unroll
+            for (int half=0; half<4; ++half) {
+                #pragma unroll
+                for (int j=0;j<2;++j) {
+                    int kk=half*8+tg*2+j, key=base+kk, index=row*2+j;
+                    float score=-CUDART_INF_F;
+                    int kj = key - p.start_pos[b];
+                    bool key_valid = tree ? (kj < 0 ? key >= first :
+                        (kj < qlen && ((mask >> kj) & 1u))) : (key >= first && key <= last);
+                    if (qr<96 && qi<qlen && kk<nk && key_valid) {
+                        score=s[half][index]*scale;
+                        int dist=tree && kj >= 0 ? depth - p.tree_depth[p.cu_seqlens_q[b] + kj] : pos-key;
+                        if (!draft && dist>=0 && dist<1024) {
+                            float bias = tree && kj >= 0 ? rel_tree[qr][dist] : rel[qr][dist-dlo];
+                            score += bias*log2e;
+                        }
+                    }
+                    s[half][index]=score;
+                }
+            }
+        }
+        float prob[2][8];
+        #pragma unroll
+        for (int row=0;row<2;++row) {
+            int ix=row*2;
+            float rm=-CUDART_INF_F;
+            for(int j=0;j<8;++j) rm=fmaxf(rm,s[j/2][ix+j%2]);
+            rm=fmaxf(rm,__shfl_xor_sync(FULL,rm,1)); rm=fmaxf(rm,__shfl_xor_sync(FULL,rm,2));
+            float ps=0;
+            bool has_val = (rm > -1e30f);
+            float nm = has_val ? fmaxf(m[row],rm) : m[row];
+            if (has_val) {
+                float alpha=l[row]>0 ? exp2f(m[row]-nm) : 0.0f;
+                l[row]*=alpha;
+                #pragma unroll
+                for (int dt=0;dt<16;++dt) { o[dt][ix]*=alpha; o[dt][ix+1]*=alpha; }
+                #pragma unroll
+                for (int j=0;j<8;++j) { prob[row][j]=exp2f(s[j/2][ix+j%2]-nm); ps+=prob[row][j]; }
+            } else {
+                #pragma unroll
+                for (int j=0;j<8;++j) prob[row][j]=0;
+            }
+            ps+=__shfl_xor_sync(FULL,ps,1); ps+=__shfl_xor_sync(FULL,ps,2);
+            if (has_val) { l[row]+=ps; m[row]=nm; }
+        }
+        uint32_t a0=pack_probs(prob[0][0],prob[0][1]);
+        uint32_t a1=pack_probs(prob[1][0],prob[1][1]);
+        uint32_t a2=pack_probs(prob[0][2],prob[0][3]);
+        uint32_t a3=pack_probs(prob[1][2],prob[1][3]);
+        #pragma unroll
+        for (int dt=0;dt<16;++dt) {
+            int col=dt*8+gid;
+            uint32_t b0=unsigned(__bfloat16_as_ushort(sv[tg*2][col])) | (unsigned(__bfloat16_as_ushort(sv[tg*2+1][col]))<<16);
+            uint32_t b1=unsigned(__bfloat16_as_ushort(sv[tg*2+8][col])) | (unsigned(__bfloat16_as_ushort(sv[tg*2+9][col]))<<16);
+            mma_bf16_m16n8k16(o[dt][0],o[dt][1],o[dt][2],o[dt][3],a0,a1,a2,a3,b0,b1,o[dt][0],o[dt][1],o[dt][2],o[dt][3]);
+            a0=pack_probs(prob[0][4],prob[0][5]); a1=pack_probs(prob[1][4],prob[1][5]);
+            a2=pack_probs(prob[0][6],prob[0][7]); a3=pack_probs(prob[1][6],prob[1][7]);
+            b0=unsigned(__bfloat16_as_ushort(sv[tg*2+16][col])) | (unsigned(__bfloat16_as_ushort(sv[tg*2+17][col]))<<16);
+            b1=unsigned(__bfloat16_as_ushort(sv[tg*2+24][col])) | (unsigned(__bfloat16_as_ushort(sv[tg*2+25][col]))<<16);
+            mma_bf16_m16n8k16(o[dt][0],o[dt][1],o[dt][2],o[dt][3],a0,a1,a2,a3,b0,b1,o[dt][0],o[dt][1],o[dt][2],o[dt][3]);
+            a0=pack_probs(prob[0][0],prob[0][1]); a1=pack_probs(prob[1][0],prob[1][1]);
+            a2=pack_probs(prob[0][2],prob[0][3]); a3=pack_probs(prob[1][2],prob[1][3]);
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int row=0;row<2;++row) {
+        int qr=rows[row], qi=qstart+qr/3;
+        if (qr>=96 || qi>=qlen) continue;
+        int t=p.cu_seqlens_q[b]+qi, h=kvh*3+qr%3;
+        float mn=m[row]>-1e30f ? m[row]*0.6931471805599453f : -CUDART_INF_F;
+        int64_t off=((int64_t(t)*p.local_q_heads+h)*splits+split)*STRIDE;
+        if (splits>1 && tg==0) { tmp[off+128]=mn; tmp[off+129]=l[row]; }
+        float factor=0;
+        if (splits==1 && l[row]>0) {
+            factor=1.0f/l[row];
+            if (!draft) factor*=1.0f/(1.0f+expf(__bfloat162float(p.sink[int64_t(t)*p.local_q_heads+h])-mn-logf(l[row])));
+        }
+        #pragma unroll
+        for (int dt=0;dt<16;++dt) {
+            int d=dt*8+tg*2;
+            float x=o[dt][row*2], y=o[dt][row*2+1];
+            if (splits>1) *reinterpret_cast<float2*>(tmp+off+d)=make_float2(x,y);
+            else {
+                int64_t idx=(int64_t(t)*p.local_q_heads+h)*128+d;
+                x*=factor; y*=factor;
+                if (!draft) { x*=1.0f/(1.0f+expf(-__bfloat162float(p.gate[idx]))); y*=1.0f/(1.0f+expf(-__bfloat162float(p.gate[idx+1]))); }
+                *reinterpret_cast<__nv_bfloat162*>(p.out+idx)=__floats2bfloat162_rn(x,y);
+            }
+        }
+    }
+}
+
 __global__ void attention_merge(AttentionParams p, int splits, const float* tmp, bool draft) {
     int b=blockIdx.x, qi=blockIdx.y, h=blockIdx.z, lane=threadIdx.x;
     int t=p.cu_seqlens_q[b]+qi; if(t>=p.cu_seqlens_q[b+1]) return;
@@ -333,7 +520,12 @@ __global__ void attention_merge(AttentionParams p, int splits, const float* tmp,
 }
 void run(const AttentionParams& p,int splits,float* ws,cudaStream_t stream,bool draft) {
     if(p.batch<=0 || p.max_q_len<=0 || splits<=0) return;
-    if (draft || (splits > 4 && p.max_q_len > 1 && p.batch >= 4)) splits = min(splits, 4);
+    if (draft) splits = min(splits, 4);
+    if (!draft && !p.tree_mask && p.max_q_len >= 64) {
+        cudaFuncSetAttribute(attention_prefill, cudaFuncAttributeMaxDynamicSharedMemorySize, 96*64*sizeof(float));
+        attention_prefill<<<dim3((p.max_q_len+31)/32,p.batch*p.local_kv_heads),192,96*64*sizeof(float),stream>>>(p,1,ws,false);
+        return;
+    }
     if (p.max_q_len == 1) {
         attention_partial<<<dim3(1,p.batch*p.local_kv_heads,splits),32,0,stream>>>(p,splits,ws,draft);
     } else {

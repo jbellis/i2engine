@@ -391,11 +391,13 @@ ModelWeights load_weights(const std::string& dir, int device, int tp, int rank, 
             total += w.nbytes;
             rows += w.shape[0];
         }
+        const int64_t padded_rows = (rows + 15) & ~int64_t(15);
+        const size_t padded_bytes = size_t(padded_rows) * 2304 * sizeof(__nv_bfloat16);
         WeightTensor fused;
-        fused.shape = {rows, 2304};
+        fused.shape = {padded_rows, 2304};
         fused.dtype = "BF16";
-        fused.nbytes = total;
-        CUDA_CHECK(cudaMalloc(&fused.data, total));
+        fused.nbytes = padded_bytes;
+        CUDA_CHECK(cudaMalloc(&fused.data, padded_bytes));
         size_t off = 0;
         try {
             for (const auto& n : names) {
@@ -404,6 +406,8 @@ ModelWeights load_weights(const std::string& dir, int device, int tp, int rank, 
                                            cudaMemcpyDeviceToDevice, stream));
                 off += w.nbytes;
             }
+            if (padded_bytes > total)
+                CUDA_CHECK(cudaMemsetAsync(static_cast<char*>(fused.data) + total, 0, padded_bytes - total, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
             result.tensors.emplace(a + "q_side_weight", std::move(fused));
         } catch (...) {

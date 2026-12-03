@@ -22,7 +22,7 @@ struct LayerPtrs {
     bool is_nvfp4 = true;
     bool is_core = false;
 
-    const bf16* q_side_weight = nullptr; // [2*q_dim + r_dim + local_q_heads, H]
+    const bf16* q_side_weight = nullptr; // [padded(2*q_dim + r_dim + local_q_heads), H]
     const bf16* qkv_side_weight = nullptr;
     const bf16* wk_dv = nullptr;         // [kv_dim, H]
     const bf16* wk_dyn_weight = nullptr;
@@ -87,6 +87,7 @@ struct GenMetrics {
     int total_prompt_tokens = 0;
     int total_gen_tokens = 0;
     int decode_steps = 0;
+    int64_t acceptance_samples = 0;
     double mean_accept_len = 1.0;
     std::vector<std::vector<int32_t>> outputs;
 };
@@ -118,6 +119,9 @@ struct Inkling2Worker {
     static constexpr int kSconvStride = kSconvRing + kMaxTreeSize;
 
     int markov_top_l = 128;
+    bool det_w2 = true;
+    bool precomp_bank = true;
+    bool fuse_wo_sconv = false;
     float *d_base_topl_val = nullptr, *d_base_partial_val = nullptr;
     int32_t *d_base_topl_idx = nullptr, *d_base_partial_idx = nullptr;
     ModelConfig cfg;
@@ -186,12 +190,14 @@ struct Inkling2Worker {
     float* buf_inputs_f32 = nullptr;   // [3, max_tokens, H]
     bf16* buf_next_bf16 = nullptr;     // [3, max_tokens, H]
     float* buf_next_f32 = nullptr;     // [3, max_tokens, H]
+    float* buf_bank_norms = nullptr;
+    float* buf_bank_weights = nullptr;
     float* buf_messages_f32 = nullptr; // [4, max_tokens, H]
     bf16* buf_ctrl_pair = nullptr;     // [3, max_tokens, 2*H]
     bf16* buf_ctrl_hidden = nullptr;   // [3, max_tokens, 64]
     float* buf_ctrl_gf = nullptr;      // [3, max_tokens, 2*H]
 
-    bf16* buf_qside = nullptr;         // [max_tokens, 2*q_dim + r_dim + local_q_heads]
+    bf16* buf_qside = nullptr;         // [max_tokens, padded(2*q_dim + r_dim + local_q_heads) + 2*kv_dim]
     bf16* buf_q = nullptr;             // [max_tokens, q_dim]
     bf16* buf_r = nullptr;             // [max_tokens, r_dim]
     bf16* buf_gate = nullptr;          // [max_tokens, q_dim]
@@ -273,7 +279,7 @@ struct Inkling2Worker {
     int32_t *d_accept_path=nullptr, *d_accept_len=nullptr, *d_accept_sids=nullptr, *d_accept_pos0=nullptr, *d_kv_positions=nullptr;
     int32_t* d_tree_cu=nullptr;
     bf16** d_visit_caches=nullptr;
-    struct TargetGraphKey { int B, T, max_q_len, num_logits; bool capture_aux, tree_mode; };
+    struct TargetGraphKey { int B, T, max_q_len, num_logits, kv_bucket; bool capture_aux, tree_mode; };
     struct DsparkGraphKey { int B, block_size, tree_size, top_l; float tau; };
     struct TargetGraphEntry { TargetGraphKey key; int hits = 0; cudaGraphExec_t exec = nullptr; };
     struct DsparkGraphEntry { DsparkGraphKey key; int hits = 0; cudaGraphExec_t exec = nullptr; };
@@ -351,10 +357,15 @@ private:
         const bf16* norm_gammas,
         int gamma_S,
         bf16* out_bf16,
-        int T);
+        int T, const float* bank_weights = nullptr);
 };
 
 // Multi-GPU coordinated generation for TP=2 (2 threads sharing DualGpuComm).
+GenMetrics generate_batch_het4(
+    Inkling2Worker& w0, Inkling2Worker& w1, Inkling2Worker& w2, Inkling2Worker& w3,
+    const std::vector<BenchPrompt>& prompts, int split, int max_new_tokens,
+    bool use_dspark, int tree_size, int pair2_tree_size, int tail_tree_size, float tree_tau, float tree_urgency);
+
 GenMetrics generate_batch_tp2(
     Inkling2Worker& w0,
     Inkling2Worker& w1,
