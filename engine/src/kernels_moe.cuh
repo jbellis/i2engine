@@ -1,5 +1,6 @@
 #pragma once
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
@@ -15,7 +16,8 @@ struct MoeWorkspace {
     int *sorted_token_ids, *sorted_expert_ids; // P each
     float *sorted_weights; // P
     int *active_experts, *num_active; // E_local, 1
-    __nv_bfloat16 *activated; // P * 1152
+    __half *x_fp16; // max_tokens * 2304
+    __half *activated; // P * 1152
     float *accum; // max_tokens * 2304
 };
 // topk_ids and topk_weights: [T,8], expert ids are global. out: [T,2304].

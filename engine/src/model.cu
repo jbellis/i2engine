@@ -533,7 +533,8 @@ void Inkling2Worker::init(const std::string& model_dir, int dev, int tp_sz, int 
     moe_ws.sorted_weights = dev_alloc<float>(P);
     moe_ws.active_experts = dev_alloc<int>(local_experts);
     moe_ws.num_active = dev_alloc<int>(1);
-    moe_ws.activated = dev_alloc<bf16>(P * cfg.intermediate_size);
+    moe_ws.x_fp16 = dev_alloc<__half>(static_cast<size_t>(max_tokens) * H);
+    moe_ws.activated = dev_alloc<__half>(P * cfg.intermediate_size);
     moe_ws.accum = dev_alloc<float>(static_cast<size_t>(max_tokens) * H);
     CUDA_CHECK(cudaMemsetAsync(moe_ws.accum, 0, static_cast<size_t>(max_tokens) * H * sizeof(float), stream));
 
