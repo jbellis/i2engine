@@ -257,10 +257,22 @@ def test_hardware_replica_plans():
     constrained = plan_replicas(rig, 24)
     assert all(a['cpu_kv_gb'] < b['cpu_kv_gb'] and a['cpu_tail_slots'] < b['cpu_tail_slots'] for a, b in zip(constrained, specs))
     assert sum(s['cpu_kv_gb'] + s['cpu_tail_slots'] * 0.10 for s in constrained) <= 18.5
-    # Unsupported architectures (< sm_80) are excluded from automatic placement.
+    # Unsupported architectures (< sm_80) and tiny display cards (< 13.5 GiB) never drop eligible TP=1 cards.
     with_v100 = plan_replicas([gpu(0, 48, 8.9), gpu(1, 32, 7.0)], 64)
     assert [(s['devices'], s['tp']) for s in with_v100] == [('0', 1)]
     assert plan_replicas([gpu(0, 32, 7.0)], 64) == []
+    with_display = plan_replicas([GpuInfo(0, 27000, 8.9), GpuInfo(1, 8192, 8.9)], 64)
+    assert [(s['devices'], s['tp']) for s in with_display] == [('0', 1)]
+    # Heterogeneous max_context replicas prefer a replica that fits prompt + requested max_tokens.
+    from i2engine.serve import ReplicaEndpoint, ReplicaRouter
+    from types import SimpleNamespace
+    c_small = SimpleNamespace(connected=True, ready={'max_context': 4096, 'gpu_kv_tokens': 100000})
+    c_large = SimpleNamespace(connected=True, ready={'max_context': 16384, 'gpu_kv_tokens': 100000})
+    ep_small = ReplicaEndpoint('small', c_small)
+    ep_large = ReplicaEndpoint('large', c_large)
+    r_ctx = ReplicaRouter([ep_small, ep_large])
+    picked, _ = r_ctx.select([1] * 3900, [], max_tokens=1000, require_max_tokens=True)
+    assert picked is ep_large
     # CUDA_VISIBLE_DEVICES remaps physical indices/UUIDs to CUDA ordinals 0..k-1.
     from i2engine.serve import _map_visible_gpus
     tagged = [

@@ -74,7 +74,6 @@ ServerConfig parse_server_args(int argc, char** argv) {
 #include "model.hpp"
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <condition_variable>
 #include <csignal>
 #include <cstring>
@@ -151,11 +150,11 @@ public:
 class AsyncTailCopier {
     std::mutex mutex_;
     std::condition_variable cv_work_, cv_done_;
-    std::thread thread_;
     void* active_dst_ = nullptr;
     const void* active_src_ = nullptr;
     size_t active_bytes_ = 0;
     bool busy_ = false, stopping_ = false;
+    std::thread thread_;
 public:
     AsyncTailCopier() : thread_([this] {
         std::unique_lock lock(mutex_);
@@ -317,13 +316,14 @@ int run_server(const ServerConfig& config) {
         }
         WorkerPool pool(config.devices);
         int32_t* bt[2]{}; std::vector<cudaEvent_t> events[2]; std::vector<unsigned> generations(config.max_batch);
+        cudaEvent_t prefill_ev[2]{}, decode_ev[2]{};
         struct Guard {
-            WorkerPool& pool; int32_t** bt; std::vector<cudaEvent_t>* events; char* tail_stage = nullptr;
+            WorkerPool& pool; int32_t** bt; std::vector<cudaEvent_t>* events; cudaEvent_t* prefill_ev; cudaEvent_t* decode_ev; char* tail_stage = nullptr;
             ~Guard() {
                 if (tail_stage) cudaFreeHost(tail_stage);
-                try { pool.run_all([&](int r, Inkling2Worker& w) { for(auto e:events[r]) if(e) cudaEventDestroy(e); if (bt[r]) cudaFreeHost(bt[r]); w.destroy(); }); } catch (...) {}
+                try { pool.run_all([&](int r, Inkling2Worker& w) { if (!r) { for (int k = 0; k < 2; ++k) { if (prefill_ev[k]) cudaEventDestroy(prefill_ev[k]); if (decode_ev[k]) cudaEventDestroy(decode_ev[k]); } } for(auto e:events[r]) if(e) cudaEventDestroy(e); if (bt[r]) cudaFreeHost(bt[r]); w.destroy(); }); } catch (...) {}
             }
-        } guard{pool, bt, events};
+        } guard{pool, bt, events, prefill_ev, decode_ev};
         pool.run_all([&](int r, Inkling2Worker& w) { w.init(config.model, config.devices[r], config.tp, r, config.tp == 2 ? &comm : nullptr, config.max_batch, config.max_context, max_tok, -1); w.cublas.enable_autotune = false; w.markov_top_l = 64; w.det_w2 = false; });
         size_t free_blocks[2]{};
         const size_t reserve_bytes = (config.gpu_reserve_gb >= 0.0f) ? static_cast<size_t>(double(config.gpu_reserve_gb) * 1024.0 * 1024.0 * 1024.0) : (3ULL << 30);
@@ -338,7 +338,7 @@ int run_server(const ServerConfig& config) {
         pool.run_all([&](int r, Inkling2Worker&) {
             CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&bt[r]), static_cast<size_t>(config.max_batch) * 4 * max_blocks * sizeof(int32_t), cudaHostAllocDefault));
         });
-        pool.run_all([&](int r, Inkling2Worker&) { events[r].resize(static_cast<size_t>(config.max_batch)*4); for(auto& e:events[r]) CUDA_CHECK(cudaEventCreateWithFlags(&e,cudaEventDisableTiming)); });
+        pool.run_all([&](int r, Inkling2Worker&) { events[r].resize(static_cast<size_t>(config.max_batch)*4); for(auto& e:events[r]) CUDA_CHECK(cudaEventCreateWithFlags(&e,cudaEventDisableTiming)); if (!r) { for (int k = 0; k < 2; ++k) { CUDA_CHECK(cudaEventCreate(&prefill_ev[k])); CUDA_CHECK(cudaEventCreate(&decode_ev[k])); } } });
         CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&guard.tail_stage), tail_bytes * static_cast<size_t>(config.tp), cudaHostAllocPortable));
         HostBlockPool host_pool;
         host_pool.min_pin_size = tail_bytes * static_cast<size_t>(config.tp);
@@ -373,7 +373,24 @@ int run_server(const ServerConfig& config) {
         std::vector<Req> active;
         uint64_t generated=0, steps=0, preemptions=0; int64_t accepted_total=0;
         double ema_prefill_work=0.0, ema_prefill_s=0.0, ema_decode_stream_toks=0.0, ema_decode_s=0.0;
-        int large_cold_skips = 0, warm_skips = 0;
+        double pending_prefill_work=0.0; bool prefill_ev_pending=false;
+        auto harvest_prefill_timing = [&] {
+            if (!prefill_ev_pending) return;
+            cudaSetDevice(config.devices[0]);
+            cudaError_t st = cudaEventQuery(prefill_ev[1]);
+            if (st == cudaErrorNotReady) return;
+            if (st == cudaSuccess) {
+                float ms = 0.0f;
+                if (cudaEventElapsedTime(&ms, prefill_ev[0], prefill_ev[1]) == cudaSuccess && ms > 0.0f) {
+                    double dt_s = double(ms) * 1e-3;
+                    double decay = std::exp(-dt_s / 30.0);
+                    ema_prefill_work = ema_prefill_work * decay + pending_prefill_work;
+                    ema_prefill_s = ema_prefill_s * decay + dt_s;
+                }
+            }
+            prefill_ev_pending = false;
+        };
+        int large_cold_skips = 0, head_skips = 0;
         bool shutdown=false;
         const int admit_watermark = std::max(64, (blocks * 92) / 100);
         auto projected_blocks = [&](const ActiveRequest& r) {
@@ -425,32 +442,35 @@ int run_server(const ServerConfig& config) {
             while (active.size()<static_cast<size_t>(config.max_batch) && (!preempted.empty() || !waiting.empty())) {
                 bool resume=!preempted.empty(); auto& q=resume?preempted:waiting;
                 size_t pick_idx = 0;
-                bool picked_warm = false, picked_head_cold = false, warm_bypassed_cold = false;
+                bool picked_warm = false;
                 if (!resume) {
                     auto fits = [&](const Req& cand) {
                         int cand_blocks = (static_cast<int>(cand->prompt_tokens.size()) + 256 + 31) / 32;
                         return active.empty() || active_projected + cand_blocks <= admit_watermark;
                     };
-                    size_t best_warm = q.size(), first_cold = q.size(), first_cold_fit = q.size();
-                    int best_delta = std::numeric_limits<int>::max();
-                    size_t scan = std::min<size_t>(q.size(), 96);
-                    for (size_t i = 0; i < scan; ++i) {
-                        int m = kv.peek_match_length_hashed(q[i]->prompt_tokens,q[i]->prompt_hashes);
-                        if (m > 0) {
-                            int delta = static_cast<int>(q[i]->prompt_tokens.size()) - m;
-                            if (fits(q[i]) && delta < best_delta) { best_delta = delta; best_warm = i; }
-                        } else {
-                            if (first_cold == q.size()) first_cold = i;
-                            if (first_cold_fit == q.size() && fits(q[i])) first_cold_fit = i;
+                    const int max_head_skips = std::max(24, config.max_batch * 2);
+                    if (head_skips >= max_head_skips) {
+                        if (!fits(q[0])) break;
+                        pick_idx = 0;
+                    } else {
+                        size_t best_warm = q.size(), first_cold = q.size(), first_cold_fit = q.size();
+                        int best_delta = std::numeric_limits<int>::max();
+                        size_t scan = std::min<size_t>(q.size(), 96);
+                        for (size_t i = 0; i < scan; ++i) {
+                            int m = kv.peek_match_length_hashed(q[i]->prompt_tokens,q[i]->prompt_hashes);
+                            if (m > 0) {
+                                int delta = static_cast<int>(q[i]->prompt_tokens.size()) - m;
+                                if (fits(q[i]) && delta < best_delta) { best_delta = delta; best_warm = i; }
+                            } else {
+                                if (first_cold == q.size()) first_cold = i;
+                                if (first_cold_fit == q.size() && fits(q[i])) first_cold_fit = i;
+                            }
                         }
+                        if (best_warm < q.size()) { pick_idx = best_warm; picked_warm = true; }
+                        else if (first_cold < q.size() && first_cold_fit == first_cold) pick_idx = first_cold;
+                        else if (first_cold_fit < q.size() && large_cold_skips < 4) pick_idx = first_cold_fit;
+                        else break;
                     }
-                    const int max_warm_skips = std::max(24, config.max_batch * 2);
-                    if (first_cold >= q.size()) warm_skips = 0;
-                    bool allow_warm = best_warm < q.size() && (first_cold >= q.size() || best_warm < first_cold || warm_skips < max_warm_skips);
-                    if (allow_warm) { pick_idx = best_warm; picked_warm = true; warm_bypassed_cold = (first_cold < q.size() && best_warm > first_cold); }
-                    else if (first_cold < q.size() && first_cold_fit == first_cold) { pick_idx = first_cold; picked_head_cold = true; }
-                    else if (first_cold_fit < q.size() && large_cold_skips < 4 && warm_skips < max_warm_skips) pick_idx = first_cold_fit;
-                    else break;
                 } else {
                     int cand_blocks = (q[0]->cur_pos + 256 + 31) / 32;
                     if (!active.empty() && active_projected + cand_blocks > admit_watermark) break;
@@ -463,9 +483,11 @@ int run_server(const ServerConfig& config) {
                 if (!a.ok) { if (active.empty()) { ipc.send_error(r->id,"insufficient KV capacity"); q.erase(q.begin()+pick_idx); } break; }
                 q.erase(q.begin()+pick_idx);
                 if (!resume) {
-                    if (picked_head_cold) { large_cold_skips = 0; warm_skips = 0; }
-                    else if (picked_warm) { if (warm_bypassed_cold) ++warm_skips; }
-                    else ++large_cold_skips;
+                    if (pick_idx == 0) { head_skips = 0; large_cold_skips = 0; }
+                    else {
+                        ++head_skips;
+                        if (!picked_warm) ++large_cold_skips;
+                    }
                 }
                 r->slot=a.slot;
                 if (resume) {
@@ -501,17 +523,23 @@ int run_server(const ServerConfig& config) {
             }
             for (size_t i=0;i<packed.size();) { if (packed[i]->slot<0) { packed.erase(packed.begin()+i); items.erase(items.begin()+i); } else ++i; }
             if (!items.empty()) {
+                harvest_prefill_timing();
+                bool record_pre = !prefill_ev_pending;
                 std::vector<int32_t> first;
-                auto t0 = std::chrono::steady_clock::now();
-                pool.run_all([&](int rank, Inkling2Worker& w) { std::vector<int32_t> result; w.serving_prefill_chunk(items,result); if (!rank) first=std::move(result); });
-                double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                if (dt_s > 0.0) {
-                    double work = 0.0;
-                    for (const auto& it : items) work += double(it.num_tokens) * (1.0 + double(it.start_pos + it.num_tokens) / 524288.0);
-                    double decay = std::exp(-dt_s / 30.0);
-                    ema_prefill_work = ema_prefill_work * decay + work;
-                    ema_prefill_s = ema_prefill_s * decay + dt_s;
+                pool.run_all([&](int rank, Inkling2Worker& w) {
+                    if (!rank && record_pre) CUDA_CHECK(cudaEventRecord(prefill_ev[0], w.stream));
+                    std::vector<int32_t> result; w.serving_prefill_chunk(items,result);
+                    if (!rank) {
+                        if (record_pre) CUDA_CHECK(cudaEventRecord(prefill_ev[1], w.stream));
+                        first=std::move(result);
+                    }
+                });
+                if (record_pre) {
+                    pending_prefill_work = 0.0;
+                    for (const auto& it : items) pending_prefill_work += double(it.num_tokens) * (1.0 + double(it.start_pos + it.num_tokens) / 524288.0);
+                    prefill_ev_pending = true;
                 }
+                harvest_prefill_timing();
                 for (size_t i=0;i<packed.size();++i) {
                     auto r=packed[i]; int take=items[i].num_tokens;
                     r->committed_tokens.insert(r->committed_tokens.end(),r->target_prefill_tokens.begin()+r->prefill_pos,r->target_prefill_tokens.begin()+r->prefill_pos+take); r->prefill_pos+=take;
@@ -544,10 +572,20 @@ int run_server(const ServerConfig& config) {
                 for (auto& r:dec) if (r->slot>=0 && r->in_decode) { slots.push_back({r->slot,r->cur_token,r->cur_pos,r->sampling}); live.push_back(r); }
                 if (slots.empty()) break;
                 std::vector<std::vector<int32_t>> out; int64_t sum=0;
-                auto t0 = std::chrono::steady_clock::now();
-                pool.run_all([&](int rank, Inkling2Worker& w) { std::vector<std::vector<int32_t>> result; int64_t s=0; w.serving_decode_step(slots,tree,config.tree_tau,result,&s); if (!rank) { out=std::move(result); sum=s; } });
-                double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                if (dt_s > 0.0 && sum > 0) {
+                float dec_ms = 0.0f;
+                pool.run_all([&](int rank, Inkling2Worker& w) {
+                    if (!rank) CUDA_CHECK(cudaEventRecord(decode_ev[0], w.stream));
+                    std::vector<std::vector<int32_t>> result; int64_t s=0; w.serving_decode_step(slots,tree,config.tree_tau,result,&s);
+                    if (!rank) {
+                        CUDA_CHECK(cudaEventRecord(decode_ev[1], w.stream));
+                        CUDA_CHECK(cudaEventSynchronize(decode_ev[1]));
+                        cudaEventElapsedTime(&dec_ms, decode_ev[0], decode_ev[1]);
+                        out=std::move(result); sum=s;
+                    }
+                });
+                harvest_prefill_timing();
+                if (dec_ms > 0.0f && sum > 0) {
+                    double dt_s = double(dec_ms) * 1e-3;
                     double decay = std::exp(-dt_s / 30.0);
                     ema_decode_stream_toks = ema_decode_stream_toks * decay + double(sum) / double(slots.size());
                     ema_decode_s = ema_decode_s * decay + dt_s;

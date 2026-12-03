@@ -317,11 +317,19 @@ class ReplicaRouter:
             for r, value in zip(self.endpoints, weights):
                 setattr(r, phase + '_weight', max(.15, value / scale))
 
-    def select(self, tokens, hashes, max_tokens=512):
+    def select(self, tokens, hashes, max_tokens=512, require_max_tokens=False):
         connected = [(i, r) for i, r in enumerate(self.endpoints)
                      if r.client.connected and len(tokens) < r.client.ready['max_context']]
         if not connected:
             raise ValueError('Prompt exceeds model context length')
+        if require_max_tokens:
+            ctx_fit = [(i, r) for i, r in connected
+                       if len(tokens) + max_tokens <= r.client.ready['max_context']]
+            if ctx_fit:
+                connected = ctx_fit
+            else:
+                max_ctx = max(r.client.ready['max_context'] for _, r in connected)
+                connected = [(i, r) for i, r in connected if r.client.ready['max_context'] >= max_ctx]
         need_kv = len(tokens) + min(max_tokens, 512) + 64
         fitting = [(i, r) for i, r in connected
                    if int((r.client.ready or {}).get('gpu_kv_tokens') or 1000000) * .88 >= need_kv]
@@ -540,7 +548,7 @@ def create_app(engine=None, formatter=None, *, engine_socket=None, model_dir=MOD
             if state.router:
                 if not state.router.connected:
                     raise ConnectionError('Engine disconnected')
-                endpoint, uncached = state.router.select(prompt, hashes, maximum)
+                endpoint, uncached = state.router.select(prompt, hashes, maximum, require_max_tokens=(raw_max is not None))
                 prefill_pending = True
                 client = endpoint.client
                 params['max_tokens'] = min(maximum, client.ready['max_context'] - len(prompt))
@@ -708,14 +716,14 @@ def plan_replicas(gpus, avail_ram_gib=None, explicit_groups=None):
     if explicit_groups is not None:
         groups = [[by_index[int(i)] for i in group] for group in explicit_groups]
     else:
-        gpus = [g for g in gpus if g.compute_cap >= 8.0]
+        gpus = [g for g in gpus if g.compute_cap >= 8.0 and g.mem_mib >= 13500]
         if not gpus:
             groups = []
         elif len(gpus) == 1:
             groups = [[gpus[0]]] if gpus[0].mem_mib >= 26000 else []
         else:
-            large = sorted((g for g in gpus if g.mem_mib >= 28000), key=lambda g: g.index)
-            small = sorted((g for g in gpus if 13500 <= g.mem_mib < 28000), key=lambda g: (-round(g.compute_cap, 1), -g.mem_mib, g.index))
+            large = sorted((g for g in gpus if g.mem_mib >= 26000), key=lambda g: g.index)
+            small = sorted((g for g in gpus if g.mem_mib < 26000), key=lambda g: (-round(g.compute_cap, 1), -g.mem_mib, g.index))
             groups = [large + small] if len(large) == len(small) == 1 and large[0].mem_mib < 40000 else [[g] for g in large] + [small[i:i+2] for i in range(0, len(small)-1, 2)]
     specs, estimates, priors = [], [], []
     def factors(g):
