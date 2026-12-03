@@ -125,4 +125,8 @@ void launch_argmax_reduce_2gpu(
     int num_tokens,
     cudaStream_t stream);
 
+void launch_top4_lse_reduce_2gpu(const DualGpuComm&, int, const float*, const int32_t*, const float*, const float*, float*, int32_t*, int, cudaStream_t);
+
+void launch_top8_reduce_2gpu(const DualGpuComm&, int, const float*, const int32_t*, float*, int32_t*, int, cudaStream_t);
+
 } // namespace i2m

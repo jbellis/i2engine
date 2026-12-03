@@ -2,6 +2,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstddef>
+#include <cstdint>
 
 namespace i2m {
 // Cache must retain every key visible to every query until this launch completes.
@@ -11,6 +12,8 @@ struct AttentionParams {
     const int *cu_seqlens_q, *seq_ids, *start_pos;
     int batch, max_q_len, local_q_heads, local_kv_heads, kv_stride;
     bool is_local, is_ring;
+    const uint32_t* tree_mask = nullptr;
+    const int32_t* tree_depth = nullptr;
 };
 // Allocate T * local_q_heads * splits * 130 floats. No workspace for T=0.
 size_t attention_workspace_bytes(int total_tokens, int local_q_heads, int splits);

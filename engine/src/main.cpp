@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -54,6 +55,9 @@ int main(int argc, char** argv) {
     std::string dump_out;
     int dev0 = 0, dev1 = 1;
     int max_tokens = 512;
+    int tree_size = 8;
+    int tail_tree_size = 16;
+    float tree_tau = 1.0f;
     int warmup = 1;
     int iters = 3;
     int num_prompts = 8;
@@ -74,6 +78,9 @@ int main(int argc, char** argv) {
         else if (a == "--dev0") dev0 = std::stoi(next());
         else if (a == "--dev1") dev1 = std::stoi(next());
         else if (a == "--max-tokens") max_tokens = std::stoi(next());
+        else if (a == "--tree-size") tree_size = std::stoi(next());
+        else if (a == "--tail-tree-size") tail_tree_size = std::stoi(next());
+        else if (a == "--tree-tau") tree_tau = std::stof(next());
         else if (a == "--warmup") warmup = std::stoi(next());
         else if (a == "--iters") iters = std::stoi(next());
         else if (a == "--num-prompts") num_prompts = std::stoi(next());
@@ -86,6 +93,8 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+
+    if ((tree_size != 1 && (tree_size < 2 || tree_size > 16)) || tail_tree_size < 2 || tail_tree_size > 16 || !std::isfinite(tree_tau) || tree_tau <= 0) { std::cerr << "Invalid tree size or temperature\n"; return 2; }
 
     auto suite = i2m::load_bench_prompts(prompts_path);
     auto active_prompts = (suite_name == "long") ? suite.long_ctx : suite.short_ctx;
@@ -123,9 +132,9 @@ int main(int argc, char** argv) {
                  mode.c_str(), use_dspark ? 1 : 0, load_s);
 
     auto run_once = [&](const std::vector<i2m::BenchPrompt>& ps, int ntok) -> i2m::GenMetrics {
-        if (mode == "single") return w0.generate_batch(ps, ntok, use_dspark);
-        if (mode == "dp2") return i2m::generate_batch_dp2(w0, w1, ps, ntok, use_dspark);
-        return i2m::generate_batch_tp2(w0, w1, ps, ntok, use_dspark);
+        if (mode == "single") return w0.generate_batch(ps, ntok, use_dspark, tree_size, tail_tree_size, tree_tau);
+        if (mode == "dp2") return i2m::generate_batch_dp2(w0, w1, ps, ntok, use_dspark, tree_size, tail_tree_size, tree_tau);
+        return i2m::generate_batch_tp2(w0, w1, ps, ntok, use_dspark, tree_size, tail_tree_size, tree_tau);
     };
 
     for (int w = 0; w < warmup; ++w) {
@@ -206,7 +215,7 @@ int main(int argc, char** argv) {
         if (also_long0_check && suite_name == "short" && !suite.long_ctx.empty()) {
             std::vector<i2m::BenchPrompt> l0 = {suite.long_ctx[0]};
             i2m::GenMetrics lm = (mode == "dp2")
-                ? w0.generate_batch(l0, 64, use_dspark)
+                ? w0.generate_batch(l0, 64, use_dspark, tree_size, tail_tree_size, tree_tau)
                 : run_once(l0, 64);
             write_outputs_json(dump_out, active_prompts, last_gm, &l0, &lm);
         } else {

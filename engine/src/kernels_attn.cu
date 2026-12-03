@@ -126,13 +126,15 @@ __global__ void attention_partial(AttentionParams p, int splits, float* tmp, boo
 __global__ void attention_tensor(AttentionParams p, int splits, float* tmp, bool draft) {
     __shared__ __align__(16) __nv_bfloat16 sq[32][136], sk[16][136], sv[16][136];
     __shared__ __align__(16) __nv_bfloat16 sr[32][16], srp[23][16];
+    __shared__ __align__(16) __nv_bfloat16 srp_tree[8][16];
     int b = blockIdx.y / p.local_kv_heads, kvh = blockIdx.y % p.local_kv_heads;
     int qstart = blockIdx.x * BQ, qlen = p.cu_seqlens_q[b+1] - p.cu_seqlens_q[b];
     if (qstart >= qlen) return;
     int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, gid = lane / 4, tg = lane % 4;
     int split = blockIdx.z;
-    int blk_first = p.is_local ? max(0, p.start_pos[b] + (draft ? -1024 : qstart - 1023)) : 0;
-    int blk_last = draft ? p.start_pos[b] + 7 : p.start_pos[b] + min(qstart + BQ, qlen) - 1;
+    bool tree = !draft && p.tree_mask != nullptr;
+    int blk_first = p.is_local ? max(0, p.start_pos[b] + (draft ? -1024 : (tree ? 0 : qstart) - 1023)) : 0;
+    int blk_last = draft ? p.start_pos[b] + 7 : p.start_pos[b] + (tree ? qlen : min(qstart + BQ, qlen)) - 1;
     int count = blk_last - blk_first + 1;
     int begin = blk_first + int(int64_t(count) * split / splits);
     int end = blk_first + int(int64_t(count) * (split + 1) / splits);
@@ -154,6 +156,10 @@ __global__ void attention_tensor(AttentionParams p, int splits, float* tmp, bool
         }
         *reinterpret_cast<uint4*>(&sr[row][(i%2)*8]) = v;
     }
+    if (tree) for (int i = tid; i < 8 * 2; i += 64) {
+        *reinterpret_cast<uint4*>(&srp_tree[i / 2][(i % 2) * 8]) =
+            *reinterpret_cast<const uint4*>(p.rel_proj + (i / 2) * 16 + (i % 2) * 8);
+    }
     __syncthreads();
     float o[16][4] = {};
     float m[2] = {-CUDART_INF_F, -CUDART_INF_F}, l[2] = {0,0};
@@ -161,7 +167,7 @@ __global__ void attention_tensor(AttentionParams p, int splits, float* tmp, bool
     constexpr float scale = 0.08838834764831845f * 1.4426950408889634f;
     constexpr float log2e = 1.4426950408889634f;
     for (int base = begin; base < end; base += 16) {
-        int nk = min(16, end-base), dlo = p.start_pos[b] + qstart - (base+15);
+        int nk = min(16, end-base), dlo = p.start_pos[b] + (tree ? 0 : qstart) - (base+15);
         for (int i = tid; i < 16*16; i += 64) {
             int kr = i/16, col = i%16;
             uint4 k = make_uint4(0,0,0,0), v = k;
@@ -197,7 +203,10 @@ __global__ void attention_tensor(AttentionParams p, int splits, float* tmp, bool
         }
         #pragma unroll
         for (int row=0; row<2; ++row) {
-            int qr=rows[row], qi=qstart+qr/3, pos=p.start_pos[b]+qi;
+            int qr=rows[row], qi=qstart+qr/3;
+            int depth = tree && qi < qlen ? p.tree_depth[b * qlen + qi] : qi;
+            uint32_t mask = tree && qi < qlen ? p.tree_mask[b * qlen + qi] : 0;
+            int pos=p.start_pos[b]+depth;
             int first=p.is_local ? max(0,draft ? p.start_pos[b]-1024 : pos-1023) : 0;
             int last=draft ? p.start_pos[b]+7 : pos;
             #pragma unroll
@@ -206,13 +215,16 @@ __global__ void attention_tensor(AttentionParams p, int splits, float* tmp, bool
                 for (int j=0;j<2;++j) {
                     int kk=half*8+tg*2+j, key=base+kk, index=row*2+j;
                     float score=-CUDART_INF_F;
-                    if (qr<24 && qi<qlen && kk<nk && key>=first && key<=last) {
+                    int kj = key - p.start_pos[b];
+                    bool key_valid = tree ? (kj < 0 ? key >= first :
+                        (kj < qlen && ((mask >> kj) & 1u))) : (key >= first && key <= last);
+                    if (qr<24 && qi<qlen && kk<nk && key_valid) {
                         score=s[half][index]*scale;
-                        int dist=pos-key;
+                        int dist=tree && kj >= 0 ? depth - p.tree_depth[b * qlen + kj] : pos-key;
                         if (!draft && dist>=0 && dist<1024) {
                             float bias=0;
                             #pragma unroll
-                            for (int d=0;d<16;++d) bias = fmaf(__bfloat162float(sr[qr][d]), __bfloat162float(srp[dist-dlo][d]), bias);
+                            for (int d=0;d<16;++d) bias = fmaf(__bfloat162float(sr[qr][d]), __bfloat162float(tree && kj >= 0 ? srp_tree[dist][d] : srp[dist-dlo][d]), bias);
                             score += bias*log2e;
                         }
                     }

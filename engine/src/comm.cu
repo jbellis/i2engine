@@ -177,6 +177,42 @@ __global__ void argmax_reduce_2gpu_kernel(
     }
 }
 
+
+__device__ uint64_t tree_pack(float x, uint32_t y) { return (uint64_t(__float_as_uint(x))<<32)|y; }
+__global__ void top4_lse_reduce_kernel(const float* val, const int32_t* ids, const float* lmax, const float* lsum,
+    float* out, int32_t* outid, uint64_t* peer0, uint64_t* peer1, const uint64_t* local0, const uint64_t* local1,
+    uint32_t* pf0,uint32_t* pf1,const uint32_t* lf0,const uint32_t* lf1,uint32_t* counter,int n) {
+    constexpr int flag=DualGpuComm::kMaxChunks-1; __shared__ uint32_t seq;
+    if(threadIdx.x==0) {seq=++counter[flag];} __syncthreads();
+    uint64_t* peer=(seq&1)?peer1:peer0; const uint64_t* local=(seq&1)?local1:local0;
+    uint32_t* pf=(seq&1)?pf1:pf0; const uint32_t* lf=(seq&1)?lf1:lf0;
+    for(int r=threadIdx.x;r<n;r+=blockDim.x) { for(int k=0;k<4;++k) peer[r*5+k]=tree_pack(val[r*4+k],uint32_t(ids[r*4+k])); peer[r*5+4]=tree_pack(lmax[r],__float_as_uint(lsum[r])); }
+    __threadfence_system(); __syncthreads(); if(threadIdx.x==0) {st_release_sys_u32(pf+flag,seq); while(ld_acquire_sys_u32(lf+flag)<seq) {}} __syncthreads();
+    for(int r=threadIdx.x;r<n;r+=blockDim.x) {
+        uint64_t t=local[r*5+4]; float pm=__uint_as_float(uint32_t(t>>32)), ps=__uint_as_float(uint32_t(t));
+        float gm=fmaxf(lmax[r],pm); float z=lsum[r]*expf(lmax[r]-gm)+ps*expf(pm-gm); float glse=gm+logf(z);
+        float vs[4]; int is[4]; for(int k=0;k<4;++k) {vs[k]=val[r*4+k]; is[k]=ids[r*4+k];}
+        for(int k=0;k<4;++k) {t=local[r*5+k];float v=__uint_as_float(uint32_t(t>>32));int id=int(uint32_t(t));
+            for(int j=0;j<4;++j) if(v>vs[j] || (v==vs[j] && id<is[j])) {for(int x=3;x>j;--x){vs[x]=vs[x-1];is[x]=is[x-1];}vs[j]=v;is[j]=id;break;}}
+        for(int k=0;k<4;++k){out[r*4+k]=vs[k]-glse;outid[r*4+k]=is[k];}
+    }
+}
+
+
+__global__ void top8_reduce_kernel(const float* vals,const int32_t* ids,float* out,int32_t* outid,
+    uint64_t* peer0,uint64_t* peer1,const uint64_t* local0,const uint64_t* local1,
+    uint32_t* pf0,uint32_t* pf1,const uint32_t* lf0,const uint32_t* lf1,uint32_t* counter,int n) {
+    constexpr int flag=DualGpuComm::kMaxChunks-1;__shared__ uint32_t seq;
+    if(!threadIdx.x)seq=++counter[flag];__syncthreads();
+    auto* peer=(seq&1)?peer1:peer0;const auto* local=(seq&1)?local1:local0;auto* pf=(seq&1)?pf1:pf0;const auto* lf=(seq&1)?lf1:lf0;
+    for(int r=threadIdx.x;r<n;r+=blockDim.x)for(int k=0;k<8;++k)peer[r*8+k]=tree_pack(vals[r*8+k],uint32_t(ids[r*8+k]));
+    __threadfence_system();__syncthreads();if(!threadIdx.x){st_release_sys_u32(pf+flag,seq);while(ld_acquire_sys_u32(lf+flag)<seq){}}__syncthreads();
+    for(int r=threadIdx.x;r<n;r+=blockDim.x){float v[8];int id[8];for(int k=0;k<8;++k){v[k]=vals[r*8+k];id[k]=ids[r*8+k];}
+        for(int k=0;k<8;++k){uint64_t z=local[r*8+k];float x=__uint_as_float(uint32_t(z>>32));int tok=int(uint32_t(z));
+            for(int j=0;j<8;++j)if(x>v[j] || (x==v[j] && tok<id[j])){for(int t=7;t>j;--t){v[t]=v[t-1];id[t]=id[t-1];}v[j]=x;id[j]=tok;break;}}
+        for(int k=0;k<8;++k){out[r*8+k]=v[k];outid[r*8+k]=id[k];}}
+}
+
 } // namespace
 
 void launch_allreduce_bf16_2gpu(
@@ -217,6 +253,14 @@ void launch_argmax_reduce_2gpu(
         comm.recv_flags[rank][0], comm.recv_flags[rank][1],
         comm.dev_seq_counter[rank],
         num_tokens);
+}
+
+void launch_top4_lse_reduce_2gpu(const DualGpuComm& c,int rank,const float* v,const int32_t* id,const float* m,const float* sum,float* out,int32_t* outid,int n,cudaStream_t stream) {
+    int peer=1-rank; top4_lse_reduce_kernel<<<1,128,0,stream>>>(v,id,m,sum,out,outid,c.scalar_buf[peer][0],c.scalar_buf[peer][1],c.scalar_buf[rank][0],c.scalar_buf[rank][1],c.recv_flags[peer][0],c.recv_flags[peer][1],c.recv_flags[rank][0],c.recv_flags[rank][1],c.dev_seq_counter[rank],n);
+}
+
+void launch_top8_reduce_2gpu(const DualGpuComm& c,int rank,const float* v,const int32_t* id,float* out,int32_t* outid,int n,cudaStream_t stream) {
+    int p=1-rank;top8_reduce_kernel<<<1,128,0,stream>>>(v,id,out,outid,c.scalar_buf[p][0],c.scalar_buf[p][1],c.scalar_buf[rank][0],c.scalar_buf[rank][1],c.recv_flags[p][0],c.recv_flags[p][1],c.recv_flags[rank][0],c.recv_flags[rank][1],c.dev_seq_counter[rank],n);
 }
 
 } // namespace i2m
