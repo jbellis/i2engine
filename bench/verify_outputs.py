@@ -71,7 +71,14 @@ def main() -> int:
             lps = r_item["first_16_top10_logprobs"]
             if match_len < len(lps):
                 top = lps[match_len]
-                diag = f" | div@{match_len}: cand={c_toks[match_len]} ref={r_toks[match_len]} top3={top[:3]}"
+                if isinstance(top, dict):
+                    top3 = sorted(
+                        ((int(k), round(v["logprob"], 4)) for k, v in top.items()),
+                        key=lambda kv: -kv[1],
+                    )[:3]
+                else:
+                    top3 = top[:3]
+                diag = f" | div@{match_len}: cand={c_toks[match_len]} ref={r_toks[match_len]} top3={top3}"
         print(f"stream {i}: exact_prefix={match_len}/{min(len(c_toks), len(r_toks))}{diag}")
 
     mean_prefix = sum(prefixes) / max(len(prefixes), 1)
