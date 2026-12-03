@@ -1305,7 +1305,7 @@ __global__ void tree_root_kernel(const int32_t* anchor, int32_t* tokens, int32_t
     tokens[b*64]=anchor[b];parent[b*64]=-1;depth[b*64]=0;prev[b]=anchor[b];logp[b]=0.f;beamidx[b]=0;scores[b*64]=0.f;
 }
 
-void Inkling2Worker::enqueue_dspark_propose_body(int B, int block_size, int tree_size, float tree_tau, int32_t* d_token_ids_ptr, int32_t* d_seq_ids_ptr, int32_t* d_positions_ptr, int32_t* d_cu_seqlens_q_ptr, int32_t* d_req_seq_ids_ptr, int32_t* d_start_pos_ptr, int32_t* d_logit_indices_ptr, bool copy_d2h) {
+void Inkling2Worker::enqueue_dspark_propose_body(int B, int block_size, int tree_size, float tree_tau, int kv_bucket, int32_t* d_token_ids_ptr, int32_t* d_seq_ids_ptr, int32_t* d_positions_ptr, int32_t* d_cu_seqlens_q_ptr, int32_t* d_req_seq_ids_ptr, int32_t* d_start_pos_ptr, int32_t* d_logit_indices_ptr, bool copy_d2h) {
     const int n_spec = block_size - 1;
     const int T = B * block_size;
     const int H = cfg.hidden_size;
@@ -1355,7 +1355,8 @@ void Inkling2Worker::enqueue_dspark_propose_body(int B, int block_size, int tree
         ap.kv_stride = max_seq_len;
         ap.is_local = M.is_local;
         ap.is_ring = false;
-        launch_dspark_block_attention(ap, 8, buf_attn_ws, stream);
+        int ds_splits = (kv_bucket == 0) ? (short_splits ? short_splits : (B <= 3 ? 8 : (B >= 7 ? 3 : 4))) : 8;
+        launch_dspark_block_attention(ap, ds_splits, buf_attn_ws, stream);
 
         cublas.gemm_bf16_nt(T, H, q_dim, buf_ds_attn_out, q_dim, M.o_proj, q_dim, buf_ds_x, H);
         if (tp_size > 1) launch_allreduce_bf16_2gpu(*comm, tp_rank, buf_ds_x, buf_ds_x, T * H, stream);
@@ -1538,11 +1539,14 @@ void Inkling2Worker::dspark_propose(
         if (!last_aux_indices.empty()) CUDA_CHECK(cudaMemcpyAsync(d_logit_indices_ptr, staging, last_aux_indices.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         staging += last_aux_indices.size();
     }
-    auto enqueue = [&]() { enqueue_dspark_propose_body(B, block_size, tree_size, tree_tau, d_token_ids_ptr, d_seq_ids_ptr, d_positions_ptr, d_cu_seqlens_q_ptr, d_req_seq_ids_ptr, d_start_pos_ptr, d_logit_indices_ptr, true); };
+    int max_kv = block_size;
+    for (int pos : block_start_pos) max_kv = std::max(max_kv, pos + block_size);
+    int kv_bucket = max_kv >= 1536 ? 2 : (max_kv >= 1024 ? 1 : 0);
+    auto enqueue = [&]() { enqueue_dspark_propose_body(B, block_size, tree_size, tree_tau, kv_bucket, d_token_ids_ptr, d_seq_ids_ptr, d_positions_ptr, d_cu_seqlens_q_ptr, d_req_seq_ids_ptr, d_start_pos_ptr, d_logit_indices_ptr, true); };
     const bool graph_ok = !prof.enabled && fast_meta && block_size == 8;
     if (graph_ok) {
-        DsparkGraphKey key{B, block_size, tree_size, markov_top_l, tree_tau};
-        auto it = std::find_if(dspark_graphs.begin(), dspark_graphs.end(), [&](const DsparkGraphEntry& e) { return key.B == e.key.B && key.block_size == e.key.block_size && key.tree_size == e.key.tree_size && key.top_l == e.key.top_l && key.tau == e.key.tau; });
+        DsparkGraphKey key{B, block_size, tree_size, markov_top_l, kv_bucket, tree_tau};
+        auto it = std::find_if(dspark_graphs.begin(), dspark_graphs.end(), [&](const DsparkGraphEntry& e) { return key.B == e.key.B && key.block_size == e.key.block_size && key.tree_size == e.key.tree_size && key.top_l == e.key.top_l && key.kv_bucket == e.key.kv_bucket && key.tau == e.key.tau; });
         if (it == dspark_graphs.end()) {
             dspark_graphs.push_back({key});
             it = dspark_graphs.end() - 1;
@@ -1984,7 +1988,7 @@ GenMetrics run_coordinated_generation(
                         int stride=w->max_batch*Inkling2Worker::kMaxTreeSize, ca=(w->max_batch+4)&~3, ba=(w->max_batch+3)&~3;
                         int32_t* m=w->d_fast_meta;
                         prep_dspark_meta_kernel<<<1,64,0,w->stream>>>(m,stride,ca,ba,A,w->d_state_active_sids,w->d_state_cur_tok,w->d_state_cur_pos,w->d_state_last_aux);
-                        w->enqueue_dspark_propose_body(A,8,K,tree_tau,m,m+stride,m+2*stride,m+3*stride,m+3*stride+ca,m+3*stride+ca+ba,m+3*stride+ca+2*ba,false);
+                        w->enqueue_dspark_propose_body(A,8,K,tree_tau,bucket,m,m+stride,m+2*stride,m+3*stride,m+3*stride+ca,m+3*stride+ca+ba,m+3*stride+ca+2*ba,false);
                         prep_target_meta_kernel<<<1,128,0,w->stream>>>(m,w->d_kv_positions,stride,ca,ba,A,K,w->d_state_active_sids,w->d_tree_tokens,w->d_tree_depth,w->d_state_cur_pos);
                         w->enqueue_forward_target_body(A,A*K,K,A*K,bucket,true,true,m,m+stride,m+2*stride,m+3*stride,m+3*stride+ca,m+3*stride+ca+ba,m+3*stride+ca+2*ba,false);
                         verify_and_update_kernel<<<1,32,0,w->stream>>>(A,K,w->max_seq_len,w->d_state_max_tokens,w->d_state_active_sids,w->tp_size>1?w->buf_global_id:w->buf_max_id,w->d_tree_tokens,w->d_tree_parent,w->d_accept_path,w->d_accept_len,w->d_accept_sids,w->d_accept_pos0,w->d_seq_ids,w->d_positions,w->d_logit_indices,w->d_state_cur_tok,w->d_state_cur_pos,w->d_state_last_aux,w->d_state_out_len,w->d_state_out_tokens,w->d_state_accept_total);

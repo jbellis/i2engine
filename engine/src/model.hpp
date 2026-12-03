@@ -293,7 +293,7 @@ struct Inkling2Worker {
     struct FullStepGraphEntry { FullStepGraphKey key; int hits = 0; cudaGraphExec_t exec = nullptr; };
     std::vector<FullStepGraphEntry> full_step_graphs;
     struct TargetGraphKey { int B, T, max_q_len, num_logits, kv_bucket; bool capture_aux, tree_mode; };
-    struct DsparkGraphKey { int B, block_size, tree_size, top_l; float tau; };
+    struct DsparkGraphKey { int B, block_size, tree_size, top_l, kv_bucket; float tau; };
     struct TargetGraphEntry { TargetGraphKey key; int hits = 0; cudaGraphExec_t exec = nullptr; };
     struct DsparkGraphEntry { DsparkGraphKey key; int hits = 0; cudaGraphExec_t exec = nullptr; };
     std::vector<TargetGraphEntry> target_graphs;
@@ -310,7 +310,7 @@ struct Inkling2Worker {
     void reset_caches();
 
     void enqueue_forward_target_body(int B, int T, int max_q_len, int num_logits, int kv_bucket, bool capture_aux, bool tree_mode, int32_t* d_token_ids_ptr, int32_t* d_seq_ids_ptr, int32_t* d_positions_ptr, int32_t* d_cu_seqlens_q_ptr, int32_t* d_req_seq_ids_ptr, int32_t* d_start_pos_ptr, int32_t* d_logit_indices_ptr, bool copy_d2h);
-    void enqueue_dspark_propose_body(int B, int block_size, int tree_size, float tree_tau, int32_t* d_token_ids_ptr, int32_t* d_seq_ids_ptr, int32_t* d_positions_ptr, int32_t* d_cu_seqlens_q_ptr, int32_t* d_req_seq_ids_ptr, int32_t* d_start_pos_ptr, int32_t* d_logit_indices_ptr, bool copy_d2h);
+    void enqueue_dspark_propose_body(int B, int block_size, int tree_size, float tree_tau, int kv_bucket, int32_t* d_token_ids_ptr, int32_t* d_seq_ids_ptr, int32_t* d_positions_ptr, int32_t* d_cu_seqlens_q_ptr, int32_t* d_req_seq_ids_ptr, int32_t* d_start_pos_ptr, int32_t* d_logit_indices_ptr, bool copy_d2h);
 
     void enqueue_dspark_store_context_device(int T, const int32_t* seq_ids_dev, const int32_t* pos_dev, const int32_t* aux_idx_dev);
 

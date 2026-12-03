@@ -57,7 +57,7 @@ int main(int argc, char** argv) {
     int het_split = 7, pair2_tree_size = 0;
     int max_tokens = 512;
     int top_l = 64;
-    int tree_size = 6;
+    int tree_size = 5;
     int tail_tree_size = 16;
     float tree_tau = 1.0f;
     float tree_urgency = -1.0f;
