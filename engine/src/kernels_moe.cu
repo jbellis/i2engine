@@ -6,7 +6,7 @@
 #define MOE_DECODE_BM 32
 #endif
 #ifndef MOE_WARPS
-#define MOE_WARPS 4
+#define MOE_WARPS 8
 #endif
 static_assert(MOE_DECODE_BM == 16 || MOE_DECODE_BM == 32);
 static_assert(MOE_WARPS == 4 || MOE_WARPS == 8);

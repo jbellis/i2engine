@@ -147,6 +147,56 @@ public:
     }
     Inkling2Worker& first() { return *workers_[0]; }
 };
+class AsyncTailCopier {
+    std::mutex mutex_;
+    std::condition_variable cv_work_, cv_done_;
+    std::thread thread_;
+    void* active_dst_ = nullptr;
+    const void* active_src_ = nullptr;
+    size_t active_bytes_ = 0;
+    bool busy_ = false, stopping_ = false;
+public:
+    AsyncTailCopier() : thread_([this] {
+        std::unique_lock lock(mutex_);
+        for (;;) {
+            cv_work_.wait(lock, [&] { return busy_ || stopping_; });
+            if (stopping_) return;
+            void* dst = active_dst_;
+            const void* src = active_src_;
+            size_t n = active_bytes_;
+            lock.unlock();
+            std::memcpy(dst, src, n);
+            lock.lock();
+            busy_ = false;
+            active_dst_ = nullptr;
+            cv_done_.notify_all();
+        }
+    }) {}
+    void wait() {
+        std::unique_lock lock(mutex_);
+        cv_done_.wait(lock, [&] { return !busy_; });
+    }
+    void wait_if(const void* ptr) {
+        std::unique_lock lock(mutex_);
+        cv_done_.wait(lock, [&] { return !busy_ || active_dst_ != ptr; });
+    }
+    void enqueue(void* dst, const void* src, size_t n) {
+        std::unique_lock lock(mutex_);
+        cv_done_.wait(lock, [&] { return !busy_; });
+        active_dst_ = dst; active_src_ = src; active_bytes_ = n; busy_ = true;
+        cv_work_.notify_one();
+    }
+    void shutdown() {
+        {
+            std::unique_lock lock(mutex_);
+            cv_done_.wait(lock, [&] { return !busy_; });
+            stopping_ = true;
+        }
+        cv_work_.notify_one();
+        if (thread_.joinable()) thread_.join();
+    }
+    ~AsyncTailCopier() { shutdown(); }
+};
 struct HostBlockPool {
     std::mutex mutex;
     size_t max_pinned_bytes = 2ULL << 30;
@@ -155,17 +205,67 @@ struct HostBlockPool {
     std::unordered_map<size_t, std::vector<void*>> free_pinned;
     std::unordered_map<size_t, std::vector<void*>> free_pageable;
     std::unordered_map<void*, std::pair<size_t, bool>> meta;
+    std::unordered_map<size_t, size_t> allocated;
+    std::condition_variable prewarm_cv;
+    std::thread prewarm_thread;
+    bool prewarm_stop = false;
+    size_t prewarm_size = 0, prewarm_target = 0, prewarm_max = 0;
+    void start_prewarm(size_t elem_size, size_t target_free, size_t max_total_elems) {
+        prewarm_size = elem_size; prewarm_target = target_free; prewarm_max = max_total_elems;
+        prewarm_thread = std::thread([this] {
+            std::unique_lock lock(mutex);
+            bool refilling = false;
+            while (!prewarm_stop) {
+                prewarm_cv.wait(lock, [&] {
+                    return prewarm_stop || ((refilling || free_pageable[prewarm_size].size() < prewarm_target / 2) && allocated[prewarm_size] < prewarm_max);
+                });
+                if (prewarm_stop) break;
+                refilling = true;
+                // Refill to the target, but account for allocations made by alloc() too.
+                for (size_t batch = 0; batch < 16 && !prewarm_stop &&
+                     free_pageable[prewarm_size].size() < prewarm_target && allocated[prewarm_size] < prewarm_max; ++batch) {
+                    ++allocated[prewarm_size]; // Reserve the slot while touching outside the lock.
+                    lock.unlock();
+                    void* p = std::malloc(prewarm_size);
+                    if (p) for (size_t off = 0; off < prewarm_size; off += 4096) static_cast<volatile char*>(p)[off] = 0;
+                    lock.lock();
+                    if (!p) {
+                        --allocated[prewarm_size];
+                        // Retry only after the pool changes, avoiding a busy loop on allocation failure.
+                        prewarm_cv.wait(lock);
+                        break;
+                    }
+                    try {
+                        meta.emplace(p, std::make_pair(prewarm_size, false));
+                        try { free_pageable[prewarm_size].push_back(p); }
+                        catch (...) { meta.erase(p); throw; }
+                    } catch (...) {
+                        std::free(p); --allocated[prewarm_size];
+                        prewarm_stop = true;
+                        break;
+                    }
+                }
+                if (free_pageable[prewarm_size].size() >= prewarm_target || allocated[prewarm_size] >= prewarm_max) refilling = false;
+            }
+        });
+    }
+    void stop_prewarm() {
+        { std::lock_guard<std::mutex> lock(mutex); prewarm_stop = true; }
+        prewarm_cv.notify_one();
+        if (prewarm_thread.joinable()) prewarm_thread.join();
+    }
     void* alloc(size_t n) {
         std::lock_guard<std::mutex> lock(mutex);
         auto& fp = free_pinned[n];
         if (!fp.empty()) { void* p = fp.back(); fp.pop_back(); return p; }
         auto& fg = free_pageable[n];
-        if (!fg.empty()) { void* p = fg.back(); fg.pop_back(); return p; }
+        if (!fg.empty()) { void* p = fg.back(); fg.pop_back(); if (n == prewarm_size && fg.size() < prewarm_target / 2) prewarm_cv.notify_one(); return p; }
         if (n >= min_pin_size && pinned_bytes + n <= max_pinned_bytes) {
             void* p = nullptr;
             if (cudaHostAlloc(&p, n, cudaHostAllocPortable) == cudaSuccess) {
                 pinned_bytes += n;
                 meta.emplace(p, std::make_pair(n, true));
+                ++allocated[n];
                 return p;
             }
             cudaGetLastError();
@@ -173,6 +273,7 @@ struct HostBlockPool {
         void* p = std::malloc(n);
         if (!p) throw std::bad_alloc();
         meta.emplace(p, std::make_pair(n, false));
+        ++allocated[n];
         return p;
     }
     void release(void* p) {
@@ -181,6 +282,7 @@ struct HostBlockPool {
         (is_pinned ? free_pinned[n] : free_pageable[n]).push_back(p);
     }
     ~HostBlockPool() {
+        stop_prewarm();
         for (auto& [p, info] : meta) {
             if (info.second) cudaFreeHost(p);
             else std::free(p);
@@ -215,8 +317,9 @@ int run_server(const ServerConfig& config) {
         WorkerPool pool(config.devices);
         int32_t* bt[2]{}; std::vector<cudaEvent_t> events[2]; std::vector<unsigned> generations(config.max_batch);
         struct Guard {
-            WorkerPool& pool; int32_t** bt; std::vector<cudaEvent_t>* events;
+            WorkerPool& pool; int32_t** bt; std::vector<cudaEvent_t>* events; char* tail_stage = nullptr;
             ~Guard() {
+                if (tail_stage) cudaFreeHost(tail_stage);
                 try { pool.run_all([&](int r, Inkling2Worker& w) { for(auto e:events[r]) if(e) cudaEventDestroy(e); if (bt[r]) cudaFreeHost(bt[r]); w.destroy(); }); } catch (...) {}
             }
         } guard{pool, bt, events};
@@ -235,12 +338,14 @@ int run_server(const ServerConfig& config) {
             CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&bt[r]), static_cast<size_t>(config.max_batch) * 4 * max_blocks * sizeof(int32_t), cudaHostAllocDefault));
         });
         pool.run_all([&](int r, Inkling2Worker&) { events[r].resize(static_cast<size_t>(config.max_batch)*4); for(auto& e:events[r]) CUDA_CHECK(cudaEventCreateWithFlags(&e,cudaEventDisableTiming)); });
+        CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&guard.tail_stage), tail_bytes * static_cast<size_t>(config.tp), cudaHostAllocPortable));
         HostBlockPool host_pool;
         host_pool.min_pin_size = tail_bytes * static_cast<size_t>(config.tp);
-        host_pool.max_pinned_bytes = 2ULL << 30;
+        host_pool.max_pinned_bytes = 0;
+        AsyncTailCopier tail_copier;
         KvTransferOps ops;
         ops.alloc_host=[&](size_t n) { return host_pool.alloc(n); };
-        ops.free_host=[&](void* p) { host_pool.release(p); };
+        ops.free_host=[&](void* p) { tail_copier.wait_if(p); host_pool.release(p); };
         ops.block_d2h = [&](int b, void* dst) { pool.run_all([&](int r, Inkling2Worker& w) { w.copy_kv_block_d2h(b,static_cast<char*>(dst)+r*block_bytes); CUDA_CHECK(cudaStreamSynchronize(w.stream)); }); };
         ops.block_h2d = [&](int b, const void* src) { pool.run_all([&](int r, Inkling2Worker& w) { w.copy_kv_block_h2d(b,static_cast<const char*>(src)+r*block_bytes); CUDA_CHECK(cudaStreamSynchronize(w.stream)); }); };
         ops.blocks_d2h_batch = [&](const auto& batch) { pool.run_all([&](int r, Inkling2Worker& w) { for(auto [b,dst]:batch) w.copy_kv_block_d2h(b,static_cast<char*>(dst)+r*block_bytes); CUDA_CHECK(cudaStreamSynchronize(w.stream)); }); };
@@ -248,13 +353,14 @@ int run_server(const ServerConfig& config) {
         ops.block_partial_h2d = [&](int b, const void* src, int) { ops.block_h2d(b, src); };
         ops.block_d2d = [&](int d, int s) { pool.run_all([&](int, Inkling2Worker& w) { w.copy_kv_block_d2d(d,s); }); };
         ops.block_partial_d2d = [&](int d, int s, int n) { pool.run_all([&](int, Inkling2Worker& w) { w.copy_kv_block_partial_d2d(d,s,n); }); };
-        ops.tail_d2h = [&](int s, void* dst) { pool.run_all([&](int r, Inkling2Worker& w) { w.snapshot_slot_tail_d2h(s,static_cast<char*>(dst)+r*tail_bytes); CUDA_CHECK(cudaStreamSynchronize(w.stream)); }); };
-        ops.tail_h2d = [&](int s, const void* src) { pool.run_all([&](int r, Inkling2Worker& w) { w.restore_slot_tail_h2d(s,static_cast<const char*>(src)+r*tail_bytes); CUDA_CHECK(cudaStreamSynchronize(w.stream)); }); };
+        ops.tail_d2h = [&](int s, void* dst) { tail_copier.wait(); pool.run_all([&](int r, Inkling2Worker& w) { w.snapshot_slot_tail_d2h(s,guard.tail_stage+static_cast<size_t>(r)*tail_bytes); CUDA_CHECK(cudaStreamSynchronize(w.stream)); }); tail_copier.enqueue(dst, guard.tail_stage, tail_bytes * static_cast<size_t>(config.tp)); };
+        ops.tail_h2d = [&](int s, const void* src) { tail_copier.wait(); pool.run_all([&](int r, Inkling2Worker& w) { w.restore_slot_tail_h2d(s,static_cast<const char*>(src)+r*tail_bytes); CUDA_CHECK(cudaStreamSynchronize(w.stream)); }); };
         ops.tail_d2d = [&](int d, int s) { pool.run_all([&](int, Inkling2Worker& w) { w.copy_slot_tail_d2d(d,s); }); };
         ops.reset_slot = [&](int s) { pool.run_all([&](int, Inkling2Worker& w) { w.reset_slot_state(s); }); };
         ops.set_block_table = [&](int s, const int32_t* p, int n) { unsigned generation=generations[s]++; size_t idx=static_cast<size_t>(s)*4+generation%4; pool.run_all([&](int r, Inkling2Worker& w) { if(generation>=4) CUDA_CHECK(cudaEventSynchronize(events[r][idx])); int32_t* dst=bt[r]+idx*max_blocks; if(n) std::copy_n(p,n,dst); w.set_slot_block_table(s,dst,n); CUDA_CHECK(cudaEventRecord(events[r][idx],w.stream)); }); };
         KvCacheConfig kc; kc.tp_size=config.tp; kc.max_batch=config.max_batch; kc.max_context=config.max_context; kc.num_gpu_blocks=blocks; kc.kv_block_bytes=block_bytes; kc.tail_snapshot_bytes=tail_bytes;
         kc.max_cpu_blocks=static_cast<size_t>((double(config.cpu_kv_gb)*1024*1024*1024)/(config.tp*double(block_bytes))); kc.max_cpu_tail_slots=config.cpu_tail_slots;
+        host_pool.start_prewarm(block_bytes * static_cast<size_t>(config.tp), 64, kc.max_cpu_blocks);
         KvPrefixCacheManager kv(kc, ops);
         ServerIpc ipc;
         IpcReadyInfo ready; ready.model=config.model; ready.max_batch=config.max_batch; ready.max_context=config.max_context; ready.gpu_kv_blocks=blocks; ready.gpu_kv_tokens=int64_t(blocks)*32; ready.cpu_kv_blocks=kc.max_cpu_blocks;

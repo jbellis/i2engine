@@ -260,13 +260,13 @@ class ReplicaRouter:
                 i, r = item
                 length = len(tokens)
                 uncached = max(32, length - matches[i])
-                est_work = uncached * (1.0 + length / 65536.0)
+                est_work = uncached * (1.0 + length / 524288.0)
                 capacity = int((r.client.ready or {}).get('gpu_kv_tokens') or 1000000)
                 decayed = r.sticky_work * math.exp(-max(0.0, now - r.sticky_ts) / 180.0) if r.sticky_ts > 0.0 else 0.0
                 value = (
                     (r.in_flight_prefill_tokens + est_work) / (10000.0 * r.prefill_weight)
-                    + (r.in_flight_reqs + 1) * 0.90 / r.decode_weight
-                    + 0.18 * decayed
+                    + (r.in_flight_reqs + 1) * 1.20 / r.decode_weight
+                    + 0.50 * decayed
                 )
                 cap = r.soft_prompt_cap if r.soft_prompt_cap is not None else int(capacity * .55)
                 if length > cap:
@@ -276,13 +276,13 @@ class ReplicaRouter:
                 return value, r.in_flight_reqs, i
             best_i, best = min(connected, key=score)
         uncached = max(32, len(tokens) - matches[best_i])
-        prefill_work = uncached * (1.0 + len(tokens) / 65536.0)
+        prefill_work = uncached * (1.0 + len(tokens) / 524288.0)
         if hashes:
             self._record_hash(hashes[-1], best_i)
         if best.sticky_ts > 0.0:
             best.sticky_work *= math.exp(-max(0.0, now - best.sticky_ts) / 180.0)
         best.sticky_ts = now
-        best.sticky_work += prefill_work / (10000.0 * best.prefill_weight) + (0.90 / best.decode_weight if cold else 0.0)
+        best.sticky_work += prefill_work / (10000.0 * best.prefill_weight) + (1.20 / best.decode_weight if cold else 0.0)
         best.in_flight_reqs += 1
         best.in_flight_tokens += len(tokens)
         best.in_flight_prefill_tokens += prefill_work
@@ -567,7 +567,7 @@ def auto_replica_specs(a):
                   cpu_tail_slots=72, speed_weight=1.0, prefill_weight=1.0, decode_weight=1.0) for idx in large]
     specs += [dict(tp=2, devices=f'{smaller[i][0]},{smaller[i+1][0]}', max_batch=10,
                    prefill_chunk=2048, gpu_mem_util=.95, gpu_reserve_gb=.35,
-                   cpu_kv_gb=8.0, cpu_tail_slots=112, speed_weight=.42, prefill_weight=.28, decode_weight=.62,
+                   cpu_kv_gb=8.0, cpu_tail_slots=112, speed_weight=.46, prefill_weight=.45, decode_weight=.85,
                    soft_prompt_cap=24000)
               for i in range(0, len(smaller) - 1, 2)]
     return specs

@@ -229,10 +229,19 @@ __device__ __forceinline__ bf16* kv_store_address(bf16* cache, bf16* pool, const
 
 __global__ void commit_local_kv_ring_kernel(const bf16* k, const bf16* v, bf16* kc, bf16* vc, const int32_t* cu, const int32_t* ids, const int32_t* starts, int dim) {
     int b=blockIdx.x, len=cu[b+1]-cu[b], begin=cu[b];
-    for (size_t i=size_t(blockIdx.y)*blockDim.x+threadIdx.x; i<size_t(min(len,Inkling2Worker::kLocalKvStride))*dim; i+=size_t(gridDim.y)*blockDim.x) {
-        int qi=max(0,len-Inkling2Worker::kLocalKvStride)+int(i/dim), c=i%dim;
-        size_t dst=(size_t(ids[b])*Inkling2Worker::kLocalKvStride+(starts[b]+qi)%Inkling2Worker::kLocalKvStride)*dim+c;
-        kc[dst]=k[size_t(begin+qi)*dim+c]; vc[dst]=v[size_t(begin+qi)*dim+c];
+    int qi0=max(0,len-Inkling2Worker::kLocalKvStride);
+    int count=min(len,Inkling2Worker::kLocalKvStride);
+    int r0=(starts[b]+qi0)%Inkling2Worker::kLocalKvStride;
+    int width=dim%8 == 0 ? dim/8 : dim;
+    for (size_t i=size_t(blockIdx.y)*blockDim.x+threadIdx.x; i<size_t(count)*width; i+=size_t(gridDim.y)*blockDim.x) {
+        int token=int(i/width), c=int(i%width), slot=r0+token;
+        if (slot>=Inkling2Worker::kLocalKvStride) slot-=Inkling2Worker::kLocalKvStride;
+        size_t dst=(size_t(ids[b])*Inkling2Worker::kLocalKvStride+slot)*dim;
+        size_t src=size_t(begin+qi0+token)*dim;
+        if (dim%8 == 0) {
+            reinterpret_cast<uint4*>(kc+dst)[c]=reinterpret_cast<const uint4*>(k+src)[c];
+            reinterpret_cast<uint4*>(vc+dst)[c]=reinterpret_cast<const uint4*>(v+src)[c];
+        } else { kc[dst+c]=k[src+c]; vc[dst+c]=v[src+c]; }
     }
 }
 __global__ void seq_max_positions(const int32_t* ids,const int32_t* pos,int T,int32_t* maxpos) {
@@ -1285,7 +1294,7 @@ void Inkling2Worker::enqueue_forward_target_body(int B, int T, int max_q_len, in
             kv_bucket == 0 ? (tree_mode ? (short_splits ? short_splits : (B <= 3 ? 8 : (B >= 7 ? 3 : 4))) : (max_q_len <= 8 ? 8 : 1)) :
             !L.is_local ? global_decode_splits(B, kv_bucket, local_kv_heads, tp_size) : local_decode_splits(B, local_kv_heads, tp_size);
         launch_inkling_attention(ap, attn_splits, buf_attn_ws, stream);
-        if (L.is_local && !fused_kv) commit_local_kv_ring_kernel<<<dim3(B,16),256,0,stream>>>(buf_k_conv,buf_v_conv,k_cache[visit],v_cache[visit],d_cu_seqlens_q_ptr,d_req_seq_ids_ptr,d_start_pos_ptr,kv_dim);
+        if (L.is_local && !fused_kv) commit_local_kv_ring_kernel<<<dim3(B,std::max(16,128/std::max(1,B))),256,0,stream>>>(buf_k_conv,buf_v_conv,k_cache[visit],v_cache[visit],d_cu_seqlens_q_ptr,d_req_seq_ids_ptr,d_start_pos_ptr,kv_dim);
         double pt4 = do_prof ? prof_stamp() : 0.0;
         if (do_prof) prof.attn_core_ms += (pt4 - pt3);
 
