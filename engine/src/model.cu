@@ -768,7 +768,7 @@ void Inkling2Worker::init(const std::string& model_dir, int dev, int tp_sz, int 
     moe_ws.sorted_token_ids = dev_alloc<int>(P);
     moe_ws.sorted_slot_ids = dev_alloc<int>(P);
     moe_ws.local_route_mask = dev_alloc<uint8_t>(max_tokens);
-    moe_ws.w2_slots = dev_alloc<float>(size_t(det_w2 ? max_tokens : 128)*8*H);
+    moe_ws.w2_slots = dev_alloc<float>(size_t(128)*8*H);
     moe_ws.sorted_expert_ids = dev_alloc<int>(P);
     moe_ws.sorted_weights = dev_alloc<float>(P);
     moe_ws.active_experts = dev_alloc<int>(local_experts);
@@ -1322,7 +1322,7 @@ void Inkling2Worker::enqueue_forward_target_body(int B, int T, int max_q_len, in
                                    buf_router_logits, cfg.n_routed_experts);
         launch_router_topk(buf_router_logits, L.gate_bias, buf_topk_ids, buf_topk_weights,
                            T, cfg.route_scale, stream);
-        const bool use_det_w2 = det_w2 && local_experts <= 128;
+        const bool use_det_w2 = det_w2 && local_experts <= 128 && T <= 128;
         launch_moe(buf_mlp_in_bf16, buf_topk_ids, buf_topk_weights, buf_moe_out,
                    T, tp_rank, tp_size, local_experts, L.moe, moe_ws, stream, tp_size > 1 || use_det_w2, use_det_w2, moe_bf16);
         double pt9 = do_prof ? prof_stamp() : 0.0;

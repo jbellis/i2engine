@@ -101,26 +101,39 @@ __global__ void route_pack_fused(const int* ids,const float* weights,int p,int r
     }
 }
 
-template<bool FP4, int NT, int K, bool BF=false>
+template<int NT, int STRIDE, typename T>
+__device__ __forceinline__ void load_b_tiles(const T* tile, int lane, int k_off, uint32_t (&b0)[NT], uint32_t (&b1)[NT]) {
+    if constexpr(NT == 1) {
+        int off=(lane/4)*STRIDE+k_off+(lane%4)*2;
+        b0[0]=*reinterpret_cast<const uint32_t*>(tile+off);
+        b1[0]=*reinterpret_cast<const uint32_t*>(tile+off+8);
+    } else {
+        #pragma unroll
+        for(int n=0;n<NT;n+=2) {
+            int row=n*8+(lane & 7)+((lane >> 4)*8);
+            int col=k_off+((lane & 8) ? 8 : 0);
+            unsigned addr=static_cast<unsigned>(__cvta_generic_to_shared(tile+row*STRIDE+col));
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
+                         : "=r"(b0[n]),"=r"(b1[n]),"=r"(b0[n+1]),"=r"(b1[n+1]) : "r"(addr));
+        }
+    }
+}
+
+template<bool FP4, int NT, int K, bool BF=false, int STAGE_K=128>
 __device__ __forceinline__ void tile_dot(const uint8_t* weights, const uint8_t* scales,
         float g_scale, int e, int mt, int chunk, int lane,
-        const std::conditional_t<BF, __nv_bfloat16, __half>* tile, float (&acc)[NT][4]) {
-    int gid=lane/4, tg=lane%4;
+        const std::conditional_t<BF, __nv_bfloat16, __half>* tile, float (&acc)[NT][4],
+        uint4& next_pack, uint2& next_scale4, uint16_t& next_scale8) {
+    int gid=lane/4;
     constexpr int CK=FP4 ? 64 : 32;
-    int64_t first=(int64_t(e)*144+mt)*(K/CK)+chunk/CK;
-    uint4 next_pack=reinterpret_cast<const uint4*>(weights)[first*32+lane];
-    uint2 next_scale4{};
-    uint16_t next_scale8=0;
-    if constexpr(FP4) next_scale4=reinterpret_cast<const uint2*>(scales)[first*8+gid];
-    else next_scale8=reinterpret_cast<const uint16_t*>(scales)[first*8+gid];
     #pragma unroll
-    for (int c=0;c<128/CK;c++) {
+    for (int c=0;c<STAGE_K/CK;c++) {
         int kc=chunk/CK+c;
         int64_t index=(int64_t(e)*144+mt)*(K/CK)+kc;
         uint4 pack=next_pack;
         uint2 scale4=next_scale4;
         uint16_t scale8=next_scale8;
-        if(c+1<128/CK) {
+        if(chunk+c*CK+CK<K) {
             next_pack=reinterpret_cast<const uint4*>(weights)[(index+1)*32+lane];
             if constexpr(FP4) next_scale4=reinterpret_cast<const uint2*>(scales)[(index+1)*8+gid];
             else next_scale8=reinterpret_cast<const uint16_t*>(scales)[(index+1)*8+gid];
@@ -162,11 +175,11 @@ __device__ __forceinline__ void tile_dot(const uint8_t* weights, const uint8_t* 
             }
             uint32_t a0=BF ? half2_to_bf16x2_u32(h0) : reinterpret_cast<const uint32_t&>(h0), a1=BF ? half2_to_bf16x2_u32(h1) : reinterpret_cast<const uint32_t&>(h1);
             uint32_t a2=BF ? half2_to_bf16x2_u32(h2) : reinterpret_cast<const uint32_t&>(h2), a3=BF ? half2_to_bf16x2_u32(h3) : reinterpret_cast<const uint32_t&>(h3);
+            uint32_t bs0[NT],bs1[NT];
+            load_b_tiles<NT,STAGE_K+8>(tile,lane,c*CK+kg*16,bs0,bs1);
             #pragma unroll
             for(int n=0;n<NT;n++) {
-                int off=(gid+n*8)*136+c*CK+kg*16+tg*2;
-                uint32_t b0=*reinterpret_cast<const uint32_t*>(tile+off);
-                uint32_t b1=*reinterpret_cast<const uint32_t*>(tile+off+8);
+                uint32_t b0=bs0[n],b1=bs1[n];
                 if constexpr(BF && FP4) {
                     mma_bf16_m16n8k16(acc[n][0],acc[n][1],acc[n][2],acc[n][3],a0,a1,a2,a3,b0,b1,acc[n][0],acc[n][1],acc[n][2],acc[n][3]);
                 } else if constexpr(FP4) {
@@ -186,33 +199,6 @@ __device__ __forceinline__ void tile_dot(const uint8_t* weights, const uint8_t* 
                 acc[n][0]+=d[n][0]*s0[0]; acc[n][1]+=d[n][1]*s0[0];
                 acc[n][2]+=d[n][2]*s1[0]; acc[n][3]+=d[n][3]*s1[0];
             }
-        }
-    }
-}
-
-template<int NT, int K>
-__device__ __forceinline__ void tile_dot_fp4_bf16_k64(const uint8_t* weights, const uint8_t* scales, int e, int mt, int chunk, int lane, const __nv_bfloat16* tile, float (&acc)[NT][4]) {
-    int gid=lane/4, tg=lane%4;
-    int64_t first=(int64_t(e)*144+mt)*(K/64)+chunk/64;
-    uint4 pack=reinterpret_cast<const uint4*>(weights)[first*32+lane];
-    uint2 sp=reinterpret_cast<const uint2*>(scales)[first*8+gid];
-    uint32_t words[4]={pack.x,pack.y,pack.z,pack.w};
-    __half2 s0_lo,s0_hi,s1_lo,s1_hi;
-    fp8x4_e4m3_to_half2x2(sp.x,s0_lo,s0_hi);
-    fp8x4_e4m3_to_half2x2(sp.y,s1_lo,s1_hi);
-    #pragma unroll
-    for(int kg=0;kg<4;kg++) {
-        __half2 h0,h1,h2,h3;
-        fp4x8_to_half2x4(words[kg],h0,h1,h2,h3);
-        __half2 sc0=(kg&1)?__high2half2(kg<2?s0_lo:s0_hi):__low2half2(kg<2?s0_lo:s0_hi);
-        __half2 sc1=(kg&1)?__high2half2(kg<2?s1_lo:s1_hi):__low2half2(kg<2?s1_lo:s1_hi);
-        h0=__hmul2(h0,sc0); h2=__hmul2(h2,sc0); h1=__hmul2(h1,sc1); h3=__hmul2(h3,sc1);
-        uint32_t a0=half2_to_bf16x2_u32(h0),a1=half2_to_bf16x2_u32(h1),a2=half2_to_bf16x2_u32(h2),a3=half2_to_bf16x2_u32(h3);
-        #pragma unroll
-        for(int n=0;n<NT;n++) {
-            int off=(gid+n*8)*72+kg*16+tg*2;
-            uint32_t b0=*reinterpret_cast<const uint32_t*>(tile+off),b1=*reinterpret_cast<const uint32_t*>(tile+off+8);
-            mma_bf16_m16n8k16(acc[n][0],acc[n][1],acc[n][2],acc[n][3],a0,a1,a2,a3,b0,b1,acc[n][0],acc[n][1],acc[n][2],acc[n][3]);
         }
     }
 }
@@ -242,15 +228,22 @@ __device__ __forceinline__ void run_tile(const std::conditional_t<BF, __nv_bfloa
     float g_scale=FP4 ? (FIRST ? w.g13[e] : w.g2[e]) : 1.0f;
     constexpr int STAGE=NT*8*136;
     load_tile_async<FIRST,NT,BF>(x,ws,base,mb,0,tile,tid);
+    constexpr int CK=FP4 ? 64 : 32;
+    const uint8_t* weights=FIRST ? w.w13 : w.w2;
+    const uint8_t* scales=FIRST ? w.s13 : w.s2;
+    int64_t first=(int64_t(e)*144+mt)*(K/CK);
+    uint4 next_pack=reinterpret_cast<const uint4*>(weights)[first*32+lane];
+    uint2 next_scale4{}; uint16_t next_scale8=0;
+    if constexpr(FP4) next_scale4=reinterpret_cast<const uint2*>(scales)[first*8+gid];
+    else next_scale8=reinterpret_cast<const uint16_t*>(scales)[first*8+gid];
     asm volatile("cp.async.wait_group 0;" ::: "memory");
     __syncthreads();
     for(int chunk=0;chunk<K;chunk+=128) {
         int stage=(chunk/128)&1;
         if(chunk+128<K) load_tile_async<FIRST,NT,BF>(x,ws,base,mb,chunk+128,tile+(1-stage)*STAGE,tid);
         tile_dot<FP4,NT,K,BF>(FIRST ? w.w13 : w.w2,FIRST ? w.s13 : w.s2,
-                          g_scale,e,mt,chunk,lane,tile+stage*STAGE,acc);
-        asm volatile("cp.async.wait_group 0;" ::: "memory");
-        __syncthreads();
+                          g_scale,e,mt,chunk,lane,tile+stage*STAGE,acc,next_pack,next_scale4,next_scale8);
+        if(chunk+128<K) { asm volatile("cp.async.wait_group 0;" ::: "memory"); __syncthreads(); }
     }
     if constexpr(BF && FP4) {
         #pragma unroll
@@ -299,25 +292,32 @@ __device__ __forceinline__ void load_tile_async_k64(const __nv_bfloat16* x, MoeW
     asm volatile("cp.async.commit_group;" ::: "memory");
 }
 
-template<bool FIRST, int NT, bool DET=false>
-__device__ __forceinline__ void run_tile_fp4_bf16_k64(const __nv_bfloat16* x, MoeWeights w, MoeWorkspace ws,
+template<bool FP4, bool FIRST, int NT, bool DET=false>
+__device__ __forceinline__ void run_tile_k64(const __nv_bfloat16* x, MoeWeights w, MoeWorkspace ws,
         int e, int mt, int base, int mb, __nv_bfloat16* tile, const int* tid, const float* rw, const int* slots=nullptr) {
     constexpr int K=FIRST ? H : I;
     int lane=threadIdx.x%32, gid=lane/4, tg=lane%4;
     float acc[NT][4]={};
-    float g_scale=FIRST ? w.g13[e] : w.g2[e];
+    float g_scale=FP4 ? (FIRST ? w.g13[e] : w.g2[e]) : 1.0f;
     constexpr int STAGE=NT*8*72;
     load_tile_async_k64<FIRST,NT>(x,ws,base,mb,0,tile,tid);
+    constexpr int CK=FP4 ? 64 : 32;
+    const uint8_t* weights=FIRST ? w.w13 : w.w2;
+    const uint8_t* scales=FIRST ? w.s13 : w.s2;
+    int64_t first=(int64_t(e)*144+mt)*(K/CK);
+    uint4 next_pack=reinterpret_cast<const uint4*>(weights)[first*32+lane];
+    uint2 next_scale4{}; uint16_t next_scale8=0;
+    if constexpr(FP4) next_scale4=reinterpret_cast<const uint2*>(scales)[first*8+gid];
+    else next_scale8=reinterpret_cast<const uint16_t*>(scales)[first*8+gid];
     asm volatile("cp.async.wait_group 0;" ::: "memory");
     __syncthreads();
     for(int chunk=0;chunk<K;chunk+=64) {
         int stage=(chunk/64)&1;
         if(chunk+64<K) load_tile_async_k64<FIRST,NT>(x,ws,base,mb,chunk+64,tile+(1-stage)*STAGE,tid);
-        tile_dot_fp4_bf16_k64<NT,K>(FIRST ? w.w13 : w.w2,FIRST ? w.s13 : w.s2,e,mt,chunk,lane,tile+stage*STAGE,acc);
-        asm volatile("cp.async.wait_group 0;" ::: "memory");
-        __syncthreads();
+        tile_dot<FP4,NT,K,true,64>(weights,scales,g_scale,e,mt,chunk,lane,tile+stage*STAGE,acc,next_pack,next_scale4,next_scale8);
+        if(chunk+64<K) { asm volatile("cp.async.wait_group 0;" ::: "memory"); __syncthreads(); }
     }
-    if constexpr(true) {
+    if constexpr(FP4) {
         #pragma unroll
         for(int n=0;n<NT;n++) for(int j=0;j<4;j++) acc[n][j]*=g_scale;
     }
@@ -384,7 +384,7 @@ __global__ void grouped_prefill(const std::conditional_t<BF, __nv_bfloat16, __ha
     else if(mb>8) run_tile<FP4,FIRST,2,DET,BF>(x,w,ws,e,mt,base,mb,tile,tid,rw,slots);
     else run_tile<FP4,FIRST,1,DET,BF>(x,w,ws,e,mt,base,mb,tile,tid,rw,slots);
 }
-template<bool FIRST, bool DET=false>
+template<bool FP4, bool FIRST, bool DET=false>
 __global__ void grouped_prefill_bm64_k64(const __nv_bfloat16* x,MoeWeights w,MoeWorkspace ws) {
     __shared__ __align__(16) __nv_bfloat16 tile[2*64*72];
     __shared__ int tid[64], slots[64];
@@ -394,10 +394,10 @@ __global__ void grouped_prefill_bm64_k64(const __nv_bfloat16* x,MoeWeights w,Moe
     int mt=blockIdx.x*MOE_WARPS+threadIdx.x/32;
     if(threadIdx.x<mb) { tid[threadIdx.x]=ws.sorted_token_ids[base+threadIdx.x]; rw[threadIdx.x]=ws.sorted_weights[base+threadIdx.x]; if constexpr(DET) slots[threadIdx.x]=ws.sorted_slot_ids[base+threadIdx.x]; }
     __syncthreads();
-    if(mb>32) run_tile_fp4_bf16_k64<FIRST,8,DET>(x,w,ws,e,mt,base,mb,tile,tid,rw,slots);
-    else if(mb>16) run_tile_fp4_bf16_k64<FIRST,4,DET>(x,w,ws,e,mt,base,mb,tile,tid,rw,slots);
-    else if(mb>8) run_tile_fp4_bf16_k64<FIRST,2,DET>(x,w,ws,e,mt,base,mb,tile,tid,rw,slots);
-    else run_tile_fp4_bf16_k64<FIRST,1,DET>(x,w,ws,e,mt,base,mb,tile,tid,rw,slots);
+    if(mb>32) run_tile_k64<FP4,FIRST,8,DET>(x,w,ws,e,mt,base,mb,tile,tid,rw,slots);
+    else if(mb>16) run_tile_k64<FP4,FIRST,4,DET>(x,w,ws,e,mt,base,mb,tile,tid,rw,slots);
+    else if(mb>8) run_tile_k64<FP4,FIRST,2,DET>(x,w,ws,e,mt,base,mb,tile,tid,rw,slots);
+    else run_tile_k64<FP4,FIRST,1,DET>(x,w,ws,e,mt,base,mb,tile,tid,rw,slots);
 }
 __global__ void cast_input(const __nv_bfloat16* x, __half* out, int n) {
     int i=(blockIdx.x*blockDim.x+threadIdx.x)*8;
@@ -411,14 +411,15 @@ __global__ void cast_input(const __nv_bfloat16* x, __half* out, int n) {
     }
 }
 __global__ void cast_out(float* a,__nv_bfloat16* out,int64_t n) {
-    int64_t i=(int64_t(blockIdx.x)*blockDim.x+threadIdx.x)*4;
-    if(i<n) {
-        float4 v=*reinterpret_cast<const float4*>(a+i);
-        *reinterpret_cast<float4*>(a+i)=make_float4(0.f,0.f,0.f,0.f);
-        __nv_bfloat162 lo=__floats2bfloat162_rn(v.x,v.y), hi=__floats2bfloat162_rn(v.z,v.w);
-        reinterpret_cast<__nv_bfloat162*>(out+i)[0]=lo;
-        reinterpret_cast<__nv_bfloat162*>(out+i)[1]=hi;
-    }
+    int64_t i=(int64_t(blockIdx.x)*blockDim.x+threadIdx.x)*8;
+    if(i+8<=n) {
+        float4 x=reinterpret_cast<const float4*>(a+i)[0], y=reinterpret_cast<const float4*>(a+i)[1];
+        reinterpret_cast<float4*>(a+i)[0]=make_float4(0,0,0,0);
+        reinterpret_cast<float4*>(a+i)[1]=make_float4(0,0,0,0);
+        __align__(16) __nv_bfloat162 v[4]={__floats2bfloat162_rn(x.x,x.y),__floats2bfloat162_rn(x.z,x.w),
+                                            __floats2bfloat162_rn(y.x,y.y),__floats2bfloat162_rn(y.z,y.w)};
+        *reinterpret_cast<int4*>(out+i)=*reinterpret_cast<int4*>(v);
+    } else for(int64_t j=i;j<n;j++) { out[j]=__float2bfloat16_rn(a[j]); a[j]=0; }
 }
 
 }
@@ -429,15 +430,19 @@ void launch_moe(const __nv_bfloat16* x,const int* ids,const float* rw,__nv_bfloa
     else {
         int chunks=(p+255)/256;
         chunk_histogram<<<chunks,256,ne*sizeof(int),stream>>>(ids,p,rank,tp,ne,ws.chunk_counts);
-        chunk_prefix<<<1,1024,0,stream>>>(ne,chunks,(t>1024 && moe_bf16 && w.nvfp4) ? 64 : 32,ws);
+        chunk_prefix<<<1,1024,0,stream>>>(ne,chunks,(t>=512 && moe_bf16) ? 64 : 32,ws);
         chunk_scatter<<<chunks,256,8*ne*sizeof(int),stream>>>(ids,rw,p,rank,tp,ne,ws);
         if(det_w2) route_masks<<<(t+255)/256,256,0,stream>>>(ids,ws.local_route_mask,t,rank,tp,ne);
     }
     if(!moe_bf16) cast_input<<<(size_t(t)*H/8+255)/256,256,0,stream>>>(x,ws.x_fp16,t*H);
-    if(t>1024 && moe_bf16 && w.nvfp4) {
-        grouped_prefill_bm64_k64<true><<<dim3(144/MOE_WARPS,(p+63)/64+ne),32*MOE_WARPS,0,stream>>>(x,w,ws);
-        if(det_w2) grouped_prefill_bm64_k64<false,true><<<dim3(144/MOE_WARPS,(p+63)/64+ne),32*MOE_WARPS,0,stream>>>(x,w,ws);
-        else grouped_prefill_bm64_k64<false,false><<<dim3(144/MOE_WARPS,(p+63)/64+ne),32*MOE_WARPS,0,stream>>>(x,w,ws);
+    if(t>=512 && moe_bf16 && w.nvfp4) {
+        grouped_prefill_bm64_k64<true,true><<<dim3(144/MOE_WARPS,(p+63)/64+ne),32*MOE_WARPS,0,stream>>>(x,w,ws);
+        if(det_w2) grouped_prefill_bm64_k64<true,false,true><<<dim3(144/MOE_WARPS,(p+63)/64+ne),32*MOE_WARPS,0,stream>>>(x,w,ws);
+        else grouped_prefill_bm64_k64<true,false,false><<<dim3(144/MOE_WARPS,(p+63)/64+ne),32*MOE_WARPS,0,stream>>>(x,w,ws);
+    } else if(t>=512 && moe_bf16) {
+        grouped_prefill_bm64_k64<false,true><<<dim3(144/MOE_WARPS,(p+63)/64+ne),32*MOE_WARPS,0,stream>>>(x,w,ws);
+        if(det_w2) grouped_prefill_bm64_k64<false,false,true><<<dim3(144/MOE_WARPS,(p+63)/64+ne),32*MOE_WARPS,0,stream>>>(x,w,ws);
+        else grouped_prefill_bm64_k64<false,false,false><<<dim3(144/MOE_WARPS,(p+63)/64+ne),32*MOE_WARPS,0,stream>>>(x,w,ws);
     } else if(t>128 && moe_bf16) {
         if(w.nvfp4) {
             grouped_prefill<true,true,false,true><<<dim3(144/MOE_WARPS,(p+31)/32+ne),32*MOE_WARPS,0,stream>>>(x,w,ws);
@@ -476,6 +481,6 @@ void launch_moe(const __nv_bfloat16* x,const int* ids,const float* rw,__nv_bfloa
         if(det_w2 && ne<=128) grouped<false,false,true><<<dim3(144/MOE_WARPS,ne),32*MOE_WARPS,0,stream>>>(ws.x_fp16,w,ws);
         else grouped<false,false><<<dim3(144/MOE_WARPS,ne),32*MOE_WARPS,0,stream>>>(ws.x_fp16,w,ws);
     }
-    if (!skip_cast_out && !det_w2) cast_out<<<(size_t(t)*H/4+255)/256,256,0,stream>>>(ws.accum,out,int64_t(t)*H);
+    if (!skip_cast_out && !det_w2) cast_out<<<((size_t(t)*H+7)/8+255)/256,256,0,stream>>>(ws.accum,out,int64_t(t)*H);
 }
 }
