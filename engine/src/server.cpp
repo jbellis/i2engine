@@ -1,0 +1,322 @@
+#include "server.hpp"
+
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+#include <string>
+
+namespace i2m {
+namespace {
+int parse_int(const std::string& s) {
+    size_t n = 0;
+    int value = std::stoi(s, &n);
+    if (n != s.size()) throw std::runtime_error("invalid integer: " + s);
+    return value;
+}
+float parse_float(const std::string& s) {
+    size_t n = 0;
+    float value = std::stof(s, &n);
+    if (n != s.size() || !std::isfinite(value)) throw std::runtime_error("invalid number: " + s);
+    return value;
+}
+}
+
+ServerConfig parse_server_args(int argc, char** argv) {
+    ServerConfig c;
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--serve") continue;
+        if (i + 1 >= argc) throw std::runtime_error("missing value for " + arg);
+        std::string value = argv[++i];
+        if (arg == "--socket") c.socket = value;
+        else if (arg == "--model") c.model = value;
+        else if (arg == "--tp") c.tp = parse_int(value);
+        else if (arg == "--devices") {
+            c.devices.clear();
+            size_t start = 0;
+            for (;;) {
+                size_t end = value.find(',', start);
+                c.devices.push_back(parse_int(value.substr(start, end - start)));
+                if (end == std::string::npos) break;
+                start = end + 1;
+            }
+        } else if (arg == "--max-batch") c.max_batch = parse_int(value);
+        else if (arg == "--max-context") c.max_context = parse_int(value);
+        else if (arg == "--prefill-chunk") c.prefill_chunk = parse_int(value);
+        else if (arg == "--gpu-mem-util") c.gpu_mem_util = parse_float(value);
+        else if (arg == "--cpu-kv-gb") c.cpu_kv_gb = parse_float(value);
+        else if (arg == "--cpu-tail-slots") c.cpu_tail_slots = parse_int(value);
+        else if (arg == "--tree-size") c.tree_size = parse_int(value);
+        else if (arg == "--tree-tau") c.tree_tau = parse_float(value);
+        else throw std::runtime_error("unknown server argument: " + arg);
+    }
+    if (c.tree_size == 0) c.tree_size = 5;
+    if (c.socket.empty() || c.model.empty() || (c.tp != 1 && c.tp != 2) ||
+        c.devices.size() != static_cast<size_t>(c.tp) || c.devices[0] < 0 ||
+        (c.tp == 2 && (c.devices[1] < 0 || c.devices[0] == c.devices[1])) ||
+        c.max_batch <= 0 || c.max_batch > std::numeric_limits<int>::max() / 16 ||
+        c.max_context <= 0 || c.prefill_chunk <= 0 || c.gpu_mem_util <= 0 ||
+        c.gpu_mem_util > 1 || c.cpu_kv_gb < 0 || c.cpu_tail_slots < 0 ||
+        c.tree_size < 1 || c.tree_size > 16 || c.tree_tau <= 0)
+        throw std::runtime_error("invalid server configuration");
+    return c;
+}
+}
+
+#include "server_ipc.hpp"
+#include "kv_cache.hpp"
+#include "model.hpp"
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <csignal>
+#include <cstring>
+#include <deque>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <thread>
+
+namespace i2m {
+namespace {
+std::atomic<bool> g_stop_requested{false};
+void stop_signal(int) { g_stop_requested.store(true); }
+
+class WorkerPool {
+    std::vector<std::unique_ptr<Inkling2Worker>> workers_;
+    std::vector<std::thread> threads_;
+    std::mutex mu_;
+    std::condition_variable start_, done_;
+    std::function<void(int, Inkling2Worker&)> task_;
+    unsigned generation_ = 0;
+    int remaining_ = 0;
+    bool stopping_ = false;
+    std::exception_ptr error_;
+public:
+    explicit WorkerPool(const std::vector<int>& devices) {
+        for (size_t i = 0; i < devices.size(); ++i) workers_.push_back(std::make_unique<Inkling2Worker>());
+        try {
+            for (size_t i = 0; i < devices.size(); ++i) threads_.emplace_back([this, i, dev=devices[i]] {
+                unsigned seen = 0;
+                cudaError_t device_error = cudaSetDevice(dev);
+                for (;;) {
+                    std::unique_lock lock(mu_);
+                    start_.wait(lock, [&] { return stopping_ || generation_ != seen; });
+                    if (stopping_) return;
+                    seen = generation_;
+                    auto task = task_;
+                    lock.unlock();
+                    try {
+                        if (device_error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(device_error));
+                        task(static_cast<int>(i), *workers_[i]);
+                    } catch (...) { std::lock_guard guard(mu_); if (!error_) error_ = std::current_exception(); }
+                    lock.lock();
+                    if (--remaining_ == 0) done_.notify_one();
+                }
+            });
+        } catch (...) { shutdown(); throw; }
+    }
+    void shutdown() {
+        { std::lock_guard lock(mu_); stopping_ = true; }
+        start_.notify_all();
+        for (auto& t : threads_) if (t.joinable()) t.join();
+    }
+    ~WorkerPool() { shutdown(); }
+    template<class F> void run_all(F f) {
+        std::unique_lock lock(mu_);
+        task_ = f; remaining_ = static_cast<int>(workers_.size()); error_ = nullptr; ++generation_;
+        start_.notify_all();
+        done_.wait(lock, [&] { return remaining_ == 0; });
+        if (error_) std::rethrow_exception(error_);
+    }
+    Inkling2Worker& first() { return *workers_[0]; }
+};
+struct ActiveRequest {
+    uint64_t id = 0;
+    std::vector<int32_t> prompt_tokens, stop_token_ids, target_prefill_tokens, committed_tokens;
+    int max_tokens = 0, slot = -1, cached_tokens = 0, prefill_pos = 0, cur_pos = 0, emitted_tokens = 0;
+    SamplingParams sampling;
+    bool prefill_done_sent = false, resuming_preempted_decode = false, in_decode = false;
+    int32_t cur_token = 0;
+};
+bool is_stop(const ActiveRequest& r, int32_t token) {
+    return std::find(r.stop_token_ids.begin(), r.stop_token_ids.end(), token) != r.stop_token_ids.end();
+}
+}
+
+int run_server(const ServerConfig& config) {
+    g_stop_requested = false;
+    std::signal(SIGINT, stop_signal); std::signal(SIGTERM, stop_signal); std::signal(SIGPIPE, SIG_IGN);
+    try {
+        const int max_tok = std::max(config.prefill_chunk, config.max_batch * Inkling2Worker::kMaxTreeSize);
+        DualGpuComm comm;
+        struct CommGuard { DualGpuComm& c; bool active = false; ~CommGuard() { if (active) c.destroy(); } } comm_guard{comm};
+        if (config.tp == 2) {
+            comm.init(config.devices[0], config.devices[1], static_cast<size_t>(max_tok) * 2304 * sizeof(__nv_bfloat16));
+            comm_guard.active = true;
+        }
+        WorkerPool pool(config.devices);
+        void* bounce[2]{}; int32_t* bt[2]{};
+        struct Guard {
+            WorkerPool& pool; void** bounce; int32_t** bt;
+            ~Guard() {
+                try { pool.run_all([&](int r, Inkling2Worker& w) { if (bt[r]) cudaFreeHost(bt[r]); if (bounce[r]) cudaFreeHost(bounce[r]); w.destroy(); }); } catch (...) {}
+            }
+        } guard{pool, bounce, bt};
+        pool.run_all([&](int r, Inkling2Worker& w) { w.init(config.model, config.devices[r], config.tp, r, config.tp == 2 ? &comm : nullptr, config.max_batch, config.max_context, max_tok, -1); });
+        size_t free_blocks[2]{};
+        pool.run_all([&](int r, Inkling2Worker& w) { free_blocks[r] = w.estimate_free_kv_blocks(config.gpu_mem_util); });
+        size_t min_blocks = free_blocks[0];
+        if (config.tp == 2) min_blocks = std::min(min_blocks, free_blocks[1]);
+        if (min_blocks < 64 || min_blocks > static_cast<size_t>(std::numeric_limits<int>::max())) throw std::runtime_error("invalid available GPU KV block count");
+        int blocks = static_cast<int>(min_blocks);
+        pool.run_all([&](int, Inkling2Worker& w) { w.allocate_kv_pool(blocks); });
+        const size_t block_bytes = pool.first().kv_block_bytes(), tail_bytes = pool.first().tail_snapshot_bytes();
+        const int max_blocks = pool.first().max_blocks_per_seq, vocab = pool.first().cfg.unpadded_vocab_size;
+        pool.run_all([&](int r, Inkling2Worker&) {
+            CUDA_CHECK(cudaHostAlloc(&bounce[r], std::max(block_bytes, tail_bytes), cudaHostAllocDefault));
+            CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&bt[r]), static_cast<size_t>(config.max_batch) * max_blocks * sizeof(int32_t), cudaHostAllocDefault));
+        });
+        KvTransferOps ops;
+        ops.block_d2h = [&](int b, void* dst) { pool.run_all([&](int r, Inkling2Worker& w) { w.copy_kv_block_d2h(b, bounce[r]); CUDA_CHECK(cudaStreamSynchronize(w.stream)); std::memcpy(static_cast<char*>(dst)+r*block_bytes, bounce[r], block_bytes); }); };
+        ops.block_h2d = [&](int b, const void* src) { pool.run_all([&](int r, Inkling2Worker& w) { std::memcpy(bounce[r], static_cast<const char*>(src)+r*block_bytes, block_bytes); w.copy_kv_block_h2d(b, bounce[r]); CUDA_CHECK(cudaStreamSynchronize(w.stream)); }); };
+        ops.block_partial_h2d = [&](int b, const void* src, int) { ops.block_h2d(b, src); };
+        ops.block_d2d = [&](int d, int s) { pool.run_all([&](int, Inkling2Worker& w) { w.copy_kv_block_d2d(d,s); }); };
+        ops.block_partial_d2d = [&](int d, int s, int n) { pool.run_all([&](int, Inkling2Worker& w) { w.copy_kv_block_partial_d2d(d,s,n); }); };
+        ops.tail_d2h = [&](int s, void* dst) { pool.run_all([&](int r, Inkling2Worker& w) { w.snapshot_slot_tail_d2h(s,bounce[r]); CUDA_CHECK(cudaStreamSynchronize(w.stream)); std::memcpy(static_cast<char*>(dst)+r*tail_bytes,bounce[r],tail_bytes); }); };
+        ops.tail_h2d = [&](int s, const void* src) { pool.run_all([&](int r, Inkling2Worker& w) { std::memcpy(bounce[r],static_cast<const char*>(src)+r*tail_bytes,tail_bytes); w.restore_slot_tail_h2d(s,bounce[r]); CUDA_CHECK(cudaStreamSynchronize(w.stream)); }); };
+        ops.tail_d2d = [&](int d, int s) { pool.run_all([&](int, Inkling2Worker& w) { w.copy_slot_tail_d2d(d,s); }); };
+        ops.reset_slot = [&](int s) { pool.run_all([&](int, Inkling2Worker& w) { w.reset_slot_state(s); }); };
+        ops.set_block_table = [&](int s, const int32_t* p, int n) { pool.run_all([&](int r, Inkling2Worker& w) { int32_t* dst=bt[r]+static_cast<size_t>(s)*max_blocks; if (n) std::copy_n(p,n,dst); w.set_slot_block_table(s,dst,n); CUDA_CHECK(cudaStreamSynchronize(w.stream)); }); };
+        KvCacheConfig kc; kc.tp_size=config.tp; kc.max_batch=config.max_batch; kc.max_context=config.max_context; kc.num_gpu_blocks=blocks; kc.kv_block_bytes=block_bytes; kc.tail_snapshot_bytes=tail_bytes;
+        kc.max_cpu_blocks=static_cast<size_t>((double(config.cpu_kv_gb)*1024*1024*1024)/(config.tp*double(block_bytes))); kc.max_cpu_tail_slots=config.cpu_tail_slots;
+        KvPrefixCacheManager kv(kc, ops);
+        ServerIpc ipc;
+        IpcReadyInfo ready; ready.model=config.model; ready.max_batch=config.max_batch; ready.max_context=config.max_context; ready.gpu_kv_blocks=blocks; ready.gpu_kv_tokens=int64_t(blocks)*32; ready.cpu_kv_blocks=kc.max_cpu_blocks;
+        ipc.start(config.socket,ready);
+        std::cerr << "Serving devices"; for (int d:config.devices) std::cerr << ' ' << d;
+        std::cerr << "; GPU KV blocks=" << blocks << " tokens=" << ready.gpu_kv_tokens << "; CPU blocks=" << kc.max_cpu_blocks << " tails=" << kc.max_cpu_tail_slots << "; batch=" << config.max_batch << " context=" << config.max_context << "; socket=" << config.socket << '\n';
+        using Req = std::shared_ptr<ActiveRequest>;
+        std::deque<Req> waiting, preempted;
+        std::vector<Req> active;
+        uint64_t generated=0, steps=0; int64_t accepted_total=0;
+        bool shutdown=false;
+        auto remove_active = [&](const Req& r) { active.erase(std::remove(active.begin(),active.end(),r),active.end()); };
+        auto cancel = [&](const Req& r) { if (r->slot>=0) { kv.release_slot(r->slot,r->committed_tokens,0,false); r->slot=-1; } };
+        auto done = [&](const Req& r, const char* reason) { ipc.send_done(r->id,reason,static_cast<int>(r->prompt_tokens.size()),r->cached_tokens,r->emitted_tokens); };
+        auto commands = [&](bool idle) {
+            std::vector<IpcCommand> cmds; if (idle) ipc.wait_for_commands(cmds,5); else ipc.drain_commands(cmds);
+            for (auto& c:cmds) {
+                if (c.type==IpcCommandType::Shutdown) { shutdown=true; break; }
+                if (c.type==IpcCommandType::ClientDisconnected) { for (auto& r:active) cancel(r); active.clear(); waiting.clear(); preempted.clear(); continue; }
+                if (c.type==IpcCommandType::Cancel) {
+                    auto eraseq=[&](std::deque<Req>& q) { for (auto it=q.begin(); it!=q.end();) { if ((*it)->id==c.id) { done(*it,"cancelled"); it=q.erase(it); } else ++it; } };
+                    eraseq(waiting); eraseq(preempted);
+                    for (auto it=active.begin();it!=active.end();) { if ((*it)->id==c.id) { cancel(*it); done(*it,"cancelled"); it=active.erase(it); } else ++it; } continue;
+                }
+                if (c.type==IpcCommandType::Stats) {
+                    auto s=kv.stats(); IpcStatsPayload p; for (auto& r:active) (r->in_decode?p.active_decode:p.active_prefill)++;
+                    p.waiting=static_cast<int>(waiting.size()+preempted.size()); p.gpu_blocks_active=s.gpu_blocks_active; p.gpu_blocks_cached=s.gpu_blocks_cached; p.gpu_blocks_free=s.gpu_blocks_free; p.gpu_blocks_total=s.gpu_blocks_total; p.cpu_blocks_cached=s.cpu_blocks_cached; p.cpu_blocks_max=s.cpu_blocks_max; p.cpu_tails_cached=s.cpu_tails_cached; p.cpu_tails_max=s.cpu_tails_max; p.prefix_hits=s.prefix_hits; p.prefix_misses=s.prefix_misses; p.cpu_block_restores=s.cpu_block_restores; p.cpu_tail_restores=s.cpu_tail_restores; p.cached_tokens_total=s.total_matched_tokens; p.prompt_tokens_total=s.total_prompt_tokens; p.gen_tokens_total=generated; p.mean_accept_len=steps?double(accepted_total)/steps:1.0; ipc.send_stats(p); continue;
+                }
+                if (c.type!=IpcCommandType::Submit) continue;
+                if (!c.parse_error.empty()) { ipc.send_error(c.id,c.parse_error); continue; }
+                if (c.tokens.empty() || c.tokens.size()>=static_cast<size_t>(config.max_context) || c.max_tokens<1 || !std::isfinite(c.temperature) || c.temperature<0 || !std::isfinite(c.top_p) || c.top_p<=0 || c.top_p>1 || std::any_of(c.tokens.begin(),c.tokens.end(),[&](int32_t t){return t<0||t>=vocab;})) { ipc.send_error(c.id,"invalid request parameters"); continue; }
+                auto r=std::make_shared<ActiveRequest>(); r->id=c.id; r->prompt_tokens=std::move(c.tokens); r->max_tokens=c.max_tokens; r->sampling={c.temperature,c.top_p,c.seed}; r->stop_token_ids=std::move(c.stop_token_ids); waiting.push_back(r);
+            }
+        };
+        auto capacity = [&](const Req& r, int required) {
+            while (!kv.ensure_slot_capacity(r->slot,required)) {
+                Req victim;
+                for (auto& v:active) if (v!=r && (!victim || ((!v->in_decode && !v->resuming_preempted_decode) && (victim->in_decode || victim->resuming_preempted_decode)) || ((v->in_decode || v->resuming_preempted_decode)==(victim->in_decode || victim->resuming_preempted_decode) && v->id>victim->id))) victim=v;
+                if (!victim) return false;
+                kv.preempt_slot_to_cpu(victim->slot,victim->committed_tokens,static_cast<int>(victim->committed_tokens.size())); victim->slot=-1; remove_active(victim);
+                if (victim->resuming_preempted_decode) victim->committed_tokens=victim->target_prefill_tokens;
+                if (victim->in_decode || victim->resuming_preempted_decode) { victim->in_decode=false; victim->resuming_preempted_decode=true; preempted.push_back(victim); }
+                else { victim->prefill_pos=0; victim->committed_tokens.clear(); waiting.push_front(victim); }
+            }
+            return true;
+        };
+        while (!shutdown && !g_stop_requested.load()) {
+            commands(active.empty() && waiting.empty() && preempted.empty());
+            if (shutdown || g_stop_requested.load()) break;
+            while (active.size()<static_cast<size_t>(config.max_batch) && (!preempted.empty() || !waiting.empty())) {
+                bool resume=!preempted.empty(); auto& q=resume?preempted:waiting; Req r=q.front();
+                std::vector<int32_t> lookup=resume?r->committed_tokens:r->prompt_tokens;
+                if (resume) lookup.push_back(r->cur_token);
+                int initial=std::min(static_cast<int>(resume?r->committed_tokens.size():r->prompt_tokens.size()),config.prefill_chunk);
+                auto a=kv.acquire_slot_for_prompt(lookup,initial);
+                if (!a.ok) { if (active.empty()) { ipc.send_error(r->id,"insufficient KV capacity"); q.pop_front(); } break; }
+                q.pop_front(); r->slot=a.slot;
+                if (resume) {
+                    if (a.matched_tokens==r->cur_pos) { r->in_decode=true; r->resuming_preempted_decode=false; }
+                    else { r->in_decode=false; r->resuming_preempted_decode=true; r->target_prefill_tokens=r->committed_tokens; r->prefill_pos=a.matched_tokens; r->committed_tokens.resize(a.matched_tokens); }
+                } else { r->cached_tokens=a.matched_tokens; r->prefill_pos=a.matched_tokens; r->target_prefill_tokens=r->prompt_tokens; r->committed_tokens.assign(r->prompt_tokens.begin(),r->prompt_tokens.begin()+a.matched_tokens); }
+                active.push_back(r);
+            }
+            std::vector<Req> candidates;
+            for (auto& r:active) if (!r->in_decode) candidates.push_back(r);
+            std::sort(candidates.begin(),candidates.end(),[](const Req& a,const Req& b) { return a->target_prefill_tokens.size()-a->prefill_pos < b->target_prefill_tokens.size()-b->prefill_pos; });
+            std::vector<PrefillItem> items; std::vector<Req> packed; int budget=config.prefill_chunk;
+            for (auto& r:candidates) {
+                if (!budget || r->slot<0) continue;
+                int rem=static_cast<int>(r->target_prefill_tokens.size())-r->prefill_pos, take=std::min(rem,budget);
+                if (take<=0) continue;
+                if (!capacity(r,r->prefill_pos+take)) { ipc.send_error(r->id,"insufficient KV capacity"); cancel(r); remove_active(r); continue; }
+                // A prior packed request may have been preempted; remove it before submission.
+                for (size_t i=0;i<packed.size();) { if (packed[i]->slot<0) { budget+=items[i].num_tokens; packed.erase(packed.begin()+i); items.erase(items.begin()+i); } else ++i; }
+                items.push_back({r->slot,r->prefill_pos,r->target_prefill_tokens.data()+r->prefill_pos,take,take==rem,r->sampling}); packed.push_back(r); budget-=take;
+            }
+            for (size_t i=0;i<packed.size();) { if (packed[i]->slot<0) { packed.erase(packed.begin()+i); items.erase(items.begin()+i); } else ++i; }
+            if (!items.empty()) {
+                std::vector<int32_t> first;
+                pool.run_all([&](int rank, Inkling2Worker& w) { std::vector<int32_t> result; w.serving_prefill_chunk(items,result); if (!rank) first=std::move(result); });
+                for (size_t i=0;i<packed.size();++i) {
+                    auto r=packed[i]; int take=items[i].num_tokens;
+                    r->committed_tokens.insert(r->committed_tokens.end(),r->target_prefill_tokens.begin()+r->prefill_pos,r->target_prefill_tokens.begin()+r->prefill_pos+take); r->prefill_pos+=take;
+                    kv.commit_full_blocks(r->slot,r->committed_tokens,r->prefill_pos);
+                    if (r->prefill_pos!=static_cast<int>(r->target_prefill_tokens.size())) continue;
+                    if (r->resuming_preempted_decode) { r->resuming_preempted_decode=false; r->in_decode=true; continue; }
+                    kv.save_prefill_checkpoint(r->slot,r->prompt_tokens); ipc.send_prefill_done(r->id,static_cast<int>(r->prompt_tokens.size()),r->cached_tokens); r->prefill_done_sent=true;
+                    int32_t tok=first[i]; ipc.send_tokens(r->id,{tok}); r->emitted_tokens=1; ++generated;
+                    if (is_stop(*r,tok) || r->emitted_tokens>=r->max_tokens) { kv.release_slot(r->slot,r->committed_tokens,static_cast<int>(r->committed_tokens.size()),true); r->slot=-1; done(r,is_stop(*r,tok)?"stop":"length"); remove_active(r); }
+                    else { r->in_decode=true; r->cur_token=tok; r->cur_pos=static_cast<int>(r->prompt_tokens.size()); }
+                }
+            }
+            bool pending=std::any_of(active.begin(),active.end(),[](const Req& r){return !r->in_decode;}) || !waiting.empty() || !preempted.empty();
+            for (int step=0;step<(pending?4:1) && !shutdown && !g_stop_requested.load();++step) {
+                if (step) { commands(false); if (shutdown) break; }
+                std::vector<Req> dec; for (auto& r:active) if (r->in_decode) dec.push_back(r);
+                if (dec.empty()) break;
+                for (auto& r:dec) if (r->slot>=0 && r->cur_pos>=config.max_context) { kv.release_slot(r->slot,r->committed_tokens,static_cast<int>(r->committed_tokens.size()),true); r->slot=-1; done(r,"length"); remove_active(r); }
+                int tree=config.tree_size;
+                for (auto& r:dec) if (r->slot>=0) tree=std::min(tree,config.max_context-r->cur_pos);
+                for (auto& r:dec) if (r->slot>=0 && !capacity(r,r->cur_pos+tree)) { ipc.send_error(r->id,"insufficient KV capacity"); cancel(r); remove_active(r); }
+                std::vector<DecodeSlot> slots; std::vector<Req> live;
+                for (auto& r:dec) if (r->slot>=0 && r->in_decode) { slots.push_back({r->slot,r->cur_token,r->cur_pos,r->sampling}); live.push_back(r); }
+                if (slots.empty()) break;
+                std::vector<std::vector<int32_t>> out; int64_t sum=0;
+                pool.run_all([&](int rank, Inkling2Worker& w) { std::vector<std::vector<int32_t>> result; int64_t s=0; w.serving_decode_step(slots,tree,config.tree_tau,result,&s); if (!rank) { out=std::move(result); sum=s; } });
+                accepted_total+=sum; steps+=slots.size();
+                for (size_t i=0;i<live.size();++i) {
+                    auto r=live[i]; auto& acc=out[i]; if (acc.empty()) throw std::runtime_error("decode returned no tokens");
+                    int old=r->cur_pos, a=static_cast<int>(acc.size()); r->committed_tokens.push_back(r->cur_token); r->committed_tokens.insert(r->committed_tokens.end(),acc.begin(),acc.end()-1); r->cur_pos+=a;
+                    bool eos=false, length=false; int stop=-1; std::vector<int32_t> emit;
+                    for (int j=0;j<a;++j) { emit.push_back(acc[j]); ++r->emitted_tokens; ++generated; if (is_stop(*r,acc[j])) { eos=true; stop=j; break; } if (r->emitted_tokens>=r->max_tokens) { length=true; stop=j; break; } }
+                    ipc.send_tokens(r->id,emit);
+                    if (eos||length) {
+                        if (stop==a-1) kv.release_slot(r->slot,r->committed_tokens,static_cast<int>(r->committed_tokens.size()),true);
+                        else { kv.commit_full_blocks(r->slot,r->committed_tokens,old+1+stop); kv.release_slot(r->slot,r->committed_tokens,0,false); }
+                        r->slot=-1; done(r,eos?"stop":"length"); remove_active(r);
+                    } else if (r->cur_pos >= config.max_context) {
+                        kv.release_slot(r->slot,r->committed_tokens,static_cast<int>(r->committed_tokens.size()),true); r->slot=-1; done(r,"length"); remove_active(r);
+                    } else { kv.commit_full_blocks(r->slot,r->committed_tokens,static_cast<int>(r->committed_tokens.size())); r->cur_token=acc.back(); }
+                }
+            }
+        }
+        for (auto& r:active) cancel(r);
+        ipc.stop();
+        return 0;
+    } catch (const std::exception& e) { std::cerr << "Server error: " << e.what() << '\n'; return 1; }
+}
+}

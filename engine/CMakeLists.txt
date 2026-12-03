@@ -20,6 +20,9 @@ set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -O3 --use_fast_math -lineinfo -Xcompil
 
 set(ENGINE_SOURCES
     src/main.cpp
+    src/server.cpp
+    src/server_ipc.cpp
+    src/kv_cache.cpp
     src/comm.cu
     src/weights.cu
     src/kernels_core.cu

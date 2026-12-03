@@ -2,6 +2,7 @@
 #include "comm.cuh"
 #include "cublas_helpers.cuh"
 #include "model.hpp"
+#include "server.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -48,6 +49,9 @@ void write_outputs_json(const std::string& path,
 } // namespace
 
 int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i)
+        if (std::string(argv[i]) == "--serve")
+            return i2m::run_server(i2m::parse_server_args(argc, argv));
     std::string model_dir = "/home/jonathan/.cache/i2m-simple/models/Inkling-2-Mini";
     std::string prompts_path = "bench/prompts_8.json";
     std::string suite_name = "short";
