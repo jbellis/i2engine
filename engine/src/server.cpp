@@ -200,8 +200,14 @@ int run_server(const ServerConfig& config) {
         using Req = std::shared_ptr<ActiveRequest>;
         std::deque<Req> waiting, preempted;
         std::vector<Req> active;
-        uint64_t generated=0, steps=0; int64_t accepted_total=0;
+        uint64_t generated=0, steps=0, preemptions=0; int64_t accepted_total=0;
+        int fifo_skips = 0;
         bool shutdown=false;
+        const int admit_watermark = std::max(64, (blocks * 85) / 100);
+        auto projected_blocks = [&](const ActiveRequest& r) {
+            int len = r.in_decode ? r.cur_pos : static_cast<int>(r.target_prefill_tokens.size());
+            return (len + 256 + 31) / 32;
+        };
         auto remove_active = [&](const Req& r) { active.erase(std::remove(active.begin(),active.end(),r),active.end()); };
         auto cancel = [&](const Req& r) { if (r->slot>=0) { kv.release_slot(r->slot,r->committed_tokens,0,false); r->slot=-1; } };
         auto done = [&](const Req& r, const char* reason) { ipc.send_done(r->id,reason,static_cast<int>(r->prompt_tokens.size()),r->cached_tokens,r->emitted_tokens); };
@@ -231,6 +237,8 @@ int run_server(const ServerConfig& config) {
                 for (auto& v:active) if (v!=r && (!victim || ((!v->in_decode && !v->resuming_preempted_decode) && (victim->in_decode || victim->resuming_preempted_decode)) || ((v->in_decode || v->resuming_preempted_decode)==(victim->in_decode || victim->resuming_preempted_decode) && v->id>victim->id))) victim=v;
                 if (!victim) return false;
                 kv.preempt_slot_to_cpu(victim->slot,victim->committed_tokens,static_cast<int>(victim->committed_tokens.size())); victim->slot=-1; remove_active(victim);
+                ++preemptions;
+                std::cerr << "[i2m_server] preempted req=" << victim->id << " total_preemptions=" << preemptions << '\n';
                 if (victim->resuming_preempted_decode) victim->committed_tokens=victim->target_prefill_tokens;
                 if (victim->in_decode || victim->resuming_preempted_decode) { victim->in_decode=false; victim->resuming_preempted_decode=true; preempted.push_back(victim); }
                 else { victim->prefill_pos=0; victim->committed_tokens.clear(); waiting.push_front(victim); }
@@ -240,19 +248,54 @@ int run_server(const ServerConfig& config) {
         while (!shutdown && !g_stop_requested.load()) {
             commands(active.empty() && waiting.empty() && preempted.empty());
             if (shutdown || g_stop_requested.load()) break;
+            int active_projected = 0;
+            for (auto& a : active) active_projected += projected_blocks(*a);
             while (active.size()<static_cast<size_t>(config.max_batch) && (!preempted.empty() || !waiting.empty())) {
-                bool resume=!preempted.empty(); auto& q=resume?preempted:waiting; Req r=q.front();
+                bool resume=!preempted.empty(); auto& q=resume?preempted:waiting;
+                size_t pick_idx = 0;
+                if (!resume) {
+                    auto fits = [&](const Req& cand) {
+                        int cand_blocks = (static_cast<int>(cand->prompt_tokens.size()) + 256 + 31) / 32;
+                        return active.empty() || active_projected + cand_blocks <= admit_watermark;
+                    };
+                    if (fifo_skips >= 4) {
+                        if (!fits(q[0])) break;
+                        pick_idx = 0;
+                    } else {
+                        size_t best_warm = q.size();
+                        int best_delta = std::numeric_limits<int>::max();
+                        size_t scan = std::min<size_t>(q.size(), 96);
+                        for (size_t i = 0; i < scan; ++i) {
+                            if (!fits(q[i])) continue;
+                            int m = kv.peek_match_length(q[i]->prompt_tokens);
+                            if (m > 0) {
+                                int delta = static_cast<int>(q[i]->prompt_tokens.size()) - m;
+                                if (delta < best_delta) { best_delta = delta; best_warm = i; }
+                            }
+                        }
+                        if (best_warm < q.size()) pick_idx = best_warm;
+                        else if (fits(q[0])) pick_idx = 0;
+                        else break;
+                    }
+                } else {
+                    int cand_blocks = (q[0]->cur_pos + 256 + 31) / 32;
+                    if (!active.empty() && active_projected + cand_blocks > admit_watermark) break;
+                }
+                Req r = q[pick_idx];
                 std::vector<int32_t> lookup=resume?r->committed_tokens:r->prompt_tokens;
                 if (resume) lookup.push_back(r->cur_token);
                 int initial=std::min(static_cast<int>(resume?r->committed_tokens.size():r->prompt_tokens.size()),config.prefill_chunk);
                 auto a=kv.acquire_slot_for_prompt(lookup,initial);
-                if (!a.ok) { if (active.empty()) { ipc.send_error(r->id,"insufficient KV capacity"); q.pop_front(); } break; }
-                q.pop_front(); r->slot=a.slot;
+                if (!a.ok) { if (active.empty()) { ipc.send_error(r->id,"insufficient KV capacity"); q.erase(q.begin()+pick_idx); } break; }
+                q.erase(q.begin()+pick_idx);
+                if (!resume) fifo_skips = (pick_idx == 0) ? 0 : (fifo_skips + 1);
+                r->slot=a.slot;
                 if (resume) {
                     if (a.matched_tokens==r->cur_pos) { r->in_decode=true; r->resuming_preempted_decode=false; }
                     else { r->in_decode=false; r->resuming_preempted_decode=true; r->target_prefill_tokens=r->committed_tokens; r->prefill_pos=a.matched_tokens; r->committed_tokens.resize(a.matched_tokens); }
                 } else { r->cached_tokens=a.matched_tokens; r->prefill_pos=a.matched_tokens; r->target_prefill_tokens=r->prompt_tokens; r->committed_tokens.assign(r->prompt_tokens.begin(),r->prompt_tokens.begin()+a.matched_tokens); }
                 active.push_back(r);
+                active_projected += projected_blocks(*r);
             }
             std::vector<Req> candidates;
             for (auto& r:active) if (!r->in_decode) candidates.push_back(r);

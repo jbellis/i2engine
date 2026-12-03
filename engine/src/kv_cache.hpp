@@ -43,6 +43,7 @@ public:
  KvPrefixCacheManager(const KvPrefixCacheManager&)=delete;
  KvPrefixCacheManager& operator=(const KvPrefixCacheManager&)=delete;
  AcquireResult acquire_slot_for_prompt(const std::vector<int32_t>& prompt_tokens,int initial_alloc_tokens);
+ int peek_match_length(const std::vector<int32_t>& prompt_tokens) const;
  bool ensure_slot_capacity(int slot,int required_num_tokens);
  void commit_full_blocks(int slot,const std::vector<int32_t>& tokens,int committed_len);
  void save_prefill_checkpoint(int slot,const std::vector<int32_t>& prompt_tokens);

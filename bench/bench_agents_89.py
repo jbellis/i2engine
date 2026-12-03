@@ -255,7 +255,9 @@ async def send_turn(
     failures.extend("malformed_sse" for _ in malformed)
     if not completion_tokens:
         failures.append("zero_completion_tokens")
-    if not output_text and not tool_calls:
+    truncated_tool = (not output_text and not tool_calls and finish_reason == "length"
+                      and args.max_completion_tokens and completion_tokens >= args.max_completion_tokens)
+    if not output_text and not tool_calls and not truncated_tool:
         failures.append("empty_output")
     return {
         "agent": item["agent"], "turn_index": item["turn_index"],
@@ -315,13 +317,47 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
                 await asyncio.sleep(agent_index * args.stagger_ms / 1000)
             for turn_position, item in enumerate(items):
                 result = await send_turn(session, args.base_url, item, args)
+                result["turn_position"] = turn_position
                 async with results_lock:
                     results.append(result)
                 if turn_position + 1 < len(items) and args.think_pause_ms:
                     jitter = random.uniform(.8, 1.2)
                     await asyncio.sleep(args.think_pause_ms * jitter / 1000)
 
-        await asyncio.gather(*(worker(i, items) for i, items in by_agent.items()))
+        stop_progress = asyncio.Event()
+
+        async def progress_reporter() -> None:
+            while not stop_progress.is_set():
+                try:
+                    await asyncio.wait_for(stop_progress.wait(), timeout=10.0)
+                    break
+                except asyncio.TimeoutError:
+                    pass
+                elapsed = time.perf_counter() - wall_start
+                async with results_lock:
+                    done = len(results)
+                    ok = sum(r["success"] for r in results)
+                    err = done - ok
+                    p_tok = sum(r["prompt_tokens"] for r in results)
+                    c_tok = sum(r["cached_tokens"] for r in results)
+                    g_tok = sum(r["completion_tokens"] for r in results)
+                raw_m = await fetch_metrics(session, args.base_url) or {}
+                m = raw_m.get("body") if isinstance(raw_m.get("body"), dict) else raw_m
+                print(
+                    f"[+{elapsed:5.1f}s] done={done}/{len(tasks)} ok={ok} err={err} "
+                    f"gen={g_tok} ({g_tok/elapsed:.0f} tok/s) cache={100*c_tok/p_tok if p_tok else 0:.1f}% | "
+                    f"dec={m.get('active_decode')} pre={m.get('active_prefill')} wait={m.get('waiting')} "
+                    f"gpu_blk={m.get('gpu_blocks_active')}/{m.get('gpu_blocks_cached')}/{m.get('gpu_blocks_total')} "
+                    f"cpu_blk={m.get('cpu_blocks_cached')} cpu_tail={m.get('cpu_tails_cached')}",
+                    flush=True,
+                )
+
+        prog_task = asyncio.create_task(progress_reporter())
+        try:
+            await asyncio.gather(*(worker(i, items) for i, items in by_agent.items()))
+        finally:
+            stop_progress.set()
+            await prog_task
         wall_seconds = time.perf_counter() - wall_start
         after = await fetch_metrics(session, args.base_url)
 
@@ -331,7 +367,7 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
     prompt_total = sum(r["prompt_tokens"] for r in results)
     cached_total = sum(r["cached_tokens"] for r in results)
     completion_total = sum(r["completion_tokens"] for r in results)
-    turn2 = [r for r in results if r["turn_index"] >= 1]
+    turn2 = [r for r in results if r.get("turn_position", 0) >= 1]
     turn2_prompt = sum(r["prompt_tokens"] for r in turn2)
     turn2_cached = sum(r["cached_tokens"] for r in turn2)
     ttfts = [r["ttft_ms"] for r in results if r["ttft_ms"] is not None]

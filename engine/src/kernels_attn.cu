@@ -531,8 +531,17 @@ void run(const AttentionParams& p,int splits,float* ws,cudaStream_t stream,bool 
     if(p.batch<=0 || p.max_q_len<=0 || splits<=0) return;
     if (draft) splits = min(splits, 4);
     if (!draft && !p.tree_mask && p.max_q_len >= 64) {
+        int q_blocks = (p.max_q_len + 31) / 32;
+        int base_grid = q_blocks * p.batch * p.local_kv_heads;
+        int psplits = 1;
+        if (!p.is_local && splits > 1 && p.max_q_len <= 512 && base_grid < 128) {
+            int max_ws_splits = 1024 / p.max_q_len; // guaranteed <= max_batch * 16 * 64 ws entries
+            int target_splits = (128 + base_grid - 1) / base_grid;
+            psplits = max(1, min(splits, min(max_ws_splits, target_splits)));
+        }
         cudaFuncSetAttribute(attention_prefill, cudaFuncAttributeMaxDynamicSharedMemorySize, 96*64*sizeof(float));
-        attention_prefill<<<dim3((p.max_q_len+31)/32,p.batch*p.local_kv_heads),192,96*64*sizeof(float),stream>>>(p,1,ws,false);
+        attention_prefill<<<dim3(q_blocks,p.batch*p.local_kv_heads,psplits),192,96*64*sizeof(float),stream>>>(p,psplits,ws,false);
+        if (psplits > 1) attention_merge<<<dim3(p.batch,p.max_q_len,p.local_q_heads),32,0,stream>>>(p,psplits,ws,false);
         return;
     }
     if (p.max_q_len == 1) {

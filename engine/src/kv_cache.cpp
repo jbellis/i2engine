@@ -20,7 +20,7 @@ struct KvPrefixCacheManager::Impl {
  struct Checkpoint { bool live=true; std::vector<int32_t> tokens; std::vector<int> nodes; int idle=-1,partial=-1; std::vector<uint8_t> tail,part; uint64_t hash=0,used=0; };
  KvCacheConfig c; KvTransferOps op; KvCacheStats counters; uint64_t tick=0; size_t cpu_blocks=0,cpu_tails=0;
  std::vector<Node> nodes; std::vector<int> free_nodes; std::unordered_map<BlockKey,int,BlockKeyHash> index;
- std::vector<Slot> slots; std::vector<int> owner; // -1 free, -2 writable, otherwise node index
+ std::vector<Slot> slots; std::vector<int> owner; // -1 free, -2 active writable, -3 idle cached partial, otherwise node index
  int protected_cp=-1; std::set<int> protected_nodes;
  std::vector<Checkpoint> checkpoints; std::vector<int> free_checkpoints; std::unordered_map<uint64_t,std::vector<int>> cpindex; std::map<int,int,std::greater<int>> lengths;
  Impl(KvCacheConfig cfg,KvTransferOps ops):c(cfg),op(std::move(ops)) {
@@ -137,7 +137,7 @@ AcquireResult KvPrefixCacheManager::acquire_slot_for_prompt(const std::vector<in
  if(match>=0) {
   auto& q=p.checkpoints[match]; for(int n:q.nodes) if(p.nodes[n].gpu>=0) ++p.nodes[n].refs;
   for(int n:q.nodes) { auto& node=p.nodes[n]; if(node.gpu<0) { int b=p.alloc(); p.op.block_h2d(b,node.cpu.data()); node.cpu.clear(); --p.cpu_blocks; node.gpu=b; p.owner[b]=n; ++node.refs; ++p.counters.cpu_block_restores; } node.used=++p.tick; s.blocks.push_back(node.gpu); s.nodes.push_back(n); }
-  if(len%32) { int b; if(q.idle>=0) { b=q.partial; q.partial=-1; } else { b=p.alloc(); p.op.block_partial_h2d(b,q.part.data(),len%32); } s.blocks.push_back(b); s.nodes.push_back(-1); }
+  if(len%32) { int b; if(q.idle>=0) { b=q.partial; q.partial=-1; p.owner[b]=-2; } else { b=p.alloc(); p.op.block_partial_h2d(b,q.part.data(),len%32); } s.blocks.push_back(b); s.nodes.push_back(-1); }
   if(q.idle>=0) { if(q.partial>=0) p.owner[q.partial]=-1; q.idle=-1; // the active slot consumes the checkpoint; keep a CPU copy only if budget permits
    if(p.c.max_cpu_tail_slots) { p.tail_room(); q.tail.resize(p.tbytes()); p.op.tail_d2h(slot,q.tail.data()); ++p.cpu_tails; if(len%32) { q.part.resize(p.bbytes()); p.op.block_d2h(s.blocks[len/32],q.part.data()); } } else p.remove_cp(match);
   } else { p.op.tail_h2d(slot,q.tail.data()); ++p.counters.cpu_tail_restores; }
@@ -147,6 +147,14 @@ AcquireResult KvPrefixCacheManager::acquire_slot_for_prompt(const std::vector<in
  p.protected_cp=-1; p.protected_nodes.clear();
  p.table(slot); p.gc(); out.ok=true; out.slot=slot; out.matched_tokens=len; out.gpu_blocks=s.blocks;
  ++(len?p.counters.prefix_hits:p.counters.prefix_misses); p.counters.total_matched_tokens+=len; p.counters.total_prompt_tokens+=prompt.size(); return out;
+}
+int KvPrefixCacheManager::peek_match_length(const std::vector<int32_t>& prompt) const {
+ const auto& p=*p_; if(prompt.size()<=1 || p.lengths.empty()) return 0;
+ std::vector<uint64_t> hashes(prompt.size()+1); for(size_t i=0;i<prompt.size();++i) hashes[i+1]=step(hashes[i],prompt[i]);
+ for(auto [len,count]:p.lengths) { (void)count; if(len>=(int)prompt.size()) continue; auto it=p.cpindex.find(hashes[len]); if(it==p.cpindex.end()) continue;
+  for(int id:it->second) { const auto& q=p.checkpoints[id]; if(q.live && q.tokens.size()==static_cast<size_t>(len) && p.alive(q) && std::equal(q.tokens.begin(),q.tokens.end(),prompt.begin())) return len; }
+ }
+ return 0;
 }
 bool KvPrefixCacheManager::ensure_slot_capacity(int slot,int required) {
  auto& p=*p_; if(!p.valid_slot(slot)||required<0||required>p.c.max_context) return false; auto& s=p.slots[slot]; int add=p.blocks(required)-static_cast<int>(s.blocks.size()); if(add<=0) return true; int reclaimable=0; for(auto& candidate:p.slots) if(candidate.state==2 && p.checkpoints[candidate.checkpoint].partial>=0) ++reclaimable;
@@ -168,7 +176,7 @@ void KvPrefixCacheManager::commit_full_blocks(int slot,const std::vector<int32_t
 }
 void KvPrefixCacheManager::save_prefill_checkpoint(int slot,const std::vector<int32_t>& tokens) { auto& p=*p_; if(tokens.size()<64||!p.c.max_cpu_tail_slots) return; commit_full_blocks(slot,tokens,static_cast<int>(tokens.size())); p.add_checkpoint(slot,tokens,static_cast<int>(tokens.size()),false); }
 void KvPrefixCacheManager::release_slot(int slot,const std::vector<int32_t>& tokens,int len,bool save) {
- auto& p=*p_; if(!p.valid_slot(slot)) throw std::invalid_argument("invalid KV slot"); if(save&&len>=32) { commit_full_blocks(slot,tokens,len); int id=p.add_checkpoint(slot,tokens,len,true); int part=p.checkpoints[id].partial; p.release(slot,part); p.slots[slot].state=2; p.slots[slot].checkpoint=id; } else { p.release(slot,-1); p.slots[slot]=Impl::Slot{}; } p.gc();
+ auto& p=*p_; if(!p.valid_slot(slot)) throw std::invalid_argument("invalid KV slot"); if(save&&len>=32) { commit_full_blocks(slot,tokens,len); int id=p.add_checkpoint(slot,tokens,len,true); int part=p.checkpoints[id].partial; p.release(slot,part); if(part>=0) p.owner[part]=-3; p.slots[slot].state=2; p.slots[slot].checkpoint=id; } else { p.release(slot,-1); p.slots[slot]=Impl::Slot{}; } p.gc();
 }
 bool KvPrefixCacheManager::preempt_slot_to_cpu(int slot,const std::vector<int32_t>& tokens,int len) {
  auto& p=*p_; if(!p.valid_slot(slot)) return false; bool saved=false; if(len>=32&&p.c.max_cpu_tail_slots) { commit_full_blocks(slot,tokens,len); saved=p.add_checkpoint(slot,tokens,len,false)>=0; } p.release(slot,-1); p.slots[slot]=Impl::Slot{}; p.gc(); return saved;
@@ -176,6 +184,6 @@ bool KvPrefixCacheManager::preempt_slot_to_cpu(int slot,const std::vector<int32_
 KvCacheStats KvPrefixCacheManager::stats() const {
  auto& p=*p_; auto s=p.counters; s.gpu_blocks_total=p.c.num_gpu_blocks; s.block_metadata_entries=p.index.size(); s.cpu_blocks_cached=p.cpu_blocks; s.cpu_blocks_max=p.c.max_cpu_blocks; s.cpu_tails_cached=p.cpu_tails; s.cpu_tails_max=p.c.max_cpu_tail_slots;
  for(auto& slot:p.slots) { if(slot.state==0) ++s.free_slots; else if(slot.state==1) ++s.active_slots; else ++s.idle_cached_slots; }
- for(int o:p.owner) { if(o==-1) ++s.gpu_blocks_free; else if(o==-2||p.nodes[o].refs>0) ++s.gpu_blocks_active; else ++s.gpu_blocks_cached; } return s;
+ for(int o:p.owner) { if(o==-1) ++s.gpu_blocks_free; else if(o==-3) ++s.gpu_blocks_cached; else if(o==-2||p.nodes[o].refs>0) ++s.gpu_blocks_active; else ++s.gpu_blocks_cached; } return s;
 }
 }
