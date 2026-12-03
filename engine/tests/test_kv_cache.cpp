@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <random>
 #include <vector>
@@ -82,6 +83,34 @@ int main() {
   Fake bounded(8,2); KvPrefixCacheManager cache(config(8,2,4,2),bounded.ops());
   for(int k=0;k<5500;++k) { std::vector<int32_t> t(32,k*37); auto x=cache.acquire_slot_for_prompt(t,32); assert(x.ok); bounded.write(x.slot,t,0,32); cache.release_slot(x.slot,t,32,true); assert(cache.stats().block_metadata_entries<=12); }
   assert(cache.stats().gpu_evictions>5000);
+ }
+ {
+  Fake f2(3,2); int allocs=0,frees=0,d2h=0,h2d=0; auto ops=f2.ops();
+  ops.alloc_host=[&](size_t n) { ++allocs; return std::malloc(n); };
+  ops.free_host=[&](void* p) { ++frees; std::free(p); };
+  auto down=ops.block_d2h; auto up=ops.block_h2d;
+  ops.blocks_d2h_batch=[&](const auto& batch) { if(batch.size()>1) ++d2h; for(auto [b,p]:batch) down(b,p); };
+  ops.blocks_h2d_batch=[&](const auto& batch) { if(batch.size()>1) ++h2d; for(auto [b,p]:batch) up(b,p); };
+  {
+   KvPrefixCacheManager cache(config(3,2,6,4),ops);
+   std::vector<int32_t> t(97); for(int i=0;i<97;++i) t[i]=i+7;
+   std::vector<uint64_t> hashes; KvPrefixCacheManager::compute_prefix_hashes(t,hashes);
+   assert(cache.peek_match_length(t)==cache.peek_match_length_hashed(t,hashes));
+   auto x=cache.acquire_slot_for_prompt_hashed(t,hashes,96); assert(x.ok); f2.write(x.slot,t,0,96);
+   for(int n=1;n<=96;++n) cache.commit_full_blocks(x.slot,t,n);
+   cache.release_slot(x.slot,t,96,true); assert(cache.peek_match_length(t)==96); assert(cache.peek_match_length_hashed(t,hashes)==96);
+   std::vector<int32_t> other(96,12345); auto y=cache.acquire_slot_for_prompt(other,96); assert(y.ok); cache.release_slot(y.slot,other,0,false); assert(d2h==1);
+   x=cache.acquire_slot_for_prompt_hashed(t,hashes,96); assert(x.ok&&x.matched_tokens==96); f2.check(x.slot,t,96); assert(h2d==1);
+   cache.release_slot(x.slot,t,96,false);
+  }
+  assert(allocs==frees);
+ }
+ {
+  Fake f2(8,2); KvPrefixCacheManager cache(config(8,2,8,2),f2.ops()); std::vector<int32_t> t(96,42);
+  auto x=cache.acquire_slot_for_prompt(t,96); auto y=cache.acquire_slot_for_prompt(t,96); assert(x.ok&&y.ok);
+  for(int n=1;n<=96;++n) { cache.commit_full_blocks(x.slot,t,n); cache.commit_full_blocks(y.slot,t,n); }
+  assert(cache.stats().gpu_blocks_active==3); cache.release_slot(x.slot,t,96,false); assert(cache.stats().gpu_blocks_active==3);
+  cache.release_slot(y.slot,t,96,false); assert(cache.stats().gpu_blocks_cached==3); assert(cache.stats().gpu_blocks_free==5);
  }
  assert(m.stats().active_slots==0); std::cout<<"kv cache tests passed\n";
 }

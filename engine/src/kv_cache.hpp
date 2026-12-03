@@ -5,9 +5,14 @@
 #include <functional>
 #include <memory>
 #include <vector>
+#include <utility>
 
 namespace i2m {
 struct KvTransferOps {
+ std::function<void*(size_t)> alloc_host;
+ std::function<void(void*)> free_host;
+ std::function<void(const std::vector<std::pair<int,void*>>&)> blocks_d2h_batch;
+ std::function<void(const std::vector<std::pair<int,const void*>>&)> blocks_h2d_batch;
  std::function<void(int,void*)> block_d2h;
  std::function<void(int,const void*)> block_h2d;
  std::function<void(int,int)> block_d2d;
@@ -42,6 +47,9 @@ public:
  ~KvPrefixCacheManager();
  KvPrefixCacheManager(const KvPrefixCacheManager&)=delete;
  KvPrefixCacheManager& operator=(const KvPrefixCacheManager&)=delete;
+ static void compute_prefix_hashes(const std::vector<int32_t>&,std::vector<uint64_t>&);
+ int peek_match_length_hashed(const std::vector<int32_t>&,const std::vector<uint64_t>&) const;
+ AcquireResult acquire_slot_for_prompt_hashed(const std::vector<int32_t>&,const std::vector<uint64_t>&,int);
  AcquireResult acquire_slot_for_prompt(const std::vector<int32_t>& prompt_tokens,int initial_alloc_tokens);
  int peek_match_length(const std::vector<int32_t>& prompt_tokens) const;
  bool ensure_slot_capacity(int slot,int required_num_tokens);

@@ -1,3 +1,4 @@
+#include <unordered_map>
 #include "server.hpp"
 
 #include <cmath>
@@ -137,8 +138,49 @@ public:
     }
     Inkling2Worker& first() { return *workers_[0]; }
 };
+struct HostBlockPool {
+    std::mutex mutex;
+    size_t max_pinned_bytes = 2ULL << 30;
+    size_t pinned_bytes = 0;
+    size_t min_pin_size = 0;
+    std::unordered_map<size_t, std::vector<void*>> free_pinned;
+    std::unordered_map<size_t, std::vector<void*>> free_pageable;
+    std::unordered_map<void*, std::pair<size_t, bool>> meta;
+    void* alloc(size_t n) {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto& fp = free_pinned[n];
+        if (!fp.empty()) { void* p = fp.back(); fp.pop_back(); return p; }
+        auto& fg = free_pageable[n];
+        if (!fg.empty()) { void* p = fg.back(); fg.pop_back(); return p; }
+        if (n >= min_pin_size && pinned_bytes + n <= max_pinned_bytes) {
+            void* p = nullptr;
+            if (cudaHostAlloc(&p, n, cudaHostAllocPortable) == cudaSuccess) {
+                pinned_bytes += n;
+                meta.emplace(p, std::make_pair(n, true));
+                return p;
+            }
+            cudaGetLastError();
+        }
+        void* p = std::malloc(n);
+        if (!p) throw std::bad_alloc();
+        meta.emplace(p, std::make_pair(n, false));
+        return p;
+    }
+    void release(void* p) {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto [n, is_pinned] = meta.at(p);
+        (is_pinned ? free_pinned[n] : free_pageable[n]).push_back(p);
+    }
+    ~HostBlockPool() {
+        for (auto& [p, info] : meta) {
+            if (info.second) cudaFreeHost(p);
+            else std::free(p);
+        }
+    }
+};
 struct ActiveRequest {
     uint64_t id = 0;
+    std::vector<uint64_t> prompt_hashes;
     std::vector<int32_t> prompt_tokens, stop_token_ids, target_prefill_tokens, committed_tokens;
     int max_tokens = 0, slot = -1, cached_tokens = 0, prefill_pos = 0, cur_pos = 0, emitted_tokens = 0;
     SamplingParams sampling;
@@ -162,13 +204,13 @@ int run_server(const ServerConfig& config) {
             comm_guard.active = true;
         }
         WorkerPool pool(config.devices);
-        void* bounce[2]{}; int32_t* bt[2]{};
+        int32_t* bt[2]{}; std::vector<cudaEvent_t> events[2]; std::vector<unsigned> generations(config.max_batch);
         struct Guard {
-            WorkerPool& pool; void** bounce; int32_t** bt;
+            WorkerPool& pool; int32_t** bt; std::vector<cudaEvent_t>* events;
             ~Guard() {
-                try { pool.run_all([&](int r, Inkling2Worker& w) { if (bt[r]) cudaFreeHost(bt[r]); if (bounce[r]) cudaFreeHost(bounce[r]); w.destroy(); }); } catch (...) {}
+                try { pool.run_all([&](int r, Inkling2Worker& w) { for(auto e:events[r]) if(e) cudaEventDestroy(e); if (bt[r]) cudaFreeHost(bt[r]); w.destroy(); }); } catch (...) {}
             }
-        } guard{pool, bounce, bt};
+        } guard{pool, bt, events};
         pool.run_all([&](int r, Inkling2Worker& w) { w.init(config.model, config.devices[r], config.tp, r, config.tp == 2 ? &comm : nullptr, config.max_batch, config.max_context, max_tok, -1); });
         size_t free_blocks[2]{};
         const size_t reserve_bytes = (config.gpu_reserve_gb >= 0.0f) ? static_cast<size_t>(double(config.gpu_reserve_gb) * 1024.0 * 1024.0 * 1024.0) : (3ULL << 30);
@@ -181,20 +223,27 @@ int run_server(const ServerConfig& config) {
         const size_t block_bytes = pool.first().kv_block_bytes(), tail_bytes = pool.first().tail_snapshot_bytes();
         const int max_blocks = pool.first().max_blocks_per_seq, vocab = pool.first().cfg.unpadded_vocab_size;
         pool.run_all([&](int r, Inkling2Worker&) {
-            CUDA_CHECK(cudaHostAlloc(&bounce[r], std::max(block_bytes, tail_bytes), cudaHostAllocDefault));
-            CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&bt[r]), static_cast<size_t>(config.max_batch) * max_blocks * sizeof(int32_t), cudaHostAllocDefault));
+            CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&bt[r]), static_cast<size_t>(config.max_batch) * 4 * max_blocks * sizeof(int32_t), cudaHostAllocDefault));
         });
+        pool.run_all([&](int r, Inkling2Worker&) { events[r].resize(static_cast<size_t>(config.max_batch)*4); for(auto& e:events[r]) CUDA_CHECK(cudaEventCreateWithFlags(&e,cudaEventDisableTiming)); });
+        HostBlockPool host_pool;
+        host_pool.min_pin_size = tail_bytes * static_cast<size_t>(config.tp);
+        host_pool.max_pinned_bytes = 2ULL << 30;
         KvTransferOps ops;
-        ops.block_d2h = [&](int b, void* dst) { pool.run_all([&](int r, Inkling2Worker& w) { w.copy_kv_block_d2h(b, bounce[r]); CUDA_CHECK(cudaStreamSynchronize(w.stream)); std::memcpy(static_cast<char*>(dst)+r*block_bytes, bounce[r], block_bytes); }); };
-        ops.block_h2d = [&](int b, const void* src) { pool.run_all([&](int r, Inkling2Worker& w) { std::memcpy(bounce[r], static_cast<const char*>(src)+r*block_bytes, block_bytes); w.copy_kv_block_h2d(b, bounce[r]); CUDA_CHECK(cudaStreamSynchronize(w.stream)); }); };
+        ops.alloc_host=[&](size_t n) { return host_pool.alloc(n); };
+        ops.free_host=[&](void* p) { host_pool.release(p); };
+        ops.block_d2h = [&](int b, void* dst) { pool.run_all([&](int r, Inkling2Worker& w) { w.copy_kv_block_d2h(b,static_cast<char*>(dst)+r*block_bytes); CUDA_CHECK(cudaStreamSynchronize(w.stream)); }); };
+        ops.block_h2d = [&](int b, const void* src) { pool.run_all([&](int r, Inkling2Worker& w) { w.copy_kv_block_h2d(b,static_cast<const char*>(src)+r*block_bytes); CUDA_CHECK(cudaStreamSynchronize(w.stream)); }); };
+        ops.blocks_d2h_batch = [&](const auto& batch) { pool.run_all([&](int r, Inkling2Worker& w) { for(auto [b,dst]:batch) w.copy_kv_block_d2h(b,static_cast<char*>(dst)+r*block_bytes); CUDA_CHECK(cudaStreamSynchronize(w.stream)); }); };
+        ops.blocks_h2d_batch = [&](const auto& batch) { pool.run_all([&](int r, Inkling2Worker& w) { for(auto [b,src]:batch) w.copy_kv_block_h2d(b,static_cast<const char*>(src)+r*block_bytes); CUDA_CHECK(cudaStreamSynchronize(w.stream)); }); };
         ops.block_partial_h2d = [&](int b, const void* src, int) { ops.block_h2d(b, src); };
         ops.block_d2d = [&](int d, int s) { pool.run_all([&](int, Inkling2Worker& w) { w.copy_kv_block_d2d(d,s); }); };
         ops.block_partial_d2d = [&](int d, int s, int n) { pool.run_all([&](int, Inkling2Worker& w) { w.copy_kv_block_partial_d2d(d,s,n); }); };
-        ops.tail_d2h = [&](int s, void* dst) { pool.run_all([&](int r, Inkling2Worker& w) { w.snapshot_slot_tail_d2h(s,bounce[r]); CUDA_CHECK(cudaStreamSynchronize(w.stream)); std::memcpy(static_cast<char*>(dst)+r*tail_bytes,bounce[r],tail_bytes); }); };
-        ops.tail_h2d = [&](int s, const void* src) { pool.run_all([&](int r, Inkling2Worker& w) { std::memcpy(bounce[r],static_cast<const char*>(src)+r*tail_bytes,tail_bytes); w.restore_slot_tail_h2d(s,bounce[r]); CUDA_CHECK(cudaStreamSynchronize(w.stream)); }); };
+        ops.tail_d2h = [&](int s, void* dst) { pool.run_all([&](int r, Inkling2Worker& w) { w.snapshot_slot_tail_d2h(s,static_cast<char*>(dst)+r*tail_bytes); CUDA_CHECK(cudaStreamSynchronize(w.stream)); }); };
+        ops.tail_h2d = [&](int s, const void* src) { pool.run_all([&](int r, Inkling2Worker& w) { w.restore_slot_tail_h2d(s,static_cast<const char*>(src)+r*tail_bytes); CUDA_CHECK(cudaStreamSynchronize(w.stream)); }); };
         ops.tail_d2d = [&](int d, int s) { pool.run_all([&](int, Inkling2Worker& w) { w.copy_slot_tail_d2d(d,s); }); };
         ops.reset_slot = [&](int s) { pool.run_all([&](int, Inkling2Worker& w) { w.reset_slot_state(s); }); };
-        ops.set_block_table = [&](int s, const int32_t* p, int n) { pool.run_all([&](int r, Inkling2Worker& w) { int32_t* dst=bt[r]+static_cast<size_t>(s)*max_blocks; if (n) std::copy_n(p,n,dst); w.set_slot_block_table(s,dst,n); CUDA_CHECK(cudaStreamSynchronize(w.stream)); }); };
+        ops.set_block_table = [&](int s, const int32_t* p, int n) { unsigned generation=generations[s]++; size_t idx=static_cast<size_t>(s)*4+generation%4; pool.run_all([&](int r, Inkling2Worker& w) { if(generation>=4) CUDA_CHECK(cudaEventSynchronize(events[r][idx])); int32_t* dst=bt[r]+idx*max_blocks; if(n) std::copy_n(p,n,dst); w.set_slot_block_table(s,dst,n); CUDA_CHECK(cudaEventRecord(events[r][idx],w.stream)); }); };
         KvCacheConfig kc; kc.tp_size=config.tp; kc.max_batch=config.max_batch; kc.max_context=config.max_context; kc.num_gpu_blocks=blocks; kc.kv_block_bytes=block_bytes; kc.tail_snapshot_bytes=tail_bytes;
         kc.max_cpu_blocks=static_cast<size_t>((double(config.cpu_kv_gb)*1024*1024*1024)/(config.tp*double(block_bytes))); kc.max_cpu_tail_slots=config.cpu_tail_slots;
         KvPrefixCacheManager kv(kc, ops);
@@ -234,7 +283,7 @@ int run_server(const ServerConfig& config) {
                 if (c.type!=IpcCommandType::Submit) continue;
                 if (!c.parse_error.empty()) { ipc.send_error(c.id,c.parse_error); continue; }
                 if (c.tokens.empty() || c.tokens.size()>=static_cast<size_t>(config.max_context) || c.max_tokens<1 || !std::isfinite(c.temperature) || c.temperature<0 || !std::isfinite(c.top_p) || c.top_p<=0 || c.top_p>1 || std::any_of(c.tokens.begin(),c.tokens.end(),[&](int32_t t){return t<0||t>=vocab;})) { ipc.send_error(c.id,"invalid request parameters"); continue; }
-                auto r=std::make_shared<ActiveRequest>(); r->id=c.id; r->prompt_tokens=std::move(c.tokens); r->max_tokens=c.max_tokens; r->sampling={c.temperature,c.top_p,c.seed}; r->stop_token_ids=std::move(c.stop_token_ids); waiting.push_back(r);
+                auto r=std::make_shared<ActiveRequest>(); r->id=c.id; r->prompt_tokens=std::move(c.tokens); KvPrefixCacheManager::compute_prefix_hashes(r->prompt_tokens,r->prompt_hashes); r->max_tokens=c.max_tokens; r->sampling={c.temperature,c.top_p,c.seed}; r->stop_token_ids=std::move(c.stop_token_ids); waiting.push_back(r);
             }
         };
         auto capacity = [&](const Req& r, int required) {
@@ -273,7 +322,7 @@ int run_server(const ServerConfig& config) {
                         size_t scan = std::min<size_t>(q.size(), 96);
                         for (size_t i = 0; i < scan; ++i) {
                             if (!fits(q[i])) continue;
-                            int m = kv.peek_match_length(q[i]->prompt_tokens);
+                            int m = kv.peek_match_length_hashed(q[i]->prompt_tokens,q[i]->prompt_hashes);
                             if (m > 0) {
                                 int delta = static_cast<int>(q[i]->prompt_tokens.size()) - m;
                                 if (delta < best_delta) { best_delta = delta; best_warm = i; }
@@ -291,7 +340,7 @@ int run_server(const ServerConfig& config) {
                 std::vector<int32_t> lookup=resume?r->committed_tokens:r->prompt_tokens;
                 if (resume) lookup.push_back(r->cur_token);
                 int initial=std::min(static_cast<int>(resume?r->committed_tokens.size():r->prompt_tokens.size()),config.prefill_chunk);
-                auto a=kv.acquire_slot_for_prompt(lookup,initial);
+                auto a=resume ? kv.acquire_slot_for_prompt(lookup,initial) : kv.acquire_slot_for_prompt_hashed(lookup,r->prompt_hashes,initial);
                 if (!a.ok) { if (active.empty()) { ipc.send_error(r->id,"insufficient KV capacity"); q.erase(q.begin()+pick_idx); } break; }
                 q.erase(q.begin()+pick_idx);
                 if (!resume) fifo_skips = (pick_idx == 0) ? 0 : (fifo_skips + 1);
