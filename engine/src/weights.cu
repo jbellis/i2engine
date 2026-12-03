@@ -180,6 +180,66 @@ int target_axis(const std::string& n) {
     return -1;
 }
 
+// Reorder bytes only: the original quantized values and scales are unchanged.
+template<bool FP4, bool SCALE, bool FIRST>
+__global__ void repack_moe(const uint8_t* src, uint8_t* dst, int K, int experts) {
+    constexpr int rows = 2304;
+    int chunks = K / (FP4 ? 64 : 32);
+    int lanes = SCALE ? 8 : 32;
+    int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t total = int64_t(experts) * 144 * chunks * lanes;
+    if (idx >= total) return;
+    int lane = idx % lanes, kc = (idx / lanes) % chunks;
+    int mt = (idx / lanes / chunks) % 144, e = idx / lanes / chunks / 144;
+    int gid = SCALE ? lane : lane / 4, tg = lane % 4;
+    int r0 = FIRST ? 2 * (mt * 8 + gid) : mt * 16 + gid;
+    int r1 = FIRST ? r0 + 1 : r0 + 8;
+    int64_t row0 = int64_t(e) * rows + r0, row1 = int64_t(e) * rows + r1;
+    if constexpr (SCALE && FP4) {
+        const uint32_t* a = reinterpret_cast<const uint32_t*>(src);
+        reinterpret_cast<uint2*>(dst)[idx] = make_uint2(a[row0 * (K/64) + kc], a[row1 * (K/64) + kc]);
+    } else if constexpr (SCALE) {
+        reinterpret_cast<uint16_t*>(dst)[idx] = uint16_t(src[row0 * (K/32) + kc]) | (uint16_t(src[row1 * (K/32) + kc]) << 8);
+    } else if constexpr (FP4) {
+        uint32_t v[4];
+        #pragma unroll
+        for (int kg=0; kg<4; ++kg) {
+            int off = kc*32 + kg*8 + tg;
+            v[kg] = uint32_t(src[row0*(K/2)+off]) | (uint32_t(src[row1*(K/2)+off])<<8) |
+                (uint32_t(src[row0*(K/2)+off+4])<<16) | (uint32_t(src[row1*(K/2)+off+4])<<24);
+        }
+        reinterpret_cast<uint4*>(dst)[idx] = make_uint4(v[0],v[1],v[2],v[3]);
+    } else {
+        const uint16_t* a = reinterpret_cast<const uint16_t*>(src);
+        int off=kc*16+tg;
+        uint32_t v[4];
+        #pragma unroll
+        for (int j=0;j<4;++j) {
+            int k=off+(j/2)*8+(j%2)*4;
+            v[j]=uint32_t(a[row0*(K/2)+k]) | (uint32_t(a[row1*(K/2)+k])<<16);
+        }
+        reinterpret_cast<uint4*>(dst)[idx]=make_uint4(v[0],v[1],v[2],v[3]);
+    }
+}
+
+template<bool FP4, bool FIRST>
+void repack_tensor(WeightTensor& w, bool scale, int experts, cudaStream_t stream) {
+    constexpr int K = FIRST ? 2304 : 1152;
+    size_t expected = size_t(experts)*2304*(scale ? K/(FP4 ? 16 : 32) : K/(FP4 ? 2 : 1));
+    if (w.nbytes != expected) throw std::runtime_error("unexpected MoE tensor size");
+    void* out = nullptr;
+    CUDA_CHECK(cudaMalloc(&out, w.nbytes));
+    try {
+        int64_t n = int64_t(experts)*144*(K/(FP4 ? 64 : 32))*(scale ? 8 : 32);
+        if (scale) repack_moe<FP4,true,FIRST><<<(n+255)/256,256,0,stream>>>(static_cast<const uint8_t*>(w.data),static_cast<uint8_t*>(out),K,experts);
+        else repack_moe<FP4,false,FIRST><<<(n+255)/256,256,0,stream>>>(static_cast<const uint8_t*>(w.data),static_cast<uint8_t*>(out),K,experts);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    } catch (...) { cudaFree(out); throw; }
+    CUDA_CHECK(cudaFree(w.data));
+    w.data=out;
+}
+
 // GPU FP64 folding matching vLLM dspark.py Inkling2MarkovHead.fold (takes ~30ms instead of 30s on CPU!)
 void fold_markov_head_gpu(ModelWeights& result, cudaStream_t stream) {
     const int V = result.local_vocab;
@@ -279,6 +339,24 @@ ModelWeights load_weights(const std::string& dir, int device, int tp, int rank, 
                      (name.find("model.llm.attn_res.mlp_queries.") == 0) ||
                      (name == "model.llm.attn_res.output_query");
         copy_tensor(result, t, target_axis(name), tp, rank, query, stager, stream);
+        if (name.find(".mlp.experts.") != std::string::npos) {
+            bool first = ends(name, "w13_weight") || ends(name, "w13_weight_scale");
+            bool second = ends(name, "w2_weight") || ends(name, "w2_weight_scale");
+            if (first || second) {
+                size_t p = name.find("model.llm.layers.");
+                if (p != 0) throw std::runtime_error("unexpected MoE tensor name " + name);
+                int layer = std::stoi(name.substr(17));
+                bool scale = ends(name, "_scale");
+                auto& w = result.tensors.at(name);
+                if (layer < 20) {
+                    if (first) repack_tensor<true,true>(w,scale,128/tp,stream);
+                    else repack_tensor<true,false>(w,scale,128/tp,stream);
+                } else {
+                    if (first) repack_tensor<false,true>(w,scale,128/tp,stream);
+                    else repack_tensor<false,false>(w,scale,128/tp,stream);
+                }
+            }
+        }
     }
     for (const auto& [name, t] : mtp.tensors()) {
         copy_tensor(result.mtp, t, -1, tp, rank, false, stager, stream);

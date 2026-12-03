@@ -45,86 +45,126 @@ __global__ void pack_routes(const int* ids,const float* weights,int p,int start,
     }
 }
 
-// A lane owns 16 consecutive weights and their shared scale. The dot products
-// remain FP32; only the exact FP4/FP8 decoding passes through half precision.
-template<bool FP4, int K>
-__device__ __forceinline__ void group_dot(const uint8_t* weights, const uint8_t* scales,
-        const float* global, int e, int row, int k, const __nv_bfloat16* tile,
-        int stride, int mb, float* acc) {
-    int64_t r=int64_t(e)*H+row;
-    float vals[16];
-    if constexpr(FP4) {
-        uint2 v=*reinterpret_cast<const uint2*>(weights+r*(K/2)+k/2);
-        __half2 h[8];
-        fp4x8_to_half2x4(v.x,h[0],h[1],h[2],h[3]);
-        fp4x8_to_half2x4(v.y,h[4],h[5],h[6],h[7]);
-        #pragma unroll
-        for(int j=0;j<8;j++) { float2 f=__half22float2(h[j]); vals[2*j]=f.x; vals[2*j+1]=f.y; }
-    } else {
-        uint4 v=*reinterpret_cast<const uint4*>(weights+r*K+k);
-        uint32_t words[4]={v.x,v.y,v.z,v.w};
-        #pragma unroll
-        for(int j=0;j<4;j++) {
-            __half2 a,b; fp8x4_e4m3_to_half2x2(words[j],a,b);
-            float2 x=__half22float2(a), y=__half22float2(b);
-            vals[4*j]=x.x; vals[4*j+1]=x.y; vals[4*j+2]=y.x; vals[4*j+3]=y.y;
-        }
-    }
-    float scale;
-    if constexpr(FP4) scale=fp8_e4m3_to_f32(scales[r*(K/16)+k/16])*global[e];
-    else scale=ue8m0_to_f32(scales[r*(K/32)+k/32]);
+template<bool FP4, int NT, int K>
+__device__ __forceinline__ void tile_dot(const uint8_t* weights, const uint8_t* scales,
+        const float* global, int e, int mt, int chunk, int lane,
+        const __nv_bfloat16* tile, float (&acc)[NT][4]) {
+    int gid=lane/4, tg=lane%4;
+    constexpr int CK=FP4 ? 64 : 32;
     #pragma unroll
-    for(int t=0;t<8;t++) if(t<mb) {
-        float dot=0;
+    for (int c=0;c<128/CK;c++) {
+        int kc=chunk/CK+c;
+        int64_t index=(int64_t(e)*144+mt)*(K/CK)+kc;
+        uint4 pack=reinterpret_cast<const uint4*>(weights)[index*32+lane];
+        uint32_t words[4]={pack.x,pack.y,pack.z,pack.w};
+        float s0[4], s1[4];
+        if constexpr(FP4) {
+            uint2 sp=reinterpret_cast<const uint2*>(scales)[index*8+gid];
+            __half2 a,b;
+            fp8x4_e4m3_to_half2x2(sp.x,a,b);
+            float2 x=__half22float2(a), y=__half22float2(b);
+            float g=global[e];
+            s0[0]=x.x*g; s0[1]=x.y*g; s0[2]=y.x*g; s0[3]=y.y*g;
+            fp8x4_e4m3_to_half2x2(sp.y,a,b);
+            x=__half22float2(a); y=__half22float2(b);
+            s1[0]=x.x*g; s1[1]=x.y*g; s1[2]=y.x*g; s1[3]=y.y*g;
+        } else {
+            uint16_t sp=reinterpret_cast<const uint16_t*>(scales)[index*8+gid];
+            s0[0]=ue8m0_to_f32(sp & 255); s1[0]=ue8m0_to_f32(sp >> 8);
+        }
+        float d[NT][4]={};
         #pragma unroll
-        for(int j=0;j<16;j++) dot+=__bfloat162float(tile[t*stride+j])*vals[j];
-        acc[t]+=dot*scale;
+        for(int kg=0;kg<(FP4 ? 4 : 2);kg++) {
+            __half2 h0,h1,h2,h3;
+            if constexpr(FP4) fp4x8_to_half2x4(words[kg],h0,h1,h2,h3);
+            else {
+                fp8x4_e4m3_to_half2x2(words[kg*2],h0,h1);
+                fp8x4_e4m3_to_half2x2(words[kg*2+1],h2,h3);
+            }
+            uint32_t a0=half2_to_bf16x2_u32(h0), a1=half2_to_bf16x2_u32(h1);
+            uint32_t a2=half2_to_bf16x2_u32(h2), a3=half2_to_bf16x2_u32(h3);
+            #pragma unroll
+            for(int n=0;n<NT;n++) {
+                int off=(gid+n*8)*136+c*CK+kg*16+tg*2;
+                uint32_t b0=*reinterpret_cast<const uint32_t*>(tile+off);
+                uint32_t b1=*reinterpret_cast<const uint32_t*>(tile+off+8);
+                if constexpr(FP4) {
+                    mma_bf16_m16n8k16(d[n][0],d[n][1],d[n][2],d[n][3],a0,a1,a2,a3,b0,b1,0,0,0,0);
+                    acc[n][0]+=d[n][0]*s0[kg]; acc[n][1]+=d[n][1]*s0[kg];
+                    acc[n][2]+=d[n][2]*s1[kg]; acc[n][3]+=d[n][3]*s1[kg];
+                } else {
+                    mma_bf16_m16n8k16(d[n][0],d[n][1],d[n][2],d[n][3],a0,a1,a2,a3,b0,b1,d[n][0],d[n][1],d[n][2],d[n][3]);
+                }
+            }
+        }
+        if constexpr(!FP4) {
+            #pragma unroll
+            for(int n=0;n<NT;n++) {
+                acc[n][0]+=d[n][0]*s0[0]; acc[n][1]+=d[n][1]*s0[0];
+                acc[n][2]+=d[n][2]*s1[0]; acc[n][3]+=d[n][3]*s1[0];
+            }
+        }
     }
 }
 
-// Each block owns eight output rows, each warp one row. Each tile shares
-// the same expert's weights across up to eight routed tokens.
+template<bool FP4, bool FIRST, int NT>
+__device__ __forceinline__ void run_tile(const __nv_bfloat16* x, MoeWeights w, MoeWorkspace ws,
+        int e, int mt, int base, int mb, __nv_bfloat16* tile, const int* tid, const float* rw) {
+    constexpr int K=FIRST ? H : I;
+    int lane=threadIdx.x%32, gid=lane/4, tg=lane%4;
+    float acc[NT][4]={};
+    for(int chunk=0;chunk<K;chunk+=128) {
+        for(int q=threadIdx.x;q<256;q+=128) {
+            int t=q/16, k=(q%16)*8;
+            uint4 v=make_uint4(0,0,0,0);
+            if(t<mb) {
+                const __nv_bfloat16* src;
+                if constexpr(FIRST) src=x+int64_t(tid[t])*H+chunk+k;
+                else src=ws.activated+int64_t(base+t)*I+chunk+k;
+                v=*reinterpret_cast<const uint4*>(src);
+            }
+            *reinterpret_cast<uint4*>(tile+t*136+k)=v;
+        }
+        __syncthreads();
+        tile_dot<FP4,NT,K>(FIRST ? w.w13 : w.w2,FIRST ? w.s13 : w.s2,
+                          FIRST ? w.g13 : w.g2,e,mt,chunk,lane,tile,acc);
+        __syncthreads();
+    }
+    #pragma unroll
+    for(int n=0;n<NT;n++) {
+        int t0=n*8+tg*2;
+        #pragma unroll
+        for(int j=0;j<2;j++) {
+            int t=t0+j;
+            if(t<mb) {
+                if constexpr(FIRST) {
+                    float g=acc[n][j], u=acc[n][j+2];
+                    float v=(4.0f*tanhf(g*0.25f)/(1.0f+expf(-g)))*(25.0f*tanhf(u*0.04f))*rw[t];
+                    ws.activated[int64_t(base+t)*I+mt*8+gid]=__float2bfloat16(v);
+                } else {
+                    int row=mt*16+gid;
+                    atomicAdd(ws.accum+int64_t(tid[t])*H+row,acc[n][j]);
+                    atomicAdd(ws.accum+int64_t(tid[t])*H+row+8,acc[n][j+2]);
+                }
+            }
+        }
+    }
+}
+
 template<bool FP4, bool FIRST>
 __global__ void grouped(const __nv_bfloat16* x,MoeWeights w,MoeWorkspace ws) {
-    constexpr int K=FIRST ? H : I;
-    constexpr int STAGE=FIRST ? 512 : I;
-    __shared__ __align__(16) __nv_bfloat16 tile[8*STAGE];
-    int e=blockIdx.y, row=blockIdx.x*8+threadIdx.x/32, lane=threadIdx.x%32;
+    __shared__ __align__(16) __nv_bfloat16 tile[16*136];
+    __shared__ int tid[16];
+    __shared__ float rw[16];
+    int e=blockIdx.y, mt=blockIdx.x*4+threadIdx.x/32;
     int start=ws.expert_offsets[e], end=ws.expert_offsets[e+1];
     if(start==end) return;
-    for(int base=start;base<end;base+=8) {
-        int mb=min(8,end-base);
-        float a[8]={}, b[8]={};
-        for(int chunk=0;chunk<K;chunk+=STAGE) {
-            int width=min(STAGE,K-chunk);
-            // 16-byte vector copies, all source rows and chunks are aligned.
-            int vectors=mb*(width/8);
-            for(int q=threadIdx.x;q<vectors;q+=blockDim.x) {
-                int t=q/(width/8), k=(q%(width/8))*8;
-                const __nv_bfloat16* src;
-                if constexpr(FIRST) src=x+int64_t(ws.sorted_token_ids[base+t])*H+chunk+k;
-                else src=ws.activated+int64_t(base+t)*I+chunk+k;
-                *reinterpret_cast<uint4*>(tile+t*STAGE+k)=*reinterpret_cast<const uint4*>(src);
-            }
-            __syncthreads();
-            for(int k=lane*16;k<width;k+=512) {
-                if constexpr(FIRST) {
-                    group_dot<FP4,K>(w.w13,w.s13,w.g13,e,2*row,chunk+k,tile+k,STAGE,mb,a);
-                    group_dot<FP4,K>(w.w13,w.s13,w.g13,e,2*row+1,chunk+k,tile+k,STAGE,mb,b);
-                } else group_dot<FP4,K>(w.w2,w.s2,w.g2,e,row,chunk+k,tile+k,STAGE,mb,a);
-            }
-            __syncthreads();
-        }
-        for(int t=0;t<mb;t++) {
-            for(int d=16;d;d>>=1) { a[t]+=__shfl_xor_sync(0xffffffff,a[t],d); if constexpr(FIRST) b[t]+=__shfl_xor_sync(0xffffffff,b[t],d); }
-            if(!lane) {
-                if constexpr(FIRST) {
-                    float g=a[t], u=b[t];
-                    float v=(4.0f*tanhf(g*0.25f)/(1.0f+expf(-g)))*(25.0f*tanhf(u*0.04f))*ws.sorted_weights[base+t];
-                    ws.activated[int64_t(base+t)*I+row]=__float2bfloat16(v);
-                } else atomicAdd(ws.accum+int64_t(ws.sorted_token_ids[base+t])*H+row,a[t]);
-            }
-        }
+    for(int base=start;base<end;base+=16) {
+        int mb=min(16,end-base);
+        if(threadIdx.x<mb) { tid[threadIdx.x]=ws.sorted_token_ids[base+threadIdx.x]; rw[threadIdx.x]=ws.sorted_weights[base+threadIdx.x]; }
+        __syncthreads();
+        if(mb>8) run_tile<FP4,FIRST,2>(x,w,ws,e,mt,base,mb,tile,tid,rw);
+        else run_tile<FP4,FIRST,1>(x,w,ws,e,mt,base,mb,tile,tid,rw);
         __syncthreads();
     }
 }
@@ -147,11 +187,11 @@ void launch_moe(const __nv_bfloat16* x,const int* ids,const float* rw,__nv_bfloa
     pack_routes<<<ne,128,0,stream>>>(ids,rw,p,start,ne,ws);
     cudaMemsetAsync(ws.accum,0,size_t(t)*H*sizeof(float),stream);
     if(w.nvfp4) {
-        grouped<true,true><<<dim3(I/8,ne),256,0,stream>>>(x,w,ws);
-        grouped<true,false><<<dim3(H/8,ne),256,0,stream>>>(x,w,ws);
+        grouped<true,true><<<dim3(36,ne),128,0,stream>>>(x,w,ws);
+        grouped<true,false><<<dim3(36,ne),128,0,stream>>>(x,w,ws);
     } else {
-        grouped<false,true><<<dim3(I/8,ne),256,0,stream>>>(x,w,ws);
-        grouped<false,false><<<dim3(H/8,ne),256,0,stream>>>(x,w,ws);
+        grouped<false,true><<<dim3(36,ne),128,0,stream>>>(x,w,ws);
+        grouped<false,false><<<dim3(36,ne),128,0,stream>>>(x,w,ws);
     }
     cast_out<<<(size_t(t)*H/4+255)/256,256,0,stream>>>(ws.accum,out,int64_t(t)*H);
 }
