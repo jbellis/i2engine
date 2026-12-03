@@ -99,6 +99,7 @@ __global__ void sconv_prefill_kernel(
     int C,
     int heads,
     int hist_stride,
+    bool verify,
     const bf16* __restrict__ addend,
     const bf16* __restrict__ residual) {
     const int b = blockIdx.x;
@@ -148,13 +149,23 @@ __global__ void sconv_prefill_kernel(
                 w3 += __bfloat162float(dyn[doff + 3]);
             }
 
-            float v = (w0 * x0 + w1 * h1 + w2 * h2 + w3 * h3 + x0) * scale;
+            float v;
+            if (verify) {
+                v = 0.f;
+                v += w0 * x0;
+                if (pos >= 1) v += w1 * h1;
+                if (pos >= 2) v += w2 * h2;
+                if (pos >= 3) v += w3 * h3;
+                v = (v + x0) * scale;
+            } else {
+                v = (w0 * x0 + w1 * h1 + w2 * h2 + w3 * h3 + x0) * scale;
+            }
             if (addend) v += __bfloat162float(addend[idx]);
             if (residual) v += __bfloat162float(residual[idx]);
             out[idx] = __float2bfloat16_rn(v);
 
             // Persist the last 4 positions of this sequence into hist for subsequent decode/verify steps
-            if (qi >= q_len - 4) {
+            if (verify || qi >= q_len - 4) {
                 hist[(static_cast<size_t>(seq) * hist_stride + (pos % hist_stride)) * C + c] = xb;
             }
             h3 = h2;
@@ -164,19 +175,51 @@ __global__ void sconv_prefill_kernel(
     }
 }
 
+// One thread owns eight channels and the whole sequence, keeping causal state in registers.
+__global__ void sconv_vec_kernel(const bf16* x,const bf16* w,const bf16* dyn,bf16* hist,
+    const int32_t* cu,const int32_t* ids,const int32_t* starts,bf16* out,
+    int C,int heads,int stride,bool verify,const bf16* add,const bf16* res) {
+    int b=blockIdx.x,c=(blockIdx.y*blockDim.x+threadIdx.x)*8;
+    if(c>=C)return;
+    int begin=cu[b],len=cu[b+1]-begin,seq=ids[b],pos0=starts[b];
+    float sw[4][8],h[3][8]={};
+    if(dyn){for(int l=0;l<4;l++){int4 z=*reinterpret_cast<const int4*>(w+l*C+c);const bf16* p=reinterpret_cast<const bf16*>(&z);for(int r=0;r<8;r++)sw[l][r]=__bfloat162float(p[r]);}}
+    else{for(int r=0;r<8;r++){int2 z=*reinterpret_cast<const int2*>(w+(c+r)*4);const bf16* p=reinterpret_cast<const bf16*>(&z);for(int l=0;l<4;l++)sw[l][r]=__bfloat162float(p[3-l]);}}
+    for(int l=1;l<=3;l++)if(pos0>=l){int4 z=*reinterpret_cast<const int4*>(hist+(size_t(seq)*stride+(pos0-l)%stride)*C+c);const bf16* p=reinterpret_cast<const bf16*>(&z);for(int r=0;r<8;r++)h[l-1][r]=__bfloat162float(p[r]);}
+    for(int qi=0;qi<len;qi++){
+        int t=begin+qi,pos=pos0+qi;size_t off=size_t(t)*C+c;
+        int4 xp=*reinterpret_cast<const int4*>(x+off),ap{},rp{},op;
+        if(add)ap=*reinterpret_cast<const int4*>(add+off);if(res)rp=*reinterpret_cast<const int4*>(res+off);
+        const bf16* xv=reinterpret_cast<const bf16*>(&xp);const bf16* av=reinterpret_cast<const bf16*>(&ap);const bf16* rv=reinterpret_cast<const bf16*>(&rp);bf16* ov=reinterpret_cast<bf16*>(&op);
+        for(int r=0;r<8;r++){
+            float x0=__bfloat162float(xv[r]),ww[4];int head=(c+r)/(C/heads);
+            for(int l=0;l<4;l++)ww[l]=sw[l][r]+(dyn?__bfloat162float(dyn[size_t(t)*heads*4+head*4+l]):0.f);
+            float v;
+            if(verify){v=0.f;v+=ww[0]*x0;if(pos>=1)v+=ww[1]*h[0][r];if(pos>=2)v+=ww[2]*h[1][r];if(pos>=3)v+=ww[3]*h[2][r];v=(v+x0)*(dyn?1.f/3.f:0.4472135955f);}
+            else v=(ww[0]*x0+ww[1]*h[0][r]+ww[2]*h[1][r]+ww[3]*h[2][r]+x0)*(dyn?1.f/3.f:0.4472135955f);
+            if(add)v+=__bfloat162float(av[r]);if(res)v+=__bfloat162float(rv[r]);ov[r]=__float2bfloat16_rn(v);
+            h[2][r]=h[1][r];h[1][r]=h[0][r];h[0][r]=x0;
+        }
+        *reinterpret_cast<int4*>(out+off)=op;
+        if(verify||qi>=len-4)*reinterpret_cast<int4*>(hist+(size_t(seq)*stride+pos%stride)*C+c)=xp;
+    }
+}
+
 void run_sconv_static_auto(
     const bf16* x, const bf16* w, bf16* hist,
     const int32_t* d_seq_ids, const int32_t* d_positions,
     const int32_t* d_cu_seqlens_q, const int32_t* d_req_seq_ids, const int32_t* d_start_pos,
     bf16* out, int B, int T, int max_q_len, int C, int hist_stride,
     const bf16* addend, const bf16* residual, cudaStream_t stream) {
-    if (max_q_len <= 8) {
-        launch_sconv_static(x, w, hist, d_seq_ids, d_positions, out, T, C, hist_stride, addend, residual, stream);
-    } else {
-        dim3 grid(B, (C + 255) / 256);
-        sconv_prefill_kernel<<<grid, 256, 0, stream>>>(
-            x, w, nullptr, hist, d_cu_seqlens_q, d_req_seq_ids, d_start_pos,
-            out, B, C, 1, hist_stride, addend, residual);
+    (void)d_seq_ids; (void)d_positions; (void)T;
+    if (B > 0) {
+        if (C % 8 == 0) {
+            dim3 grid(B, (C / 8 + 31) / 32);
+            sconv_vec_kernel<<<grid, 32, 0, stream>>>(x, w, nullptr, hist, d_cu_seqlens_q, d_req_seq_ids, d_start_pos, out, C, 1, hist_stride, max_q_len <= 8, addend, residual);
+        } else {
+            dim3 grid(B, (C + 255) / 256);
+            sconv_prefill_kernel<<<grid, 256, 0, stream>>>(x, w, nullptr, hist, d_cu_seqlens_q, d_req_seq_ids, d_start_pos, out, B, C, 1, hist_stride, max_q_len <= 8, addend, residual);
+        }
     }
 }
 
@@ -186,13 +229,15 @@ void run_sconv_dynamic_auto(
     const int32_t* d_cu_seqlens_q, const int32_t* d_req_seq_ids, const int32_t* d_start_pos,
     bf16* out, int B, int T, int max_q_len, int C, int heads, int hist_stride,
     cudaStream_t stream) {
-    if (max_q_len <= 8) {
-        launch_sconv_dynamic(x, static_w, dyn, hist, d_seq_ids, d_positions, out, T, C, heads, hist_stride, stream);
-    } else {
-        dim3 grid(B, (C + 255) / 256);
-        sconv_prefill_kernel<<<grid, 256, 0, stream>>>(
-            x, static_w, dyn, hist, d_cu_seqlens_q, d_req_seq_ids, d_start_pos,
-            out, B, C, heads, hist_stride, nullptr, nullptr);
+    (void)d_seq_ids; (void)d_positions; (void)T;
+    if (B > 0) {
+        if (C % 8 == 0) {
+            dim3 grid(B, (C / 8 + 31) / 32);
+            sconv_vec_kernel<<<grid, 32, 0, stream>>>(x, static_w, dyn, hist, d_cu_seqlens_q, d_req_seq_ids, d_start_pos, out, C, heads, hist_stride, max_q_len <= 8, nullptr, nullptr);
+        } else {
+            dim3 grid(B, (C + 255) / 256);
+            sconv_prefill_kernel<<<grid, 256, 0, stream>>>(x, static_w, dyn, hist, d_cu_seqlens_q, d_req_seq_ids, d_start_pos, out, B, C, heads, hist_stride, max_q_len <= 8, nullptr, nullptr);
+        }
     }
 }
 
@@ -244,6 +289,15 @@ void Inkling2Worker::setup_layer_ptrs() {
         L.rel_proj = weights.at(a + "rel_logits_proj.proj").as<bf16>();
 
         if (L.is_local) {
+            const int qside = 2 * local_q_heads * cfg.head_dim + local_q_heads * cfg.d_rel + local_q_heads;
+            const int kv = local_kv_heads * cfg.head_dim;
+            bf16* stacked = nullptr;
+            CUDA_CHECK(cudaMalloc(&stacked, size_t(qside + 2 * kv) * H * sizeof(bf16)));
+            owned_allocs.push_back(stacked);
+            CUDA_CHECK(cudaMemcpyAsync(stacked, L.q_side_weight, size_t(qside) * H * sizeof(bf16), cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(stacked + size_t(qside) * H, L.wk_dv, size_t(kv) * H * sizeof(bf16), cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(stacked + size_t(qside + kv) * H, L.wv_dv, size_t(kv) * H * sizeof(bf16), cudaMemcpyDeviceToDevice, stream));
+            L.qkv_side_weight = stacked;
             L.k_sconv_w = weights.at(a + "k_sconv.weight").as<bf16>();
             L.v_sconv_w = weights.at(a + "v_sconv.weight").as<bf16>();
             L.attn_norm = weights.at(base + ".attn_norm.weight").as<bf16>();
@@ -289,6 +343,8 @@ void Inkling2Worker::setup_layer_ptrs() {
                      weights.at(cp + "forget_weight").as<bf16>()},
                     static_cast<size_t>(H) * cfg.gate_rank, stream, owned_allocs);
             }
+            L.ctrl_down_attn3 = stack_bf16_tensors({L.ctrl_down[0], L.ctrl_down[1], L.ctrl_down[2]}, size_t(2) * H * cfg.gate_rank, stream, owned_allocs);
+            L.ctrl_up_attn3 = stack_bf16_tensors({L.ctrl_up[0], L.ctrl_up[1], L.ctrl_up[2]}, size_t(2) * H * cfg.gate_rank, stream, owned_allocs);
         }
     }
 
@@ -432,7 +488,7 @@ void Inkling2Worker::init(const std::string& model_dir, int dev, int tp_sz, int 
     buf_ctrl_hidden = dev_alloc<bf16>(static_cast<size_t>(3) * max_tokens * cfg.gate_rank);
     buf_ctrl_gf = dev_alloc<float>(static_cast<size_t>(3) * max_tokens * 2 * H);
 
-    buf_qside = dev_alloc<bf16>(static_cast<size_t>(max_tokens) * (2 * q_dim + r_dim + local_q_heads));
+    buf_qside = dev_alloc<bf16>(static_cast<size_t>(max_tokens) * (2 * q_dim + r_dim + local_q_heads + 2 * kv_dim));
     buf_q = dev_alloc<bf16>(static_cast<size_t>(max_tokens) * q_dim);
     buf_r = dev_alloc<bf16>(static_cast<size_t>(max_tokens) * r_dim);
     buf_gate = dev_alloc<bf16>(static_cast<size_t>(max_tokens) * q_dim);
@@ -570,7 +626,17 @@ void Inkling2Worker::run_controller_blend(
     const auto& L = layers[layer_idx];
 
     launch_loop_pair_rmsnorm(dest_f32, msg_f32, buf_ctrl_pair, num_streams, dest_S, T, H, cfg.rms_norm_eps, stream);
-    for (int s = 0; s < num_streams; ++s) {
+    if (num_streams == 3 && stream_ids[0] == 0 && stream_ids[1] == 1 && stream_ids[2] == 2) {
+        const float alpha = 1.f, beta = 0.f;
+        CUBLAS_CHECK(cublasGemmStridedBatchedEx(cublas.handle, CUBLAS_OP_T, CUBLAS_OP_N,
+            R, T, 2 * H, &alpha, L.ctrl_down_attn3, CUDA_R_16BF, 2 * H, static_cast<long long>(R) * 2 * H,
+            buf_ctrl_pair, CUDA_R_16BF, 2 * H, static_cast<long long>(T) * 2 * H, &beta,
+            buf_ctrl_hidden, CUDA_R_16BF, R, static_cast<long long>(T) * R, 3, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        CUBLAS_CHECK(cublasGemmStridedBatchedEx(cublas.handle, CUBLAS_OP_T, CUBLAS_OP_N,
+            2 * H, T, R, &alpha, L.ctrl_up_attn3, CUDA_R_16BF, R, static_cast<long long>(2) * H * R,
+            buf_ctrl_hidden, CUDA_R_16BF, R, static_cast<long long>(T) * R, &beta,
+            buf_ctrl_gf, CUDA_R_32F, 2 * H, static_cast<long long>(T) * 2 * H, 3, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    } else for (int s = 0; s < num_streams; ++s) {
         int sid = stream_ids[s];
         const bf16* pair_s = buf_ctrl_pair + static_cast<size_t>(s) * T * (2 * H);
         bf16* hid_s = buf_ctrl_hidden + static_cast<size_t>(s) * T * R;
@@ -763,14 +829,19 @@ void Inkling2Worker::forward_target(
 
         // --- ATTENTION ---
         // Fused Q/R/gate/sink projection: [T, H] @ [qside_dim, H]^T -> [T, qside_dim]
-        cublas.gemm_bf16_nt(T, qside_dim, H, x_q, H, L.q_side_weight, H, buf_qside, qside_dim);
+        const bool fused_qkv = L.is_local && x_q == x_k && x_k == x_v;
+        const int projected_dim = qside_dim + (fused_qkv ? 2 * kv_dim : 0);
+        cublas.gemm_bf16_nt(T, projected_dim, H, x_q, H,
+                            fused_qkv ? L.qkv_side_weight : L.q_side_weight, H, buf_qside, projected_dim);
         launch_q_r_clip_tau(buf_qside, L.q_scale, L.r_scale, d_positions_ptr,
                             buf_q, buf_r, buf_gate, buf_sink,
-                            T, local_q_heads, !L.is_local, stream);
-
-        // K & V projections + sconv + K-clip / V-norm / KV-cache write
-        cublas.gemm_bf16_nt(T, kv_dim, H, x_k, H, L.wk_dv, H, buf_k_raw, kv_dim);
-        cublas.gemm_bf16_nt(T, kv_dim, H, x_v, H, L.wv_dv, H, buf_v_raw, kv_dim);
+                            T, local_q_heads, !L.is_local, stream,
+                            fused_qkv ? buf_k_raw : nullptr, fused_qkv ? buf_v_raw : nullptr,
+                            fused_qkv ? local_kv_heads : 0);
+        if (!fused_qkv) {
+            cublas.gemm_bf16_nt(T, kv_dim, H, x_k, H, L.wk_dv, H, buf_k_raw, kv_dim);
+            cublas.gemm_bf16_nt(T, kv_dim, H, x_v, H, L.wv_dv, H, buf_v_raw, kv_dim);
+        }
         double pt2 = do_prof ? prof_stamp() : 0.0;
         if (do_prof) prof.attn_proj_ms += (pt2 - pt1);
 

@@ -17,7 +17,7 @@ void launch_loop_blend_rmsnorm(const float*,const float*,const float*,const bf16
 void launch_sconv_static(const bf16*,const bf16*,bf16*,const int32_t*,const int32_t*,bf16*,int T,int C,int hist_stride,const bf16* addend,const bf16* residual,cudaStream_t);
 void launch_sconv_dynamic(const bf16*,const bf16*,const bf16*,bf16*,const int32_t*,const int32_t*,bf16*,int T,int C,int heads,int hist_stride,cudaStream_t);
 // qside row layout [Q,R,gate,sink], output gate and sink are optional.
-void launch_q_r_clip_tau(const bf16* qside,const bf16* q_scale,const bf16* r_scale,const int32_t* pos,bf16* q,bf16* r,bf16* gate,bf16* sink,int T,int heads,bool global,cudaStream_t);
+void launch_q_r_clip_tau(const bf16* qside,const bf16* q_scale,const bf16* r_scale,const int32_t* pos,bf16* q,bf16* r,bf16* gate,bf16* sink,int T,int heads,bool global,cudaStream_t,bf16* k_out=nullptr,bf16* v_out=nullptr,int kv_heads=0);
 void launch_k_clip_v_norm_store_kv(const bf16*,const bf16*,const int32_t*,const int32_t*,bf16*,bf16*,int T,int heads,int cache_stride,int window_cap,cudaStream_t);
 void launch_router_topk(const float*,const float*,int32_t*,float*,int T,float route_scale,cudaStream_t);
 void launch_logit_softcap_argmax(const bf16*,float*,int32_t*,float*,int T,int local_vocab,int vocab_offset,int unpadded_vocab_size,float softcap,cudaStream_t);

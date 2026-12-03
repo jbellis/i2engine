@@ -23,6 +23,7 @@ struct LayerPtrs {
     bool is_core = false;
 
     const bf16* q_side_weight = nullptr; // [2*q_dim + r_dim + local_q_heads, H]
+    const bf16* qkv_side_weight = nullptr;
     const bf16* wk_dv = nullptr;         // [kv_dim, H]
     const bf16* wv_dv = nullptr;         // [kv_dim, H]
     const bf16* wo_ud = nullptr;         // [H, q_dim]
@@ -49,6 +50,8 @@ struct LayerPtrs {
     MoeWeights moe{};
 
     // Loop core controllers (layers 6..17): streams 0=attn, 1=k, 2=v, 3=mlp
+    const bf16* ctrl_down_attn3 = nullptr;
+    const bf16* ctrl_up_attn3 = nullptr;
     const bf16* ctrl_down[4] = {};       // [64, 4608]
     const bf16* ctrl_up[4] = {};         // stacked [4608, 64] = [gain_weight; forget_weight]
 };
