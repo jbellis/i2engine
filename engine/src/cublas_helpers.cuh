@@ -152,7 +152,7 @@ struct CublasCtx {
         CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(
             pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace_size, sizeof(workspace_size)));
 
-        constexpr int kMaxAlgos = 16;
+        constexpr int kMaxAlgos = 64;
         cublasLtMatmulHeuristicResult_t results[kMaxAlgos];
         int returned = 0;
         cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
@@ -185,9 +185,9 @@ struct CublasCtx {
                     candidates.push_back(results[i].algo);
                 }
             }
-            // Add explicit split-K variants (2, 4, 8, 16) for top heuristics that support split-K
-            const int split_vals[4] = {2, 4, 8, 16};
-            int n_base = std::min(returned, 4);
+            // Add explicit split-K variants for top heuristics that support split-K
+            const int split_vals[7] = {2, 3, 4, 6, 8, 12, 16};
+            int n_base = std::min(returned, 12);
             for (int i = 0; i < n_base; ++i) {
                 int split_sup = 0;
                 size_t sz = 0;

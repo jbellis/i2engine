@@ -290,7 +290,7 @@ __global__ void cast_out(float* a,__nv_bfloat16* out,int64_t n) {
 }
 
 }
-void launch_moe(const __nv_bfloat16* x,const int* ids,const float* rw,__nv_bfloat16* out,int t,int rank,int tp,int ne,const MoeWeights& w,const MoeWorkspace& ws,cudaStream_t stream) {
+void launch_moe(const __nv_bfloat16* x,const int* ids,const float* rw,__nv_bfloat16* out,int t,int rank,int tp,int ne,const MoeWeights& w,const MoeWorkspace& ws,cudaStream_t stream,bool skip_cast_out) {
     if(t<=0 || ne<=0) return;
     int p=t*8;
     if(p<=1024 && ne<=128) route_pack_fused<<<1,256,0,stream>>>(ids,rw,p,rank,tp,ne,ws);
@@ -313,6 +313,6 @@ void launch_moe(const __nv_bfloat16* x,const int* ids,const float* rw,__nv_bfloa
         grouped<false,true><<<dim3(144/MOE_WARPS,ne),32*MOE_WARPS,0,stream>>>(ws.x_fp16,w,ws);
         grouped<false,false><<<dim3(144/MOE_WARPS,ne),32*MOE_WARPS,0,stream>>>(ws.x_fp16,w,ws);
     }
-    cast_out<<<(size_t(t)*H/4+255)/256,256,0,stream>>>(ws.accum,out,int64_t(t)*H);
+    if (!skip_cast_out) cast_out<<<(size_t(t)*H/4+255)/256,256,0,stream>>>(ws.accum,out,int64_t(t)*H);
 }
 }

@@ -118,6 +118,42 @@ __global__ void allreduce_bf16_2gpu_kernel(
     }
 }
 
+template<bool Cache>
+__global__ void allreduce_f32_zero_kernel(float* accum, __nv_bfloat16* out,
+    __nv_bfloat16* peer0, __nv_bfloat16* peer1, const __nv_bfloat16* recv0, const __nv_bfloat16* recv1,
+    uint32_t* pf0, uint32_t* pf1, const uint32_t* lf0, const uint32_t* lf1, uint32_t* counter, int n) {
+    __shared__ uint32_t seq;
+    if (!threadIdx.x) seq = ++counter[blockIdx.x];
+    __syncthreads();
+    auto* peer = reinterpret_cast<int4*>((seq & 1) ? peer1 : peer0);
+    const auto* recv = reinterpret_cast<const int4*>((seq & 1) ? recv1 : recv0);
+    auto* pf = (seq & 1) ? pf1 : pf0;
+    const auto* lf = (seq & 1) ? lf1 : lf0;
+    auto* output = reinterpret_cast<int4*>(out);
+    int start = n * blockIdx.x / gridDim.x, end = n * (blockIdx.x + 1) / gridDim.x;
+    int4 saved[4]; int j = 0;
+    for (int i = start + threadIdx.x; i < end; i += blockDim.x, ++j) {
+        float4 a = reinterpret_cast<float4*>(accum)[2*i], b = reinterpret_cast<float4*>(accum)[2*i+1];
+        reinterpret_cast<float4*>(accum)[2*i] = make_float4(0,0,0,0);
+        reinterpret_cast<float4*>(accum)[2*i+1] = make_float4(0,0,0,0);
+        int4 packed; auto* v = reinterpret_cast<__nv_bfloat162*>(&packed);
+        v[0] = __floats2bfloat162_rn(a.x,a.y); v[1] = __floats2bfloat162_rn(a.z,a.w);
+        v[2] = __floats2bfloat162_rn(b.x,b.y); v[3] = __floats2bfloat162_rn(b.z,b.w);
+        peer[i] = packed;
+        if (Cache) saved[j] = packed; else output[i] = packed;
+    }
+    __threadfence_system(); __syncthreads();
+    if (!threadIdx.x) { st_release_sys_u32(pf+blockIdx.x,seq); while(ld_acquire_sys_u32(lf+blockIdx.x)<seq) {} }
+    __syncthreads(); j = 0;
+    for (int i = start + threadIdx.x; i < end; i += blockDim.x, ++j) {
+        int4 a = Cache ? saved[j] : output[i], b = recv[i], z;
+        auto* av = reinterpret_cast<__nv_bfloat162*>(&a); auto* bv = reinterpret_cast<__nv_bfloat162*>(&b); auto* zv = reinterpret_cast<__nv_bfloat162*>(&z);
+        #pragma unroll
+        for (int k=0;k<4;++k) { float2 x=__bfloat1622float2(av[k]), y=__bfloat1622float2(bv[k]); zv[k]=__float22bfloat162_rn(make_float2(x.x+y.x,x.y+y.y)); }
+        output[i]=z;
+    }
+}
+
 __global__ void argmax_reduce_2gpu_kernel(
     const float* __restrict__ local_val,
     const int32_t* __restrict__ local_id,
@@ -234,6 +270,14 @@ void launch_allreduce_bf16_2gpu(
         comm.recv_flags[rank][0], comm.recv_flags[rank][1],
         comm.dev_seq_counter[rank],
         num_vec8);
+}
+
+void launch_allreduce_f32_zero_to_bf16_2gpu(const DualGpuComm& c, int rank, float* a, __nv_bfloat16* out, int n, cudaStream_t stream) {
+    constexpr int blocks=16, threads=256; int p=1-rank, v=n/8;
+    #define FUSED_ARGS a,out,c.recv_buf[p][0],c.recv_buf[p][1],c.recv_buf[rank][0],c.recv_buf[rank][1],c.recv_flags[p][0],c.recv_flags[p][1],c.recv_flags[rank][0],c.recv_flags[rank][1],c.dev_seq_counter[rank],v
+    if ((v+blocks-1)/blocks <= 4*threads) allreduce_f32_zero_kernel<true><<<blocks,threads,0,stream>>>(FUSED_ARGS);
+    else allreduce_f32_zero_kernel<false><<<blocks,threads,0,stream>>>(FUSED_ARGS);
+    #undef FUSED_ARGS
 }
 
 void launch_argmax_reduce_2gpu(

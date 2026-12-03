@@ -176,8 +176,6 @@ void launch_dspark_build_tree_meta(const int32_t* parent, uint32_t* mask,
 
 // Beam proposal primitives. Scratch partials contain B * Wp * 16 rows.
 void launch_dspark_broadcast_ctx(const float*, float*, int, int, int, cudaStream_t);
-void launch_dspark_markov_top4_lse(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, float*, int32_t*, float*, float*, float*, int32_t*, float*, float*, int, int, int, int, int, int, float, cudaStream_t);
-void launch_dspark_top4_lse_finalize_local(const float*, const int32_t*, const float*, const float*, float*, int32_t*, int, cudaStream_t);
 void launch_dspark_beam_select(const float*, const float*, const int32_t*, const __nv_bfloat16*, __nv_bfloat16*, float*, int32_t*, int32_t*, int32_t*, int32_t*, int, int, int, int, int, int, int, cudaStream_t);
 
 void launch_adaptive_top8(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, float*, int32_t*, float*, int32_t*, int, int, int, int, int, int, cudaStream_t);

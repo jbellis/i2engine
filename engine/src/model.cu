@@ -199,6 +199,49 @@ __global__ void sconv_vec_kernel(const bf16* x,const bf16* w,const bf16* dyn,bf1
     }
 }
 
+__global__ void sconv_prefill_tiled_kernel(const bf16* x,const bf16* w,const bf16* dyn,bf16* hist,
+    const int32_t* cu,const int32_t* ids,const int32_t* starts,bf16* out,
+    int C,int heads,int stride,bool verify,const bf16* add,const bf16* res,const int16_t* tree_lag) {
+    int b=blockIdx.x,c=(blockIdx.y*blockDim.x+threadIdx.x)*2;
+    if(c>=C)return;
+    int begin=cu[b],len=cu[b+1]-begin,seq=ids[b],pos0=starts[b];
+    int qi_start=blockIdx.z*64; if(qi_start>=len)return;
+    float sw[4][2],h[3][2]={};
+    if(dyn){for(int l=0;l<4;l++){__nv_bfloat162 z=*reinterpret_cast<const __nv_bfloat162*>(w+l*C+c);const bf16* p=reinterpret_cast<const bf16*>(&z);for(int r=0;r<2;r++)sw[l][r]=__bfloat162float(p[r]);}}
+    else{for(int r=0;r<2;r++){int2 z=*reinterpret_cast<const int2*>(w+(c+r)*4);const bf16* p=reinterpret_cast<const bf16*>(&z);for(int l=0;l<4;l++)sw[l][r]=__bfloat162float(p[3-l]);}}
+    for(int l=1;l<=3;l++) if(pos0+qi_start>=l){
+        const bf16* src = qi_start>=l ? x+size_t(begin+qi_start-l)*C+c : hist+(size_t(seq)*stride+(pos0+qi_start-l)%Inkling2Worker::kSconvRing)*C+c;
+        __nv_bfloat162 z=*reinterpret_cast<const __nv_bfloat162*>(src);const bf16* p=reinterpret_cast<const bf16*>(&z);for(int r=0;r<2;r++)h[l-1][r]=__bfloat162float(p[r]);
+    }
+    for(int qi=qi_start;qi<len && qi<qi_start+64;qi++){
+        int t=begin+qi,pos=pos0+qi;size_t off=size_t(t)*C+c;
+        __nv_bfloat162 xp=*reinterpret_cast<const __nv_bfloat162*>(x+off),ap{},rp{},op;
+        if(add)ap=*reinterpret_cast<const __nv_bfloat162*>(add+off);if(res)rp=*reinterpret_cast<const __nv_bfloat162*>(res+off);
+        const bf16* xv=reinterpret_cast<const bf16*>(&xp);const bf16* av=reinterpret_cast<const bf16*>(&ap);const bf16* rv=reinterpret_cast<const bf16*>(&rp);bf16* ov=reinterpret_cast<bf16*>(&op);
+        for(int r=0;r<2;r++){
+            float x0=__bfloat162float(xv[r]),ww[4], hh[3];
+            for(int l=0;l<3;++l) {int lag=tree_lag?tree_lag[t*3+l]:-1; hh[l]=tree_lag?(lag>=0?__bfloat162float(x[size_t(begin+lag)*C+c+r]):h[-1-lag][r]):h[l][r];}
+            int head=(c+r)/(C/heads);
+            for(int l=0;l<4;l++)ww[l]=sw[l][r]+(dyn?__bfloat162float(dyn[size_t(t)*heads*4+head*4+l]):0.f);
+            float v;
+            if(verify){v=0.f;v+=ww[0]*x0;if(tree_lag ? (tree_lag[t*3]>=0 || pos0+tree_lag[t*3]>=0) : pos>=1)v+=ww[1]*hh[0];if(tree_lag ? (tree_lag[t*3+1]>=0 || pos0+tree_lag[t*3+1]>=0) : pos>=2)v+=ww[2]*hh[1];if(tree_lag ? (tree_lag[t*3+2]>=0 || pos0+tree_lag[t*3+2]>=0) : pos>=3)v+=ww[3]*hh[2];v=(v+x0)*(dyn?1.f/3.f:0.4472135955f);}
+            else v=(ww[0]*x0+ww[1]*hh[0]+ww[2]*hh[1]+ww[3]*hh[2]+x0)*(dyn?1.f/3.f:0.4472135955f);
+            if(add)v+=__bfloat162float(av[r]);if(res)v+=__bfloat162float(rv[r]);ov[r]=__float2bfloat16_rn(v);
+            if(!tree_lag){h[2][r]=h[1][r];h[1][r]=h[0][r];h[0][r]=x0;}
+        }
+        *reinterpret_cast<__nv_bfloat162*>(out+off)=op;
+
+    }
+}
+
+// Separate launch ensures all tiles have finished reading the initial history.
+__global__ void sconv_prefill_history(const bf16* x,bf16* hist,const int32_t* cu,const int32_t* ids,const int32_t* starts,int C,int stride) {
+    int b=blockIdx.x,c=blockIdx.y*blockDim.x+threadIdx.x;
+    if(c>=C)return;
+    int begin=cu[b],len=cu[b+1]-begin,seq=ids[b],pos=starts[b];
+    for(int qi=max(0,len-4);qi<len;++qi) hist[(size_t(seq)*stride+(pos+qi)%Inkling2Worker::kSconvRing)*C+c]=x[size_t(begin+qi)*C+c];
+}
+
 void run_sconv_static_auto(
     const bf16* x, const bf16* w, bf16* hist,
     const int32_t* d_seq_ids, const int32_t* d_positions,
@@ -210,7 +253,11 @@ void run_sconv_static_auto(
         if (C % 2 == 0) {
             int threads = C >= 1024 ? 64 : 32;
             dim3 grid(B, (C / 2 + threads - 1) / threads);
-            sconv_vec_kernel<<<grid, threads, 0, stream>>>(x, w, nullptr, hist, d_cu_seqlens_q, d_req_seq_ids, d_start_pos, out, C, 1, hist_stride, max_q_len <= 8 || tree_lag, addend, residual, tree_lag);
+            if (max_q_len > 32 && !tree_lag) {
+                grid.z = (max_q_len + 63) / 64;
+                sconv_prefill_tiled_kernel<<<grid, threads, 0, stream>>>(x, w, nullptr, hist, d_cu_seqlens_q, d_req_seq_ids, d_start_pos, out, C, 1, hist_stride, max_q_len <= 8 || tree_lag, addend, residual, tree_lag);
+                sconv_prefill_history<<<dim3(B,(C+255)/256),256,0,stream>>>(x,hist,d_cu_seqlens_q,d_req_seq_ids,d_start_pos,C,hist_stride);
+            } else sconv_vec_kernel<<<grid, threads, 0, stream>>>(x, w, nullptr, hist, d_cu_seqlens_q, d_req_seq_ids, d_start_pos, out, C, 1, hist_stride, max_q_len <= 8 || tree_lag, addend, residual, tree_lag);
         } else {
             dim3 grid(B, (C + 255) / 256);
             sconv_prefill_kernel<<<grid, 256, 0, stream>>>(x, w, nullptr, hist, d_cu_seqlens_q, d_req_seq_ids, d_start_pos, out, B, C, 1, hist_stride, max_q_len <= 8, addend, residual);
@@ -229,7 +276,11 @@ void run_sconv_dynamic_auto(
         if (C % 2 == 0) {
             int threads = C >= 1024 ? 64 : 32;
             dim3 grid(B, (C / 2 + threads - 1) / threads);
-            sconv_vec_kernel<<<grid, threads, 0, stream>>>(x, static_w, dyn, hist, d_cu_seqlens_q, d_req_seq_ids, d_start_pos, out, C, heads, hist_stride, max_q_len <= 8 || tree_lag, nullptr, nullptr, tree_lag);
+            if (max_q_len > 32 && !tree_lag) {
+                grid.z = (max_q_len + 63) / 64;
+                sconv_prefill_tiled_kernel<<<grid, threads, 0, stream>>>(x, static_w, dyn, hist, d_cu_seqlens_q, d_req_seq_ids, d_start_pos, out, C, heads, hist_stride, max_q_len <= 8 || tree_lag, nullptr, nullptr, tree_lag);
+                sconv_prefill_history<<<dim3(B,(C+255)/256),256,0,stream>>>(x,hist,d_cu_seqlens_q,d_req_seq_ids,d_start_pos,C,hist_stride);
+            } else sconv_vec_kernel<<<grid, threads, 0, stream>>>(x, static_w, dyn, hist, d_cu_seqlens_q, d_req_seq_ids, d_start_pos, out, C, heads, hist_stride, max_q_len <= 8 || tree_lag, nullptr, nullptr, tree_lag);
         } else {
             dim3 grid(B, (C + 255) / 256);
             sconv_prefill_kernel<<<grid, 256, 0, stream>>>(x, static_w, dyn, hist, d_cu_seqlens_q, d_req_seq_ids, d_start_pos, out, B, C, heads, hist_stride, max_q_len <= 8, nullptr, nullptr);
@@ -417,13 +468,13 @@ void Inkling2Worker::setup_layer_ptrs() {
         M.gate_proj = weights.mtp.at(p + "mlp.gate_proj.weight").as<bf16>();
         M.up_proj = weights.mtp.at(p + "mlp.up_proj.weight").as<bf16>();
         M.down_proj = weights.mtp.at(p + "mlp.down_proj.weight").as<bf16>();
-        const int qdim = cfg.mtp_num_attention_heads * cfg.mtp_head_dim;
-        const int kdim = cfg.mtp_num_key_value_heads * cfg.mtp_head_dim;
+        const int qdim = (cfg.mtp_num_attention_heads / tp_size) * cfg.mtp_head_dim;
+        const int kdim = (cfg.mtp_num_key_value_heads / tp_size) * cfg.mtp_head_dim;
         M.qkv_proj = dev_alloc<bf16>(static_cast<size_t>(qdim + 2*kdim)*H);
         CUDA_CHECK(cudaMemcpyAsync(M.qkv_proj, M.q_proj, static_cast<size_t>(qdim)*H*sizeof(bf16), cudaMemcpyDeviceToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(M.qkv_proj + static_cast<size_t>(qdim)*H, M.k_proj, static_cast<size_t>(kdim)*H*sizeof(bf16), cudaMemcpyDeviceToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(M.qkv_proj + static_cast<size_t>(qdim+kdim)*H, M.v_proj, static_cast<size_t>(kdim)*H*sizeof(bf16), cudaMemcpyDeviceToDevice, stream));
-        M.gate_up_proj = stack_bf16_tensors({M.gate_proj, M.up_proj}, static_cast<size_t>(cfg.mtp_intermediate_size)*H, stream, owned_allocs);
+        M.gate_up_proj = stack_bf16_tensors({M.gate_proj, M.up_proj}, static_cast<size_t>(cfg.mtp_intermediate_size / tp_size)*H, stream, owned_allocs);
         M.kv_proj_ctx = stack_bf16_tensors({M.k_proj_ctx, M.v_proj_ctx}, static_cast<size_t>(kdim)*H, stream, owned_allocs);
 
     }
@@ -473,7 +524,7 @@ void Inkling2Worker::init(const std::string& model_dir, int dev, int tp_sz, int 
     }
 
     // DSpark KV caches (3 layers, full 8 KV heads)
-    const size_t ds_kv_elems = static_cast<size_t>(max_batch) * max_seq_len * cfg.mtp_num_key_value_heads * cfg.mtp_head_dim;
+    const size_t ds_kv_elems = static_cast<size_t>(max_batch) * max_seq_len * (cfg.mtp_num_key_value_heads / tp_size) * cfg.mtp_head_dim;
     for (int i = 0; i < 3; ++i) {
         dspark_k_cache[i] = dev_alloc<bf16>(ds_kv_elems);
         dspark_v_cache[i] = dev_alloc<bf16>(ds_kv_elems);
@@ -547,13 +598,13 @@ void Inkling2Worker::init(const std::string& model_dir, int dev, int tp_sz, int 
     buf_ds_x = dev_alloc<bf16>(static_cast<size_t>(ds_blk) * H);
     buf_ds_res = dev_alloc<bf16>(static_cast<size_t>(ds_blk) * H);
     buf_ds_norm = dev_alloc<bf16>(static_cast<size_t>(ds_blk) * H);
-    buf_ds_q = dev_alloc<bf16>(static_cast<size_t>(ds_blk) * 3072);
-    buf_ds_qkv = dev_alloc<bf16>(static_cast<size_t>(ds_blk) * (cfg.mtp_num_attention_heads + 2 * cfg.mtp_num_key_value_heads) * cfg.mtp_head_dim);
-    buf_ds_attn_out = dev_alloc<bf16>(static_cast<size_t>(ds_blk) * 3072);
-    buf_ds_gate_up = dev_alloc<bf16>(static_cast<size_t>(ds_blk) * 2 * cfg.mtp_intermediate_size);
-    buf_ds_mlp_mid = dev_alloc<bf16>(static_cast<size_t>(ds_blk) * cfg.mtp_intermediate_size);
+    buf_ds_q = dev_alloc<bf16>(static_cast<size_t>(ds_blk) * (cfg.mtp_num_attention_heads / tp_size) * cfg.mtp_head_dim);
+    buf_ds_qkv = dev_alloc<bf16>(static_cast<size_t>(ds_blk) * ((cfg.mtp_num_attention_heads + 2 * cfg.mtp_num_key_value_heads) / tp_size) * cfg.mtp_head_dim);
+    buf_ds_attn_out = dev_alloc<bf16>(static_cast<size_t>(ds_blk) * (cfg.mtp_num_attention_heads / tp_size) * cfg.mtp_head_dim);
+    buf_ds_gate_up = dev_alloc<bf16>(static_cast<size_t>(ds_blk) * 2 * (cfg.mtp_intermediate_size / tp_size));
+    buf_ds_mlp_mid = dev_alloc<bf16>(static_cast<size_t>(ds_blk) * (cfg.mtp_intermediate_size / tp_size));
     buf_ds_ctx_mix = dev_alloc<bf16>(static_cast<size_t>(max_tokens) * H);
-    buf_ds_ctx_kv = dev_alloc<bf16>(static_cast<size_t>(max_tokens) * 2 * cfg.mtp_num_key_value_heads * cfg.mtp_head_dim);
+    buf_ds_ctx_kv = dev_alloc<bf16>(static_cast<size_t>(max_tokens) * 2 * (cfg.mtp_num_key_value_heads / tp_size) * cfg.mtp_head_dim);
     buf_ds_f_rnn = dev_alloc<bf16>(static_cast<size_t>(max_batch) * H);
     buf_ds_sample_h = dev_alloc<bf16>(static_cast<size_t>(max_batch) * 7 * H);
     buf_ds_ctx_in = dev_alloc<bf16>(static_cast<size_t>(max_batch) * 7 * 2 * H);
@@ -974,12 +1025,12 @@ void Inkling2Worker::forward_target(
         launch_router_topk(buf_router_logits, L.gate_bias, buf_topk_ids, buf_topk_weights,
                            T, cfg.route_scale, stream);
         launch_moe(buf_mlp_in_bf16, buf_topk_ids, buf_topk_weights, buf_moe_out,
-                   T, tp_rank, tp_size, local_experts, L.moe, moe_ws, stream);
+                   T, tp_rank, tp_size, local_experts, L.moe, moe_ws, stream, tp_size > 1);
         double pt9 = do_prof ? prof_stamp() : 0.0;
         if (do_prof) prof.moe_ms += (pt9 - pt8);
 
         if (tp_size > 1) {
-            launch_allreduce_bf16_2gpu(*comm, tp_rank, buf_moe_out, buf_moe_out, T * H, stream);
+            launch_allreduce_f32_zero_to_bf16_2gpu(*comm, tp_rank, moe_ws.accum, buf_moe_out, T * H, stream);
         }
         double pt10 = do_prof ? prof_stamp() : 0.0;
         if (do_prof) prof.allreduce_ms += (pt10 - pt9);
@@ -1090,7 +1141,7 @@ void Inkling2Worker::dspark_store_context(
     double p_ds0 = 0.0;
     if (prof.enabled) { CUDA_CHECK(cudaStreamSynchronize(stream)); p_ds0 = now_ms(); }
     const int H = cfg.hidden_size;
-    const int kv_dim = cfg.mtp_num_key_value_heads * cfg.mtp_head_dim; // 1024
+    const int kv_dim = (cfg.mtp_num_key_value_heads / tp_size) * cfg.mtp_head_dim;
 
     CUDA_CHECK(cudaMemcpyAsync(d_seq_ids, seq_ids.data(), T * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaMemcpyAsync(d_positions, positions.data(), T * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
@@ -1111,7 +1162,7 @@ void Inkling2Worker::dspark_store_context(
         launch_dspark_ctx_packed(buf_ds_ctx_kv, M.k_norm_ctx,
                                    d_seq_ids, d_positions,
                                    dspark_k_cache[i], dspark_v_cache[i],
-                                   T, cfg.mtp_num_key_value_heads, cfg.mtp_head_dim,
+                                   T, cfg.mtp_num_key_value_heads / tp_size, cfg.mtp_head_dim,
                                    max_seq_len, false, cfg.mtp_rope_theta, cfg.rms_norm_eps, stream);
     }
     if (prof.enabled) { CUDA_CHECK(cudaStreamSynchronize(stream)); prof.dspark_ctx_ms += (now_ms() - p_ds0); }
@@ -1137,9 +1188,9 @@ void Inkling2Worker::dspark_propose(
     const int n_spec = block_size - 1;         // 7
     const int T = B * block_size;
     const int H = cfg.hidden_size;
-    const int q_dim = cfg.mtp_num_attention_heads * cfg.mtp_head_dim;   // 3072
-    const int kv_dim = cfg.mtp_num_key_value_heads * cfg.mtp_head_dim;  // 1024
-    const int inter = cfg.mtp_intermediate_size;                        // 9216
+    const int q_dim = (cfg.mtp_num_attention_heads / tp_size) * cfg.mtp_head_dim;
+    const int kv_dim = (cfg.mtp_num_key_value_heads / tp_size) * cfg.mtp_head_dim;
+    const int inter = cfg.mtp_intermediate_size / tp_size;
     const int rank = cfg.mtp_markov_rank;                               // 256
 
     // Build per-token seq_ids, positions, cu_seqlens_q for the B * 8 draft tokens
@@ -1207,7 +1258,7 @@ void Inkling2Worker::dspark_propose(
     // Embed 8-token blocks: slot 0 = rmsnorm(embed[anchor]), slots 1..7 = mask_embed
     launch_dspark_embed_block(d_token_ids_ptr, embed_w, embed_norm_w, mtp_mask_embed, buf_ds_res, B, block_size, H, cfg.rms_norm_eps, stream);
 
-    // 3 dense BF16 draft layers (replicated on each GPU -> zero cross-GPU comm inside draft layers!)
+    // 3 dense BF16 draft layers, tensor-parallel when tp_size > 1.
     for (int i = 0; i < 3; ++i) {
         const auto& M = mtp_layers[i];
         if (i == 0) {
@@ -1219,8 +1270,8 @@ void Inkling2Worker::dspark_propose(
         // Self QKV
         cublas.gemm_bf16_nt(T, q_dim + 2*kv_dim, H, buf_ds_norm, H, M.qkv_proj, H, buf_ds_qkv, q_dim + 2*kv_dim);
         launch_dspark_qkv_packed(buf_ds_qkv, buf_ds_q, M.q_norm, M.k_norm, d_seq_ids_ptr, d_positions_ptr,
-                                 dspark_k_cache[i], dspark_v_cache[i], T, cfg.mtp_num_attention_heads,
-                                 cfg.mtp_num_key_value_heads, cfg.mtp_head_dim, max_seq_len, false,
+                                 dspark_k_cache[i], dspark_v_cache[i], T, cfg.mtp_num_attention_heads / tp_size,
+                                 cfg.mtp_num_key_value_heads / tp_size, cfg.mtp_head_dim, max_seq_len, false,
                                  cfg.mtp_rope_theta, cfg.rms_norm_eps, stream);
 
         AttentionParams ap{};
@@ -1237,20 +1288,22 @@ void Inkling2Worker::dspark_propose(
         ap.start_pos = d_start_pos_ptr;
         ap.batch = B;
         ap.max_q_len = block_size;
-        ap.local_q_heads = cfg.mtp_num_attention_heads;
-        ap.local_kv_heads = cfg.mtp_num_key_value_heads;
+        ap.local_q_heads = cfg.mtp_num_attention_heads / tp_size;
+        ap.local_kv_heads = cfg.mtp_num_key_value_heads / tp_size;
         ap.kv_stride = max_seq_len;
         ap.is_local = M.is_local;
         ap.is_ring = false;
         launch_dspark_block_attention(ap, 8, buf_attn_ws, stream);
 
         cublas.gemm_bf16_nt(T, H, q_dim, buf_ds_attn_out, q_dim, M.o_proj, q_dim, buf_ds_x, H);
+        if (tp_size > 1) launch_allreduce_bf16_2gpu(*comm, tp_rank, buf_ds_x, buf_ds_x, T * H, stream);
         launch_dspark_add_rmsnorm(buf_ds_x, buf_ds_res, M.post_attn_norm, buf_ds_norm, T, H, cfg.rms_norm_eps, stream);
 
         // Dense SwiGLU MLP (intermediate = 9216)
         cublas.gemm_bf16_nt(T, 2*inter, H, buf_ds_norm, H, M.gate_up_proj, H, buf_ds_gate_up, 2*inter);
         launch_dspark_silu_packed(buf_ds_gate_up, buf_ds_mlp_mid, T, inter, stream);
         cublas.gemm_bf16_nt(T, H, inter, buf_ds_mlp_mid, inter, M.down_proj, inter, buf_ds_x, H);
+        if (tp_size > 1) launch_allreduce_bf16_2gpu(*comm, tp_rank, buf_ds_x, buf_ds_x, T * H, stream);
     }
 
     // Final draft norm -> buf_ds_norm[B * 8, H]

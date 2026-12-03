@@ -114,6 +114,9 @@ void launch_allreduce_bf16_2gpu(
     int num_elems,
     cudaStream_t stream);
 
+// Cast and zero FP32 MoE accumulators before BF16 all-reduce.
+void launch_allreduce_f32_zero_to_bf16_2gpu(const DualGpuComm&, int, float*, __nv_bfloat16*, int, cudaStream_t);
+
 // Exchanges per-token (max_val_f32, argmax_id_i32) packed into uint64 across 2 GPUs
 // and writes the global argmax token_id per token to `global_ids[num_tokens]`.
 void launch_argmax_reduce_2gpu(

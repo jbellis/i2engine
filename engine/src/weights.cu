@@ -369,7 +369,15 @@ ModelWeights load_weights(const std::string& dir, int device, int tp, int rank, 
         }
     }
     for (const auto& [name, t] : mtp.tensors()) {
-        copy_tensor(result.mtp, t, -1, tp, rank, false, stager, stream);
+        int axis = -1;
+        if (name.rfind("layers.", 0) == 0) {
+            if (ends(name, "self_attn.o_proj.weight") || ends(name, "mlp.down_proj.weight")) axis = 1;
+            else if (ends(name, "self_attn.q_proj.weight") || ends(name, "self_attn.k_proj.weight") ||
+                     ends(name, "self_attn.v_proj.weight") || ends(name, "self_attn.k_proj_ctx.weight") ||
+                     ends(name, "self_attn.v_proj_ctx.weight") || ends(name, "mlp.gate_proj.weight") ||
+                     ends(name, "mlp.up_proj.weight")) axis = 0;
+        }
+        copy_tensor(result.mtp, t, axis, tp, rank, false, stager, stream);
     }
 
     for (int i = 0; i < 24; i++) {

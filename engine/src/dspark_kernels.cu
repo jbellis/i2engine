@@ -631,77 +631,12 @@ void launch_dspark_build_tree_meta(const int32_t* parent, uint32_t* mask,
 }
 
 
-__device__ void tree_insert(float v, int id, float* vals, int* ids) {
-    for (int j = 0; j < 4; ++j) {
-        if (v > vals[j] || (v == vals[j] && id < ids[j])) {
-            for (int k = 3; k > j; --k) { vals[k] = vals[k-1]; ids[k] = ids[k-1]; }
-            vals[j] = v; ids[j] = id; break;
-        }
-    }
-}
-__device__ void tree_lse_merge(float m, float sum, float& a, float& b) {
-    if (sum == 0.f) return;
-    if (b == 0.f) { a = m; b = sum; return; }
-    float z = fmaxf(a, m);
-    b = b * expf(a-z) + sum * expf(m-z); a = z;
-}
 __global__ void tree_broadcast_ctx(const float* ctx, float* raw, int wp, int cols) {
     int r = blockIdx.x;
     for (int j = threadIdx.x; j < cols; j += blockDim.x) raw[r*cols+j] = ctx[(r/wp)*cols+j];
 }
 void launch_dspark_broadcast_ctx(const float* ctx, float* raw, int B, int wp, int rank, cudaStream_t stream) {
     if (B > 0) tree_broadcast_ctx<<<B*wp, 256, 0, stream>>>(ctx, raw, wp, 3*rank);
-}
-__global__ void tree_top4_split(const __nv_bfloat16* base, const __nv_bfloat16* bias,
-    const __nv_bfloat16* fold, float* pv, int32_t* pi, float* pm, float* ps,
-    int wp, int step, int vocab, int offset, int unpadded, float cap) {
-    int r = blockIdx.x, split = blockIdx.y, tid = threadIdx.x;
-    float vals[4] = {-INFINITY,-INFINITY,-INFINITY,-INFINITY};
-    int ids[4] = {INT_MAX,INT_MAX,INT_MAX,INT_MAX}; float m = -INFINITY, sum = 0;
-    const __nv_bfloat16* a = base + (int64_t(r/wp)*7+step)*vocab;
-    const __nv_bfloat16* b = bias + int64_t(r)*vocab;
-    int vecs = (vocab+7)/8, begin = (vecs*split)/16, end = (vecs*(split+1))/16;
-    for (int vec = begin + tid; vec < end; vec += blockDim.x) {
-        int j=vec*8; bool packed=j+8<=vocab && (vocab%8)==0;
-        int4 av{}, bv{}, fv{};
-        if (packed) { av=*reinterpret_cast<const int4*>(a+j); bv=*reinterpret_cast<const int4*>(b+j); fv=*reinterpret_cast<const int4*>(fold+j); }
-        const auto* aa=reinterpret_cast<const __nv_bfloat16*>(&av); const auto* bb=reinterpret_cast<const __nv_bfloat16*>(&bv); const auto* ff=reinterpret_cast<const __nv_bfloat16*>(&fv);
-        for(int x=0;x<8 && j+x<vocab;++x) {
-            int id=offset+j+x; if(id>=unpadded) continue;
-            float bv0=round_bf16_f32(__bfloat162float(packed?bb[x]:b[j+x])+__bfloat162float(packed?ff[x]:fold[j+x]));
-            float v=cap*tanhf(round_bf16_f32(__bfloat162float(packed?aa[x]:a[j+x])+bv0)/cap);
-            if(isnan(v)) continue;
-            tree_insert(v,id,vals,ids);
-            if(v>m) { sum=sum*expf(m-v)+1.f; m=v; } else if(v>-1e30f) sum+=expf(v-m);
-        }
-    }
-    __shared__ float sv[256][4], sm[256], ss[256]; __shared__ int si[256][4];
-    for(int k=0;k<4;++k) { sv[tid][k]=vals[k]; si[tid][k]=ids[k]; } sm[tid]=m; ss[tid]=sum; __syncthreads();
-    for(int stride=128;stride;stride>>=1) { if(tid<stride) {
-        for(int k=0;k<4;++k) tree_insert(sv[tid+stride][k],si[tid+stride][k],sv[tid],si[tid]);
-        tree_lse_merge(sm[tid+stride],ss[tid+stride],sm[tid],ss[tid]);
-    } __syncthreads(); }
-    if(tid==0) { int x=r*16+split; for(int k=0;k<4;++k) { pv[x*4+k]=sv[0][k]; pi[x*4+k]=si[0][k]; } pm[x]=sm[0]; ps[x]=ss[0]; }
-}
-__global__ void tree_top4_finish(const float* pv, const int32_t* pi, const float* pm, const float* ps,
-    float* outv, int32_t* outi, float* outm, float* outs) {
-    if(threadIdx.x) return; int r=blockIdx.x; float v[4]={-INFINITY,-INFINITY,-INFINITY,-INFINITY};
-    int id[4]={INT_MAX,INT_MAX,INT_MAX,INT_MAX}; float m=-INFINITY, sum=0;
-    for(int j=0;j<16;++j) { int x=r*16+j; for(int k=0;k<4;++k) tree_insert(pv[x*4+k],pi[x*4+k],v,id); tree_lse_merge(pm[x],ps[x],m,sum); }
-    for(int k=0;k<4;++k) {outv[r*4+k]=v[k]; outi[r*4+k]=id[k];} outm[r]=m; outs[r]=sum;
-}
-void launch_dspark_markov_top4_lse(const __nv_bfloat16* base,const __nv_bfloat16* bias,const __nv_bfloat16* fold,
-    float* pv,int32_t* pi,float* pm,float* ps,float* v,int32_t* id,float* m,float* sum,
-    int B,int wp,int step,int vocab,int offset,int unpadded,float cap,cudaStream_t stream) {
-    if(B<=0) return; tree_top4_split<<<dim3(B*wp,16),256,0,stream>>>(base,bias,fold,pv,pi,pm,ps,wp,step,vocab,offset,unpadded,cap);
-    tree_top4_finish<<<B*wp,32,0,stream>>>(pv,pi,pm,ps,v,id,m,sum);
-}
-__global__ void tree_finalize_local(const float* v,const int32_t* id,const float* m,const float* sum,float* out,int32_t* outid,int n) {
-    int r=blockIdx.x*blockDim.x+threadIdx.x; if(r>=n) return; float lse=m[r]+logf(sum[r]);
-    for(int k=0;k<4;++k) {out[r*4+k]=v[r*4+k]-lse; outid[r*4+k]=id[r*4+k];}
-}
-void launch_dspark_top4_lse_finalize_local(const float* v,const int32_t* id,const float* m,const float* sum,float* out,int32_t* outid,int n,cudaStream_t stream) {
-    if(n>0) tree_finalize_local<<<(n+127)/128,128,0,stream>>>(v,id,m,sum,out,outid,n);
 }
 __global__ void tree_beam_select(const float* prior,const float* logp,const int32_t* ids,const __nv_bfloat16* state,
     __nv_bfloat16* next_state,float* next_logp,int32_t* next_prev,int32_t* tokens,int32_t* parent,int32_t* depth,
@@ -733,10 +668,10 @@ __global__ void adaptive_split(const __nv_bfloat16* base,const __nv_bfloat16* bi
     for(int n=begin+tid;n<end;n+=256) {int j=n*8;bool packed=(vocab%8==0 && j+8<=vocab);int4 av{},bv{},fv{};
         if(packed){av=*reinterpret_cast<const int4*>(a+j);bv=*reinterpret_cast<const int4*>(b+j);fv=*reinterpret_cast<const int4*>(fold+j);}
         const auto* ap=reinterpret_cast<const __nv_bfloat16*>(&av);const auto* bp=reinterpret_cast<const __nv_bfloat16*>(&bv);const auto* fp=reinterpret_cast<const __nv_bfloat16*>(&fv);
-        for(int k=0;k<8 && j+k<vocab && off+j+k<unpadded;++k){float x=round_bf16_f32(__bfloat162float(packed?bp[k]:b[j+k])+__bfloat162float(packed?fp[k]:fold[j+k]));x=round_bf16_f32(__bfloat162float(packed?ap[k]:a[j+k])+x);if(!isnan(x))insert8(x,off+j+k,v,id);}
+        for(int k=0;k<8 && j+k<vocab && off+j+k<unpadded;++k){float x=round_bf16_f32(__bfloat162float(packed?bp[k]:b[j+k])+__bfloat162float(packed?fp[k]:fold[j+k]));x=round_bf16_f32(__bfloat162float(packed?ap[k]:a[j+k])+x);if(!isnan(x) && (x>v[7] || (x==v[7] && off+j+k<id[7])))insert8(x,off+j+k,v,id);}
     }
     __shared__ float sv[256][8];__shared__ int si[256][8];for(int k=0;k<8;++k){sv[tid][k]=v[k];si[tid][k]=id[k];}__syncthreads();
-    for(int stride=128;stride;stride>>=1){if(tid<stride)for(int k=0;k<8;++k)insert8(sv[tid+stride][k],si[tid+stride][k],sv[tid],si[tid]);__syncthreads();}
+    for(int stride=128;stride;stride>>=1){if(tid<stride)for(int k=0;k<8;++k){if(sv[tid+stride][k]<sv[tid][7])break;insert8(sv[tid+stride][k],si[tid+stride][k],sv[tid],si[tid]);}__syncthreads();}
     if(!tid)for(int k=0;k<8;++k){pv[(r*16+part)*8+k]=sv[0][k];pi[(r*16+part)*8+k]=si[0][k];}
 }
 __global__ void adaptive_finish(const float* pv,const int32_t* pi,float* out,int32_t* ids) {

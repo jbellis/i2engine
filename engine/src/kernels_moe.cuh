@@ -23,5 +23,5 @@ struct MoeWorkspace {
 // topk_ids and topk_weights: [T,8], expert ids are global. out: [T,2304].
 void launch_moe(const __nv_bfloat16* x, const int* topk_ids, const float* topk_weights,
                 __nv_bfloat16* out, int tokens, int tp_rank, int tp_size, int local_experts,
-                const MoeWeights& weights, const MoeWorkspace& workspace, cudaStream_t stream);
+                const MoeWeights& weights, const MoeWorkspace& workspace, cudaStream_t stream, bool skip_cast_out = false);
 }
