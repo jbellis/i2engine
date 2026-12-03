@@ -756,6 +756,11 @@ void Inkling2Worker::init(const std::string& model_dir, int dev, int tp_sz, int 
     buf_last_aux = dev_alloc<bf16>(static_cast<size_t>(max_batch) * 4 * H);
     buf_ds_propose_aux = dev_alloc<bf16>(static_cast<size_t>(max_batch) * 4 * H);
     const size_t sampling_rows = static_cast<size_t>(max_batch) * kMaxTreeSize;
+    CUDA_CHECK(cudaMallocHost(&h_sampling_rows, sampling_rows * 8 * sizeof(SamplingRow)));
+    CUDA_CHECK(cudaMallocHost(&h_sampling_values, sampling_rows * 24 * sizeof(float)));
+    CUDA_CHECK(cudaMallocHost(&h_sampling_ids, sampling_rows * 8 * sizeof(int32_t)));
+    d_sampling_split_vals = dev_alloc<float>(sampling_rows * 16);
+    d_sampling_split_ids = dev_alloc<int32_t>(sampling_rows * 8);
     d_sampling_rows = dev_alloc<SamplingRow>(sampling_rows * 8);
     d_sampling_values = dev_alloc<float>(sampling_rows * 24);
     d_sampling_ids = dev_alloc<int32_t>(sampling_rows * 8);
@@ -836,6 +841,9 @@ void Inkling2Worker::init(const std::string& model_dir, int dev, int tp_sz, int 
 }
 
 void Inkling2Worker::destroy() {
+    if(h_sampling_rows){CUDA_CHECK(cudaFreeHost(h_sampling_rows));h_sampling_rows=nullptr;}
+    if(h_sampling_values){CUDA_CHECK(cudaFreeHost(h_sampling_values));h_sampling_values=nullptr;}
+    if(h_sampling_ids){CUDA_CHECK(cudaFreeHost(h_sampling_ids));h_sampling_ids=nullptr;}
     CUDA_CHECK(cudaSetDevice(device));
     for (auto& entry : target_graphs) if (entry.exec) CUDA_CHECK(cudaGraphExecDestroy(entry.exec));
     for (auto& entry : dspark_graphs) if (entry.exec) CUDA_CHECK(cudaGraphExecDestroy(entry.exec));
@@ -2415,29 +2423,35 @@ struct ServingSampler {
     explicit ServingSampler(Inkling2Worker& worker, std::vector<SamplingRow> r, std::vector<float> p)
       : w(worker), rows(std::move(r)), top_p(std::move(p)) {}
     void upload(const std::vector<SamplingRow>& r) {
-        CUDA_CHECK(cudaMemcpyAsync(w.d_sampling_rows,r.data(),r.size()*sizeof(SamplingRow),cudaMemcpyHostToDevice,w.stream));
+        std::copy(r.begin(),r.end(),w.h_sampling_rows);
+        CUDA_CHECK(cudaMemcpyAsync(w.d_sampling_rows,w.h_sampling_rows,r.size()*sizeof(SamplingRow),cudaMemcpyHostToDevice,w.stream));
     }
     std::vector<float> read_sum(int n) {
         std::vector<float> a(n),peer(n);
-        CUDA_CHECK(cudaMemcpyAsync(a.data(),w.d_sampling_values,n*sizeof(float),cudaMemcpyDeviceToHost,w.stream));
+        CUDA_CHECK(cudaMemcpyAsync(w.h_sampling_values,w.d_sampling_values,n*sizeof(float),cudaMemcpyDeviceToHost,w.stream));
         CUDA_CHECK(cudaStreamSynchronize(w.stream));
+        std::copy_n(w.h_sampling_values,n,a.data());
         if(w.tp_size==2) {w.comm->exchange_f32_host(w.tp_rank,a.data(),peer.data(),n); for(int i=0;i<n;++i)a[i]+=peer[i];}
         return a;
     }
-    void prepare() {
+    void prepare(const std::vector<uint8_t>& need_lse) {
         const int n=rows.size(); if(!n)return;
         const int V=w.weights.local_vocab, off=w.weights.vocab_offset, unpad=w.cfg.unpadded_vocab_size;
         const float cap=w.cfg.final_logit_softcapping;
-        upload(rows); launch_sampling_lse(w.buf_logits,w.d_sampling_rows,w.d_sampling_values,n,V,off,unpad,cap,w.stream);
-        std::vector<float> a(2*n),peer(2*n);
-        CUDA_CHECK(cudaMemcpyAsync(a.data(),w.d_sampling_values,a.size()*sizeof(float),cudaMemcpyDeviceToHost,w.stream));
-        CUDA_CHECK(cudaStreamSynchronize(w.stream));
-        if(w.tp_size==2)w.comm->exchange_f32_host(w.tp_rank,a.data(),peer.data(),2*n);
-        for(int i=0;i<n;++i){
-            float m=a[2*i],sum=a[2*i+1];
-            if(w.tp_size==2){float pm=peer[2*i],ps=peer[2*i+1],g=std::max(m,pm);sum=(sum?sum*std::exp(m-g):0)+(ps?ps*std::exp(pm-g):0);m=g;}
-            if(!std::isfinite(m)||!(sum>0))throw std::runtime_error("sampling: target distribution has no finite logits");
-            rows[i].lse=m+std::log(sum); rows[i].tau=-INFINITY; rows[i].cut=unpad-1; rows[i].mass=1;
+        std::vector<SamplingRow> compact; std::vector<int> indices;
+        for(int i=0;i<n;++i){rows[i].lse=0;rows[i].tau=-INFINITY;rows[i].cut=unpad-1;rows[i].mass=1;if(top_p[i]<1 || need_lse[i]){compact.push_back(rows[i]);indices.push_back(i);}}
+        int count=compact.size();
+        if(count){
+            upload(compact); launch_sampling_lse(w.buf_logits,w.d_sampling_rows,w.d_sampling_values,count,V,off,unpad,cap,w.d_sampling_split_vals,w.stream);
+            std::vector<float> a(2*count),peer(2*count);
+            CUDA_CHECK(cudaMemcpyAsync(w.h_sampling_values,w.d_sampling_values,a.size()*sizeof(float),cudaMemcpyDeviceToHost,w.stream));
+            CUDA_CHECK(cudaStreamSynchronize(w.stream));std::copy_n(w.h_sampling_values,2*count,a.data());
+            if(w.tp_size==2)w.comm->exchange_f32_host(w.tp_rank,a.data(),peer.data(),2*count);
+            for(int j=0;j<count;++j){float m=a[2*j],sum=a[2*j+1];
+                if(w.tp_size==2){float pm=peer[2*j],ps=peer[2*j+1],g=std::max(m,pm);sum=(sum?sum*std::exp(m-g):0)+(ps?ps*std::exp(pm-g):0);m=g;}
+                if(!std::isfinite(m)||!(sum>0))throw std::runtime_error("sampling: target distribution has no finite logits");
+                rows[indices[j]].lse=m+std::log(sum);
+            }
         }
         bool any=false;for(float p:top_p)if(p<1)any=true;if(!any)return;
         std::vector<uint32_t> lo(n,float_to_ordered_u32(-INFINITY)),hi(n,float_to_ordered_u32(INFINITY));
@@ -2459,16 +2473,17 @@ struct ServingSampler {
     }
     std::vector<float> gather(const std::vector<SamplingRow>& r,const std::vector<int32_t>& ids) {
         int n=ids.size();if(!n)return {};upload(r);
-        CUDA_CHECK(cudaMemcpyAsync(w.d_sampling_ids,ids.data(),n*sizeof(int32_t),cudaMemcpyHostToDevice,w.stream));
+        std::copy(ids.begin(),ids.end(),w.h_sampling_ids);
+        CUDA_CHECK(cudaMemcpyAsync(w.d_sampling_ids,w.h_sampling_ids,n*sizeof(int32_t),cudaMemcpyHostToDevice,w.stream));
         launch_sampling_gather(w.buf_logits,w.d_sampling_rows,w.d_sampling_ids,w.d_sampling_values,n,w.weights.local_vocab,w.weights.vocab_offset,w.cfg.unpadded_vocab_size,w.cfg.final_logit_softcapping,w.stream);
         return read_sum(n);
     }
     std::vector<int32_t> sample(const std::vector<SamplingRow>& r) {
         int n=r.size();if(!n)return {};upload(r);
-        launch_sampling_gumbel(w.buf_logits,w.d_sampling_rows,w.d_sampling_values,w.d_sampling_ids,n,w.weights.local_vocab,w.weights.vocab_offset,w.cfg.unpadded_vocab_size,w.cfg.final_logit_softcapping,w.stream);
+        launch_sampling_gumbel(w.buf_logits,w.d_sampling_rows,w.d_sampling_values,w.d_sampling_ids,n,w.weights.local_vocab,w.weights.vocab_offset,w.cfg.unpadded_vocab_size,w.cfg.final_logit_softcapping,w.d_sampling_split_vals,w.d_sampling_split_ids,w.stream);
         int32_t* result=w.d_sampling_ids;
         if(w.tp_size==2){launch_argmax_reduce_2gpu(*w.comm,w.tp_rank,w.d_sampling_values,w.d_sampling_ids,w.d_sampling_global,n,w.stream);result=w.d_sampling_global;}
-        std::vector<int32_t> out(n);CUDA_CHECK(cudaMemcpyAsync(out.data(),result,n*sizeof(int32_t),cudaMemcpyDeviceToHost,w.stream));CUDA_CHECK(cudaStreamSynchronize(w.stream));return out;
+        std::vector<int32_t> out(n);CUDA_CHECK(cudaMemcpyAsync(w.h_sampling_ids,result,n*sizeof(int32_t),cudaMemcpyDeviceToHost,w.stream));CUDA_CHECK(cudaStreamSynchronize(w.stream));std::copy_n(w.h_sampling_ids,n,out.data());return out;
     }
 };
 SamplingRow make_sampling_row(int row,const SamplingParams& p,uint64_t pos) {
@@ -2505,8 +2520,9 @@ void Inkling2Worker::serving_prefill_chunk(const std::vector<PrefillItem>& items
     for(size_t j=0;j<logits.size();++j) { const auto& item=items[logit_items[j]];
         if(item.sampling.temperature>0) {sample_rows.push_back(make_sampling_row(j,item.sampling,item.start_pos+item.num_tokens-1));sample_top.push_back(item.sampling.top_p);sample_indices.push_back(j);}
     }
-    if(!sample_rows.empty()) {ServingSampler sampler(*this,std::move(sample_rows),std::move(sample_top));sampler.prepare();auto selected=sampler.sample(sampler.rows);for(size_t j=0;j<selected.size();++j)out[sample_indices[j]]=selected[j];}
-    dspark_store_context(sids, positions, {});
+    if(!sample_rows.empty()) {ServingSampler sampler(*this,std::move(sample_rows),std::move(sample_top));sampler.prepare(std::vector<uint8_t>(sampler.rows.size(),0));auto selected=sampler.sample(sampler.rows);for(size_t j=0;j<selected.size();++j){if(selected[j]<0)throw std::runtime_error("sampling: empty residual");out[sample_indices[j]]=selected[j];}}
+    if(tokens.size()>static_cast<size_t>(max_batch*kMaxTreeSize)) enqueue_dspark_store_context_device(tokens.size(),d_seq_ids,d_positions,nullptr);
+    else dspark_store_context(sids, positions, {});
     const size_t bytes = size_t(4) * cfg.hidden_size * sizeof(bf16);
     for (size_t j = 0; j < logits.size(); ++j) {
         const int i = logit_items[j];
@@ -2554,20 +2570,21 @@ void Inkling2Worker::serving_decode_step(const std::vector<DecodeSlot>& active, 
     cu[B] = B*tree_size;
     forward_target(toks, seqs, positions, cu, sids, starts, tree_size, logits, preds, true, tree_size > 1);
     std::vector<int32_t> path(B*8, 0), lens(B), ctx_sids, ctx_pos, ctx_idx;
-    std::vector<SamplingRow> sample_rows; std::vector<float> sample_top; std::vector<int> row_map(B*tree_size,-1);
-    for(int i=0;i<B;++i) if(active[i].sampling.temperature>0) for(int j=0;j<tree_size;++j) {
-        int row=i*tree_size+j;row_map[row]=sample_rows.size();sample_rows.push_back(make_sampling_row(row,active[i].sampling,starts[i]+depths[row]));sample_top.push_back(active[i].sampling.top_p);
-    }
     std::vector<std::vector<int>> children(B*tree_size);
     if(tree_size>1) for(int i=0;i<B;++i) for(int node=0;node<tree_size;++node) for(int j=node+1;j<tree_size;++j) {
         if(parents[i*tree_size+j]!=node)continue; bool duplicate=false;
         for(int k:children[i*tree_size+node])if(toks[i*tree_size+k]==toks[i*tree_size+j])duplicate=true;
         if(!duplicate)children[i*tree_size+node].push_back(j);
     }
+    std::vector<SamplingRow> sample_rows; std::vector<float> sample_top; std::vector<int> row_map(B*tree_size,-1);
+    for(int i=0;i<B;++i) if(active[i].sampling.temperature>0) for(int j=0;j<tree_size;++j) {
+        int row=i*tree_size+j;row_map[row]=sample_rows.size();sample_rows.push_back(make_sampling_row(row,active[i].sampling,starts[i]+depths[row]));sample_top.push_back(active[i].sampling.top_p);
+    }
+    std::vector<uint8_t> need_lse(sample_rows.size());for(int row=0;row<B*tree_size;++row)if(row_map[row]>=0)need_lse[row_map[row]]=!children[row].empty();
     std::unique_ptr<ServingSampler> sampler;
     std::vector<float> child_prob(B*tree_size*8,0);
     if(!sample_rows.empty()) {
-        sampler=std::make_unique<ServingSampler>(*this,std::move(sample_rows),std::move(sample_top)); sampler->prepare();
+        sampler=std::make_unique<ServingSampler>(*this,std::move(sample_rows),std::move(sample_top)); sampler->prepare(need_lse);
         std::vector<SamplingRow> gather_rows;std::vector<int32_t> gather_ids;std::vector<int> gather_index;
         for(int row=0;row<B*tree_size;++row)if(row_map[row]>=0) for(int child:children[row]) {
             gather_rows.push_back(sampler->rows[row_map[row]]); gather_ids.push_back(toks[(row/tree_size)*tree_size+child]);gather_index.push_back(row*8+child);

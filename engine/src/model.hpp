@@ -274,6 +274,11 @@ struct Inkling2Worker {
     bf16* buf_aux_features = nullptr;  // [max_tokens, 4, H]
     bf16* buf_last_aux = nullptr;      // [max_batch, 4, H]
     bf16* buf_ds_propose_aux = nullptr; // [max_batch, 4, H], proposal scratch
+    SamplingRow* h_sampling_rows = nullptr;
+    float* h_sampling_values = nullptr;
+    int32_t* h_sampling_ids = nullptr;
+    float* d_sampling_split_vals = nullptr;
+    int32_t* d_sampling_split_ids = nullptr;
     SamplingRow* d_sampling_rows = nullptr;
     float* d_sampling_values = nullptr;
     int32_t* d_sampling_ids = nullptr;

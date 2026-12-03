@@ -16,6 +16,15 @@ int main() {
     }
     assert(float_to_ordered_u32(-1.f) < float_to_ordered_u32(0.f));
     assert(float_to_ordered_u32(0.f) < float_to_ordered_u32(1.f));
+    // Invert SplitMix64 so the helper sees both extreme output words.
+    auto undo_xor=[](uint64_t x,int shift){for(int s=shift;s<64;s*=2)x^=x>>s;return x;};
+    auto inverse=[&](uint64_t x){x=undo_xor(x,31);x*=0x319642b2d24d8ec3ULL;x=undo_xor(x,27);x*=0x96de1b173f119089ULL;x=undo_xor(x,30);return x-0x9e3779b97f4a7c15ULL;};
+    for(uint64_t x : {uint64_t(0),~uint64_t(0)}) {
+        uint64_t key=7, base=inverse(x)^splitmix64(key);
+        assert(splitmix64(base^splitmix64(key))==x);
+        float u=rng_u01_f32_from_base(base,key);
+        assert(u>0.f && u<1.f && std::isfinite(-std::log(-std::log(u))));
+    }
     std::array<float, 5> z{2, 1, 1, 1, 0};
     std::vector<int> order{0,1,2,3,4};
     std::sort(order.begin(),order.end(),[&](int a,int b){return z[a]!=z[b]?z[a]>z[b]:a<b;});
@@ -43,4 +52,11 @@ int main() {
     }
     double tv=0;for(int i=0;i<5;++i)tv+=std::abs(double(counts[i])/n-p[i]);tv*=0.5;
     assert(tv<0.01);std::printf("sampling math: TV %.6f\n",tv);
+    counts.fill(0);
+    for(int step=0;step<n;++step){float best=-INFINITY;int chosen=-1;uint64_t base=42^splitmix64(step);
+        for(int id=0;id<5;++id){float u=rng_u01_f32_from_base(base,id+1);assert(u>0 && u<1);float score=z[id]-std::log(-std::log(u));if(score>best){best=score;chosen=id;}}
+        assert(chosen>=0);++counts[chosen];
+    }
+    tv=0;for(int i=0;i<5;++i)tv+=std::abs(double(counts[i])/n-p[i]);tv*=0.5;
+    assert(tv<0.01);std::printf("FP32 gumbel: TV %.6f\n",tv);
 }
