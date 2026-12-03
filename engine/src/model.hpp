@@ -115,6 +115,9 @@ struct Inkling2Worker {
     static constexpr int kSconvRing = 12;
     static constexpr int kSconvStride = kSconvRing + kMaxTreeSize;
 
+    int markov_top_l = 128;
+    float *d_base_topl_val = nullptr, *d_base_partial_val = nullptr;
+    int32_t *d_base_topl_idx = nullptr, *d_base_partial_idx = nullptr;
     ModelConfig cfg;
     ModelWeights weights;
     CublasCtx cublas;
@@ -266,9 +269,10 @@ struct Inkling2Worker {
     float* d_cand_score=nullptr;
     int32_t *d_cand_tokens=nullptr, *d_cand_parent=nullptr, *d_cand_depth=nullptr, *d_beam_cand[2]{};
     int32_t *d_accept_path=nullptr, *d_accept_len=nullptr, *d_accept_sids=nullptr, *d_accept_pos0=nullptr, *d_kv_positions=nullptr;
+    int32_t* d_tree_cu=nullptr;
     bf16** d_visit_caches=nullptr;
     struct TargetGraphKey { int B, T, max_q_len, num_logits; bool capture_aux, tree_mode; };
-    struct DsparkGraphKey { int B, block_size, tree_size; float tau; };
+    struct DsparkGraphKey { int B, block_size, tree_size, top_l; float tau; };
     struct TargetGraphEntry { TargetGraphKey key; int hits = 0; cudaGraphExec_t exec = nullptr; };
     struct DsparkGraphEntry { DsparkGraphKey key; int hits = 0; cudaGraphExec_t exec = nullptr; };
     std::vector<TargetGraphEntry> target_graphs;
@@ -316,13 +320,14 @@ struct Inkling2Worker {
         const std::vector<int32_t>& block_start_pos,
         const std::vector<int32_t>& last_aux_indices,
         std::vector<int32_t>& draft_out_host, int tree_size = 1, float tree_tau = 1.0f,
-        std::vector<int32_t>* tree_parent = nullptr, std::vector<int32_t>* tree_depth = nullptr);
+        std::vector<int32_t>* tree_parent = nullptr, std::vector<int32_t>* tree_depth = nullptr,
+        const std::vector<int32_t>* remaining = nullptr, float urgency = -1.f, std::vector<int32_t>* tree_cu = nullptr);
 
     // High-level greedy generation for a batch of prompts (used on single GPU or per DP worker).
     GenMetrics generate_batch(
         const std::vector<BenchPrompt>& prompts,
         int max_new_tokens,
-        bool use_dspark, int tree_size = 8, int tail_tree_size = 16, float tree_tau = 1.0f);
+        bool use_dspark, int tree_size = 8, int tail_tree_size = 16, float tree_tau = 1.0f, float tree_urgency = -1.f);
 
 private:
     template <typename T>
@@ -353,7 +358,7 @@ GenMetrics generate_batch_tp2(
     Inkling2Worker& w1,
     const std::vector<BenchPrompt>& prompts,
     int max_new_tokens,
-    bool use_dspark, int tree_size = 8, int tail_tree_size = 16, float tree_tau = 1.0f);
+    bool use_dspark, int tree_size = 8, int tail_tree_size = 16, float tree_tau = 1.0f, float tree_urgency = -1.f);
 
 // Multi-GPU independent DP=2 generation (splits 8 prompts 4+4 across 2 workers).
 GenMetrics generate_batch_dp2(
@@ -361,6 +366,6 @@ GenMetrics generate_batch_dp2(
     Inkling2Worker& w1,
     const std::vector<BenchPrompt>& prompts,
     int max_new_tokens,
-    bool use_dspark, int tree_size = 8, int tail_tree_size = 16, float tree_tau = 1.0f);
+    bool use_dspark, int tree_size = 8, int tail_tree_size = 16, float tree_tau = 1.0f, float tree_urgency = -1.f);
 
 } // namespace i2m

@@ -610,14 +610,14 @@ void Inkling2Worker::init(const std::string& model_dir, int dev, int tp_sz, int 
     buf_ds_ctx_in = dev_alloc<bf16>(static_cast<size_t>(max_batch) * 7 * 2 * H);
     buf_ds_markov_ctx = dev_alloc<float>(static_cast<size_t>(max_batch) * 7 * 3 * cfg.mtp_markov_rank);
     buf_ds_base_logits = dev_alloc<bf16>(static_cast<size_t>(max_batch) * 7 * weights.local_vocab);
-    buf_ds_state[0] = dev_alloc<bf16>(static_cast<size_t>(max_batch) * 3 * cfg.mtp_markov_rank);
-    buf_ds_state[1] = dev_alloc<bf16>(static_cast<size_t>(max_batch) * 3 * cfg.mtp_markov_rank);
-    buf_ds_latent = dev_alloc<bf16>(static_cast<size_t>(max_batch) * 3 * cfg.mtp_markov_rank);
-    buf_ds_m_in = dev_alloc<bf16>(static_cast<size_t>(max_batch) * 3 * 2 * cfg.mtp_markov_rank);
-    buf_ds_m_raw = dev_alloc<float>(static_cast<size_t>(max_batch) * 3 * 3 * cfg.mtp_markov_rank);
+    buf_ds_state[0] = dev_alloc<bf16>(static_cast<size_t>(max_batch) * 4 * cfg.mtp_markov_rank);
+    buf_ds_state[1] = dev_alloc<bf16>(static_cast<size_t>(max_batch) * 4 * cfg.mtp_markov_rank);
+    buf_ds_latent = dev_alloc<bf16>(static_cast<size_t>(max_batch) * 4 * cfg.mtp_markov_rank);
+    buf_ds_m_in = dev_alloc<bf16>(static_cast<size_t>(max_batch) * 4 * 2 * cfg.mtp_markov_rank);
+    buf_ds_m_raw = dev_alloc<float>(static_cast<size_t>(max_batch) * 4 * 3 * cfg.mtp_markov_rank);
     buf_ds_split_val = dev_alloc<float>(static_cast<size_t>(max_batch) * 16);
     buf_ds_split_id = dev_alloc<int32_t>(static_cast<size_t>(max_batch) * 16);
-    buf_ds_bias = dev_alloc<bf16>(static_cast<size_t>(max_batch) * 3 * weights.local_vocab);
+    buf_ds_bias = dev_alloc<bf16>(static_cast<size_t>(max_batch) * 4 * weights.local_vocab);
 
     // Metadata device arrays
     d_token_ids = dev_alloc<int32_t>(max_tokens);
@@ -636,18 +636,23 @@ void Inkling2Worker::init(const std::string& model_dir, int dev, int tp_sz, int 
     CUDA_CHECK(cudaMallocHost(&h_meta, (4 * max_tokens + 4 * max_batch + 64) * sizeof(int32_t)));
     CUDA_CHECK(cudaMallocHost(&h_out_ids, 3 * max_logits * sizeof(int32_t)));
 
-    const int nt = max_batch * kMaxTreeSize, nb = max_batch * 3, np = nb * 16;
+    const int nt = max_batch * kMaxTreeSize, nb = max_batch * 4, np = nb * 16;
     d_tree_tokens=dev_alloc<int32_t>(nt); d_tree_parent=dev_alloc<int32_t>(nt); d_tree_depth=dev_alloc<int32_t>(nt);
     d_tree_mask=dev_alloc<uint32_t>(nt); d_tree_lag=dev_alloc<int16_t>(nt*3);
     d_beam_logp[0]=dev_alloc<float>(nb); d_beam_logp[1]=dev_alloc<float>(nb); d_beam_prev=dev_alloc<int32_t>(nb);
     d_top4_val=dev_alloc<float>(nb*8); d_top4_id=dev_alloc<int32_t>(nb*8); d_lse_max=dev_alloc<float>(nb); d_lse_sum=dev_alloc<float>(nb);
     d_global_logp=dev_alloc<float>(nb*8); d_global_top_id=dev_alloc<int32_t>(nb*8);
     d_partial_val=dev_alloc<float>(np*8); d_partial_id=dev_alloc<int32_t>(np*8); d_partial_max=dev_alloc<float>(np); d_partial_sum=dev_alloc<float>(np);
-    d_cand_score=dev_alloc<float>(max_batch*40);d_cand_tokens=dev_alloc<int32_t>(max_batch*40);d_cand_parent=dev_alloc<int32_t>(max_batch*40);d_cand_depth=dev_alloc<int32_t>(max_batch*40);
+    d_base_topl_val=dev_alloc<float>(size_t(max_batch)*7*256);
+    d_base_topl_idx=dev_alloc<int32_t>(size_t(max_batch)*7*256);
+    d_base_partial_val=dev_alloc<float>(size_t(max_batch)*7*512);
+    d_base_partial_idx=dev_alloc<int32_t>(size_t(max_batch)*7*512);
+    d_cand_score=dev_alloc<float>(max_batch*64);d_cand_tokens=dev_alloc<int32_t>(max_batch*64);d_cand_parent=dev_alloc<int32_t>(max_batch*64);d_cand_depth=dev_alloc<int32_t>(max_batch*64);
     d_beam_cand[0]=dev_alloc<int32_t>(nb);d_beam_cand[1]=dev_alloc<int32_t>(nb);
     d_beam_state=dev_alloc<bf16>(size_t(nb)*cfg.mtp_markov_rank);
     d_accept_path=dev_alloc<int32_t>(max_batch*8); d_accept_len=dev_alloc<int32_t>(max_batch); d_accept_sids=dev_alloc<int32_t>(max_batch); d_accept_pos0=dev_alloc<int32_t>(max_batch);
     d_kv_positions=dev_alloc<int32_t>(nt);
+    d_tree_cu=dev_alloc<int32_t>(max_batch+1);
     d_visit_caches=dev_alloc<bf16*>(kMaxVisits*6);
     bf16* table[kMaxVisits*6];
     for(int v=0;v<kMaxVisits;++v) {table[v*6]=k_cache[v]; table[v*6+1]=v_cache[v]; table[v*6+2]=k_sconv_hist[v]; table[v*6+3]=v_sconv_hist[v]; table[v*6+4]=attn_sconv_hist[v]; table[v*6+5]=mlp_sconv_hist[v];}
@@ -739,6 +744,7 @@ void Inkling2Worker::forward_target(
     bool capture_aux, bool tree_mode) {
 
     CUDA_CHECK(cudaSetDevice(device));
+    if (tree_mode) max_q_len = max_q_len <= 8 ? 8 : 16;
     const int T = static_cast<int>(token_ids.size());
     const int B = static_cast<int>(req_seq_ids.size());
     const int H = cfg.hidden_size;
@@ -799,7 +805,7 @@ void Inkling2Worker::forward_target(
         staging += logit_indices.size();
     }
     if (tree_mode) {
-        for (int b=0;b<B;++b) for (int q=0;q<max_q_len;++q) h_meta[b*max_q_len+q] = start_pos[b]+q;
+        for (int b=0;b<B;++b) for (int q=0;q<cu_seqlens_q[b+1]-cu_seqlens_q[b];++q) h_meta[cu_seqlens_q[b]+q] = start_pos[b]+q;
         CUDA_CHECK(cudaMemcpyAsync(d_kv_positions, h_meta, T*sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     }
     auto enqueue = [&]() {
@@ -1170,7 +1176,7 @@ void Inkling2Worker::dspark_store_context(
 
 __global__ void tree_root_kernel(const int32_t* anchor, int32_t* tokens, int32_t* parent, int32_t* depth, int32_t* prev, float* logp, int32_t* beamidx, float* scores, int B) {
     int b=blockIdx.x*blockDim.x+threadIdx.x; if(b>=B)return;
-    tokens[b*40]=anchor[b];parent[b*40]=-1;depth[b*40]=0;prev[b]=anchor[b];logp[b]=0.f;beamidx[b]=0;scores[b*40]=0.f;
+    tokens[b*64]=anchor[b];parent[b*64]=-1;depth[b*64]=0;prev[b]=anchor[b];logp[b]=0.f;beamidx[b]=0;scores[b*64]=0.f;
 }
 
 void Inkling2Worker::dspark_propose(
@@ -1178,7 +1184,8 @@ void Inkling2Worker::dspark_propose(
     const std::vector<int32_t>& req_seq_ids,
     const std::vector<int32_t>& block_start_pos,
     const std::vector<int32_t>& last_aux_indices,
-    std::vector<int32_t>& draft_out_host, int tree_size, float tree_tau, std::vector<int32_t>* tree_parent, std::vector<int32_t>* tree_depth) {
+    std::vector<int32_t>& draft_out_host, int tree_size, float tree_tau, std::vector<int32_t>* tree_parent, std::vector<int32_t>* tree_depth,
+    const std::vector<int32_t>* remaining, float urgency, std::vector<int32_t>* tree_cu) {
 
     CUDA_CHECK(cudaSetDevice(device));
     double p_dp0 = 0.0;
@@ -1315,6 +1322,12 @@ void Inkling2Worker::dspark_propose(
     // Base draft logits for all [B * 7] positions in ONE GEMM: [B*7, H] @ [local_vocab, H]^T
     cublas.gemm_bf16_nt(B * n_spec, weights.local_vocab, H, buf_ds_sample_h, H, lm_head_w, H, buf_ds_base_logits, weights.local_vocab);
 
+    if (tree_size > 1 && markov_top_l > 0) {
+        launch_dspark_base_topL(buf_ds_base_logits, mtp_fold_bias, d_base_partial_val, d_base_partial_idx,
+            d_base_topl_val, d_base_topl_idx, B*n_spec, weights.local_vocab, weights.vocab_offset,
+            cfg.unpadded_vocab_size, markov_top_l, stream);
+    }
+
     // Markov context projection: [7*B, 2H] @ [768, 2H]^T + bias -> [7, B, 768] FP32
     cublas.gemm_bf16_nt_f32out(n_spec * B, 3 * rank, 2 * H, buf_ds_ctx_in, 2 * H, mtp_rnn_proj_ctx_w, 2 * H, buf_ds_markov_ctx, 3 * rank);
     add_bias_f32_kernel<<<(n_spec * B * 3 * rank + 255) / 256, 256, 0, stream>>>(buf_ds_markov_ctx, mtp_rnn_bias_f32, n_spec * B, 3 * rank);
@@ -1361,7 +1374,7 @@ void Inkling2Worker::dspark_propose(
 
     CUDA_CHECK(cudaMemcpyAsync(h_out_ids, d_draft_out, B * n_spec * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
     } else {
-        const int widths[7]={1,3,2,2,2,1,1};
+        const int widths[7]={1,4,4,3,3,2,2};
         tree_root_kernel<<<(B+127)/128,128,0,stream>>>(d_token_ids_ptr,d_cand_tokens,d_cand_parent,d_cand_depth,d_beam_prev,d_beam_logp[0],d_beam_cand[0],d_cand_score,B);
         CUDA_CHECK(cudaMemsetAsync(buf_ds_state[0],0,size_t(B)*rank*sizeof(bf16),stream));
         int offset=1;
@@ -1372,15 +1385,19 @@ void Inkling2Worker::dspark_propose(
             launch_dspark_broadcast_ctx(ctx,buf_ds_m_raw,B,wp,rank,stream);
             cublas.gemm_bf16_nt_f32out(M,3*rank,2*rank,buf_ds_m_in,2*rank,mtp_rnn_proj_state_w,2*rank,buf_ds_m_raw,3*rank,1.f,1.f);
             launch_dspark_markov_gate(buf_ds_m_raw,buf_ds_state[0],buf_ds_state[1],buf_ds_latent,M,rank,stream);
-            cublas.gemm_bf16_nt(M,weights.local_vocab,rank,buf_ds_latent,rank,mtp_fold_weight,rank,buf_ds_bias,weights.local_vocab);
-            launch_adaptive_top8(buf_ds_base_logits,buf_ds_bias,mtp_fold_bias,d_partial_val,d_partial_id,d_top4_val,d_top4_id,B,wp,step,weights.local_vocab,weights.vocab_offset,cfg.unpadded_vocab_size,stream);
+            if (markov_top_l > 0) {
+                launch_dspark_markov_topL_top8(buf_ds_latent,mtp_fold_weight,d_base_topl_val,d_base_topl_idx,d_top4_val,d_top4_id,B,wp,step,markov_top_l,weights.vocab_offset,stream);
+            } else {
+                cublas.gemm_bf16_nt(M,weights.local_vocab,rank,buf_ds_latent,rank,mtp_fold_weight,rank,buf_ds_bias,weights.local_vocab);
+                launch_adaptive_top8(buf_ds_base_logits,buf_ds_bias,mtp_fold_bias,d_partial_val,d_partial_id,d_top4_val,d_top4_id,B,wp,step,weights.local_vocab,weights.vocab_offset,cfg.unpadded_vocab_size,stream);
+            }
             if(tp_size>1) {
                 launch_top8_reduce_2gpu(*comm,tp_rank,d_top4_val,d_top4_id,d_global_logp,d_global_top_id,M,stream);
                 launch_adaptive_normalize(d_global_logp,d_global_top_id,d_global_logp,d_global_top_id,M,cfg.final_logit_softcapping,tree_tau,stream);
             } else launch_adaptive_normalize(d_top4_val,d_top4_id,d_global_logp,d_global_top_id,M,cfg.final_logit_softcapping,tree_tau,stream);
             launch_adaptive_expand(d_beam_logp[step&1],d_global_logp,d_global_top_id,d_beam_cand[step&1],buf_ds_state[1],d_beam_state,d_beam_logp[(step+1)&1],d_beam_prev,d_beam_cand[(step+1)&1],d_cand_score,d_cand_tokens,d_cand_parent,d_cand_depth,B,wp,wn,step,offset,stream);
             if(wn) CUDA_CHECK(cudaMemcpyAsync(buf_ds_state[0],d_beam_state,size_t(B)*wn*rank*sizeof(bf16),cudaMemcpyDeviceToDevice,stream));
-            offset+=wp*3;
+            offset+=wp*(step==0?4:3);
         }
         launch_adaptive_select(d_cand_tokens,d_cand_parent,d_cand_depth,d_cand_score,d_tree_tokens,d_tree_parent,d_tree_depth,B,tree_size,stream);
         launch_dspark_build_tree_meta(d_tree_parent,d_tree_mask,d_tree_lag,B,tree_size,stream);
@@ -1391,8 +1408,8 @@ void Inkling2Worker::dspark_propose(
     };
     const bool graph_ok = !prof.enabled && fast_meta && block_size == 8;
     if (graph_ok) {
-        DsparkGraphKey key{B, block_size, tree_size, tree_tau};
-        auto it = std::find_if(dspark_graphs.begin(), dspark_graphs.end(), [&](const DsparkGraphEntry& e) { return key.B == e.key.B && key.block_size == e.key.block_size && key.tree_size == e.key.tree_size && key.tau == e.key.tau; });
+        DsparkGraphKey key{B, block_size, tree_size, markov_top_l, tree_tau};
+        auto it = std::find_if(dspark_graphs.begin(), dspark_graphs.end(), [&](const DsparkGraphEntry& e) { return key.B == e.key.B && key.block_size == e.key.block_size && key.tree_size == e.key.tree_size && key.top_l == e.key.top_l && key.tau == e.key.tau; });
         if (it == dspark_graphs.end()) {
             dspark_graphs.push_back({key});
             it = dspark_graphs.end() - 1;
@@ -1413,6 +1430,54 @@ void Inkling2Worker::dspark_propose(
     } else enqueue();
     CUDA_CHECK(cudaStreamSynchronize(stream));
     if (prof.enabled) prof.dspark_draft_ms += (now_ms() - p_dp0);
+    if (tree_size > 1 && urgency >= 0.f) {
+        const int n = B * 64;
+        std::vector<int32_t> toks(n), parents(n), depths(n);
+        std::vector<float> scores(n);
+        CUDA_CHECK(cudaMemcpy(toks.data(), d_cand_tokens, n*sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(parents.data(), d_cand_parent, n*sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(depths.data(), d_cand_depth, n*sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(scores.data(), d_cand_score, n*sizeof(float), cudaMemcpyDeviceToHost));
+        std::vector<std::vector<int>> chosen(B, std::vector<int>{0}), map(B, std::vector<int>(64, -1));
+        for (int b=0;b<B;++b) map[b][0]=0;
+        auto add_best = [&](int only) {
+            int best_b=-1, best_j=-1; float best=-INFINITY;
+            for (int b=0;b<B;++b) {
+                if ((only>=0 && b!=only) || chosen[b].size()>=16) continue;
+                const float weight = urgency * std::log(float(std::max(1, (*remaining)[b])));
+                for (int j=1;j<59;++j) {
+                    int ix=b*64+j, p=parents[ix];
+                    if (map[b][j]>=0 || p<0 || p>=59 || map[b][p]<0) continue;
+                    float v=scores[ix]+weight;
+                    if (best_b<0 || v>best) { best=v; best_b=b; best_j=j; }
+                }
+            }
+            if (best_b<0) throw std::runtime_error("ragged tree candidate exhaustion");
+            map[best_b][best_j]=int(chosen[best_b].size());
+            chosen[best_b].push_back(best_j);
+        };
+        int total=B;
+        for (int b=0;b<B;++b) for (int j=0;j<std::min(3, (*remaining)[b]);++j) {add_best(b); ++total;}
+        const int budget=std::min(64, B*16);
+        while (total++<budget) add_best(-1);
+        tree_cu->assign(B+1,0);
+        draft_out_host.clear(); tree_parent->clear(); tree_depth->clear();
+        for (int b=0;b<B;++b) {
+            for (int j:chosen[b]) {
+                int ix=b*64+j;
+                draft_out_host.push_back(toks[ix]);
+                tree_parent->push_back(j ? map[b][parents[ix]] : -1);
+                tree_depth->push_back(depths[ix]);
+            }
+            (*tree_cu)[b+1]=int(draft_out_host.size());
+        }
+        CUDA_CHECK(cudaMemcpyAsync(d_tree_parent, tree_parent->data(), budget*sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_tree_depth, tree_depth->data(), budget*sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_tree_cu, tree_cu->data(), (B+1)*sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        launch_dspark_build_tree_meta(d_tree_parent, d_tree_mask, d_tree_lag, B, 16, stream, d_tree_cu);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        return;
+    }
     if(tree_size>1) {
         draft_out_host.assign(h_out_ids,h_out_ids+B*tree_size);
         tree_parent->assign(h_out_ids+B*tree_size,h_out_ids+2*B*tree_size);
@@ -1490,7 +1555,7 @@ GenMetrics run_coordinated_generation(
     const std::vector<Inkling2Worker*>& workers,
     const std::vector<BenchPrompt>& prompts,
     int max_new_tokens,
-    bool use_dspark, int tree_size, int tail_tree_size, float tree_tau) {
+    bool use_dspark, int tree_size, int tail_tree_size, float tree_tau, float tree_urgency) {
 
     const int B = static_cast<int>(prompts.size());
     const int n_workers = static_cast<int>(workers.size());
@@ -1642,26 +1707,31 @@ GenMetrics run_coordinated_generation(
             }), active.end());
             if (active.empty()) break;
             const int A = static_cast<int>(active.size());
-            const int current_tree = tree_size == 1 ? 1 : (A * tail_tree_size <= 64 ? tail_tree_size : tree_size);
+            const bool ragged = tree_size > 1 && tree_urgency >= 0;
+            const int current_tree = ragged ? 16 : tree_size;
             const int block_size = current_tree == 1 ? 8 : current_tree;
-            std::vector<int32_t> a_cur_tok(A), a_cur_pos(A), a_last_aux(A), cu_q(A + 1), logit_idx(A * block_size);
+            std::vector<int32_t> a_cur_tok(A), a_cur_pos(A), a_last_aux(A), remaining(A), cu_q(A + 1);
             for (int i = 0; i < A; ++i) {
                 int b = active[i];
                 a_cur_tok[i] = cur_tok[b]; a_cur_pos[i] = cur_pos[b]; a_last_aux[i] = last_aux_idx[b];
+                remaining[i] = std::max(1, max_new_tokens - int(gm.outputs[b].size()));
                 cu_q[i] = i * block_size;
             }
             cu_q[A] = A * block_size;
-            std::iota(logit_idx.begin(), logit_idx.end(), 0);
 
             // Draft 7 tokens per sequence
-            std::vector<std::vector<int32_t>> draft_ids(n_workers), tree_parents(n_workers), tree_depths(n_workers);
+            std::vector<std::vector<int32_t>> draft_ids(n_workers), tree_parents(n_workers), tree_depths(n_workers), tree_cus(n_workers);
             run_all([&](int r, Inkling2Worker* w) {
-                w->dspark_propose(a_cur_tok, active, a_cur_pos, a_last_aux, draft_ids[r], current_tree, tree_tau, &tree_parents[r], &tree_depths[r]);
+                w->dspark_propose(a_cur_tok, active, a_cur_pos, a_last_aux, draft_ids[r], current_tree, tree_tau, &tree_parents[r], &tree_depths[r], &remaining, ragged ? tree_urgency : -1.f, &tree_cus[r]);
             });
 
-            std::vector<int32_t> v_tids(A * block_size), v_sids(A * block_size), v_poss(A * block_size);
-            for (int i=0;i<A;++i) for(int q=0;q<block_size;++q) {
-                int b=active[i], t=i*block_size+q;
+            if (ragged) cu_q=tree_cus[0];
+            const int verify_total=cu_q[A];
+            std::vector<int32_t> logit_idx(verify_total);
+            std::iota(logit_idx.begin(), logit_idx.end(), 0);
+            std::vector<int32_t> v_tids(verify_total), v_sids(verify_total), v_poss(verify_total);
+            for (int i=0;i<A;++i) for(int q=0;q<cu_q[i+1]-cu_q[i];++q) {
+                int b=active[i], t=cu_q[i]+q;
                 v_tids[t]=current_tree>1?draft_ids[0][t]:(q?draft_ids[0][i*n_spec+q-1]:cur_tok[b]);
                 v_sids[t]=b; v_poss[t]=cur_pos[b]+(current_tree>1?tree_depths[0][t]:q);
             }
@@ -1683,17 +1753,17 @@ GenMetrics run_coordinated_generation(
                 if (current_tree > 1) {
                     int node=0, count=1; accept_path[i*8]=0;
                     while(count<8) {
-                        int next=-1, target=pred_ids[0][i*block_size+node];
-                        for(int q=node+1;q<block_size;++q) if(tree_parents[0][i*block_size+q]==node && draft_ids[0][i*block_size+q]==target) {next=q;break;}
+                        int next=-1, target=pred_ids[0][cu_q[i]+node];
+                        for(int q=node+1;q<cu_q[i+1]-cu_q[i];++q) if(tree_parents[0][cu_q[i]+q]==node && draft_ids[0][cu_q[i]+q]==target) {next=q;break;}
                         if(next<0)break;
                         node=next;accept_path[i*8+count++]=node;
-                        if(int(gm.outputs[b].size())<max_new_tokens) gm.outputs[b].push_back(draft_ids[0][i*block_size+node]);
+                        if(int(gm.outputs[b].size())<max_new_tokens) gm.outputs[b].push_back(draft_ids[0][cu_q[i]+node]);
                     }
-                    int32_t bonus=pred_ids[0][i*block_size+node];
+                    int32_t bonus=pred_ids[0][cu_q[i]+node];
                     if(int(gm.outputs[b].size())<max_new_tokens) gm.outputs[b].push_back(bonus);
                     accept_len[i]=count; total_accepted_steps++; total_accepted_tokens+=count;
-                    for(int j=0;j<count;++j) {ctx_sids.push_back(b);ctx_poss.push_back(cur_pos[b]+j);ctx_aux_idx.push_back(i*block_size+accept_path[i*8+j]);}
-                    last_aux_idx[b]=i*block_size+node;cur_pos[b]+=count;cur_tok[b]=bonus;
+                    for(int j=0;j<count;++j) {ctx_sids.push_back(b);ctx_poss.push_back(cur_pos[b]+j);ctx_aux_idx.push_back(cu_q[i]+accept_path[i*8+j]);}
+                    last_aux_idx[b]=cu_q[i]+node;cur_pos[b]+=count;cur_tok[b]=bonus;
                     continue;
                 }
                 int k = 0;
@@ -1761,8 +1831,8 @@ GenMetrics run_coordinated_generation(
 GenMetrics Inkling2Worker::generate_batch(
     const std::vector<BenchPrompt>& prompts,
     int max_new_tokens,
-    bool use_dspark, int tree_size, int tail_tree_size, float tree_tau) {
-    return run_coordinated_generation({this}, prompts, max_new_tokens, use_dspark, tree_size, tail_tree_size, tree_tau);
+    bool use_dspark, int tree_size, int tail_tree_size, float tree_tau, float tree_urgency) {
+    return run_coordinated_generation({this}, prompts, max_new_tokens, use_dspark, tree_size, tail_tree_size, tree_tau, tree_urgency);
 }
 
 GenMetrics generate_batch_tp2(
@@ -1770,8 +1840,8 @@ GenMetrics generate_batch_tp2(
     Inkling2Worker& w1,
     const std::vector<BenchPrompt>& prompts,
     int max_new_tokens,
-    bool use_dspark, int tree_size, int tail_tree_size, float tree_tau) {
-    return run_coordinated_generation({&w0, &w1}, prompts, max_new_tokens, use_dspark, tree_size, tail_tree_size, tree_tau);
+    bool use_dspark, int tree_size, int tail_tree_size, float tree_tau, float tree_urgency) {
+    return run_coordinated_generation({&w0, &w1}, prompts, max_new_tokens, use_dspark, tree_size, tail_tree_size, tree_tau, tree_urgency);
 }
 
 GenMetrics generate_batch_dp2(
@@ -1779,15 +1849,15 @@ GenMetrics generate_batch_dp2(
     Inkling2Worker& w1,
     const std::vector<BenchPrompt>& prompts,
     int max_new_tokens,
-    bool use_dspark, int tree_size, int tail_tree_size, float tree_tau) {
+    bool use_dspark, int tree_size, int tail_tree_size, float tree_tau, float tree_urgency) {
     const size_t half = prompts.size() / 2;
     std::vector<BenchPrompt> p0(prompts.begin(), prompts.begin() + half);
     std::vector<BenchPrompt> p1(prompts.begin() + half, prompts.end());
 
     GenMetrics m0, m1;
     const double t0 = now_ms();
-    std::thread th1([&]() { m1 = w1.generate_batch(p1, max_new_tokens, use_dspark, tree_size, tail_tree_size, tree_tau); });
-    m0 = w0.generate_batch(p0, max_new_tokens, use_dspark, tree_size, tail_tree_size, tree_tau);
+    std::thread th1([&]() { m1 = w1.generate_batch(p1, max_new_tokens, use_dspark, tree_size, tail_tree_size, tree_tau, tree_urgency); });
+    m0 = w0.generate_batch(p0, max_new_tokens, use_dspark, tree_size, tail_tree_size, tree_tau, tree_urgency);
     th1.join();
     const double t1 = now_ms();
 

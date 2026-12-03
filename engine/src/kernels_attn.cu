@@ -204,8 +204,8 @@ __global__ void attention_tensor(AttentionParams p, int splits, float* tmp, bool
         #pragma unroll
         for (int row=0; row<2; ++row) {
             int qr=rows[row], qi=qstart+qr/3;
-            int depth = tree && qi < qlen ? p.tree_depth[b * qlen + qi] : qi;
-            uint32_t mask = tree && qi < qlen ? p.tree_mask[b * qlen + qi] : 0;
+            int depth = tree && qi < qlen ? p.tree_depth[p.cu_seqlens_q[b] + qi] : qi;
+            uint32_t mask = tree && qi < qlen ? p.tree_mask[p.cu_seqlens_q[b] + qi] : 0;
             int pos=p.start_pos[b]+depth;
             int first=p.is_local ? max(0,draft ? p.start_pos[b]-1024 : pos-1023) : 0;
             int last=draft ? p.start_pos[b]+7 : pos;
@@ -220,7 +220,7 @@ __global__ void attention_tensor(AttentionParams p, int splits, float* tmp, bool
                         (kj < qlen && ((mask >> kj) & 1u))) : (key >= first && key <= last);
                     if (qr<24 && qi<qlen && kk<nk && key_valid) {
                         score=s[half][index]*scale;
-                        int dist=tree && kj >= 0 ? depth - p.tree_depth[b * qlen + kj] : pos-key;
+                        int dist=tree && kj >= 0 ? depth - p.tree_depth[p.cu_seqlens_q[b] + kj] : pos-key;
                         if (!draft && dist>=0 && dist<1024) {
                             float bias=0;
                             #pragma unroll

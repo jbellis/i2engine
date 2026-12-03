@@ -599,10 +599,11 @@ void launch_dspark_markov_add_argmax(
 }
 
 __global__ void dspark_build_tree_meta_kernel(const int32_t* parent, uint32_t* mask,
-                                               int16_t* lag, int tree_size) {
+                                               int16_t* lag, int tree_size, const int32_t* cu) {
     const int qi = threadIdx.x;
-    if (qi >= tree_size) return;
-    const int offset = blockIdx.x * tree_size;
+    const int offset = cu ? cu[blockIdx.x] : blockIdx.x * tree_size;
+    const int len = cu ? cu[blockIdx.x + 1] - offset : tree_size;
+    if (qi >= len) return;
     int cur = qi;
     uint32_t bits = 0;
     while (cur >= 0) {
@@ -625,9 +626,9 @@ __global__ void dspark_build_tree_meta_kernel(const int32_t* parent, uint32_t* m
 
 void launch_dspark_build_tree_meta(const int32_t* parent, uint32_t* mask,
                                    int16_t* lag, int B, int tree_size,
-                                   cudaStream_t stream) {
+                                   cudaStream_t stream, const int32_t* cu) {
     if (B <= 0 || tree_size <= 0 || tree_size > 32) return;
-    dspark_build_tree_meta_kernel<<<B, 32, 0, stream>>>(parent, mask, lag, tree_size);
+    dspark_build_tree_meta_kernel<<<B, 32, 0, stream>>>(parent, mask, lag, tree_size, cu);
 }
 
 
@@ -661,6 +662,71 @@ void launch_dspark_beam_select(const float* prior,const float* logp,const int32_
 __device__ void insert8(float v,int id,float* a,int* ids) {
     for(int j=0;j<8;++j) if(v>a[j] || (v==a[j] && id<ids[j])) {for(int k=7;k>j;--k){a[k]=a[k-1];ids[k]=ids[k-1];}a[j]=v;ids[j]=id;break;}
 }
+// Approximate shortlist: each partition retains 32 of its threads' best two.
+__device__ bool top_before(float a, int ai, float b, int bi) {
+    return a > b || (a == b && ai < bi);
+}
+__device__ void sort512(float* v, int* id) {
+    int t=threadIdx.x;
+    for (int size=2; size<=512; size<<=1) {
+        for (int stride=size>>1; stride; stride>>=1) {
+            for (int i=t; i<512; i+=256) {
+                int j=i^stride;
+                if(j>i) {
+                    bool forward=(i&size)==0;
+                    bool swap=forward ? top_before(v[j],id[j],v[i],id[i]) : top_before(v[i],id[i],v[j],id[j]);
+                    if(swap) {float x=v[i];v[i]=v[j];v[j]=x;int y=id[i];id[i]=id[j];id[j]=y;}
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+__global__ void base_topl_split(const __nv_bfloat16* base,const __nv_bfloat16* fold,float* pv,int32_t* pi,int vocab,int off,int unpadded) {
+    int row=blockIdx.x, part=blockIdx.y, tid=threadIdx.x;
+    float a=-INFINITY,b=-INFINITY; int ai=INT_MAX,bi=INT_MAX;
+    int nv=(vocab+7)/8, begin=nv*part/16, end=nv*(part+1)/16;
+    const auto* src=base+int64_t(row)*vocab;
+    for(int n=begin+tid;n<end;n+=256) {
+        int j=n*8; bool packed=vocab%8==0 && j+8<=vocab; int4 av{},fv{};
+        if(packed){av=*reinterpret_cast<const int4*>(src+j);fv=*reinterpret_cast<const int4*>(fold+j);}
+        const auto* ap=reinterpret_cast<const __nv_bfloat16*>(&av); const auto* fp=reinterpret_cast<const __nv_bfloat16*>(&fv);
+        for(int k=0;k<8 && j+k<vocab && off+j+k<unpadded;++k) {
+            int idx=j+k; float v=round_bf16_f32(__bfloat162float(packed?ap[k]:src[idx])+__bfloat162float(packed?fp[k]:fold[idx]));
+            if(isnan(v)) continue;
+            if(top_before(v,idx,a,ai)){b=a;bi=ai;a=v;ai=idx;} else if(top_before(v,idx,b,bi)){b=v;bi=idx;}
+        }
+    }
+    __shared__ float sv[512]; __shared__ int si[512];
+    sv[tid]=a;si[tid]=ai;sv[tid+256]=b;si[tid+256]=bi;__syncthreads();sort512(sv,si);
+    if(tid<32){int pos=(row*16+part)*32+tid;pv[pos]=sv[tid];pi[pos]=si[tid];}
+}
+__global__ void base_topl_finish(const float* pv,const int32_t* pi,float* out,int32_t* ids,int L) {
+    int row=blockIdx.x,t=threadIdx.x; __shared__ float sv[512]; __shared__ int si[512];
+    for(int i=t;i<512;i+=256){sv[i]=pv[row*512+i];si[i]=pi[row*512+i];} __syncthreads(); sort512(sv,si);
+    if(t<L){out[row*L+t]=sv[t];ids[row*L+t]=si[t]==INT_MAX?-1:si[t];}
+}
+void launch_dspark_base_topL(const __nv_bfloat16* base,const __nv_bfloat16* fold,float* pv,int32_t* pi,float* out,int32_t* ids,int rows,int vocab,int off,int unpadded,int L,cudaStream_t stream) {
+    base_topl_split<<<dim3(rows,16),256,0,stream>>>(base,fold,pv,pi,vocab,off,unpadded);
+    base_topl_finish<<<rows,256,0,stream>>>(pv,pi,out,ids,L);
+}
+__global__ void markov_topl(const __nv_bfloat16* latent,const __nv_bfloat16* weight,const float* bv,const int32_t* bi,float* out,int32_t* ids,int wp,int step,int L,int off) {
+    int r=blockIdx.x,t=threadIdx.x,lane=t&31,warp=t>>5; __shared__ float lat[256],sv[64]; __shared__ int si[64];
+    lat[t]=__bfloat162float(latent[r*256+t]);__syncthreads();
+    float v[8];int id[8];for(int k=0;k<8;++k){v[k]=-INFINITY;id[k]=INT_MAX;}
+    int row=(r/wp)*7+step;
+    for(int c=warp;c<L;c+=8){int ix=bi[row*L+c];if(ix<0)continue;
+        int4 w=*reinterpret_cast<const int4*>(weight+int64_t(ix)*256+lane*8);const auto* p=reinterpret_cast<const __nv_bfloat16*>(&w);
+        float sum=0;for(int k=0;k<8;++k)sum=fmaf(__bfloat162float(p[k]),lat[lane*8+k],sum);
+        sum=warp_reduce_sum(sum);
+        if(!lane){float x=round_bf16_f32(bv[row*L+c]+round_bf16_f32(sum));if(!isnan(x))insert8(x,ix+off,v,id);}
+    }
+    if(!lane)for(int k=0;k<8;++k){sv[warp*8+k]=v[k];si[warp*8+k]=id[k];}__syncthreads();
+    if(!t){float x[8];int ix[8];for(int k=0;k<8;++k){x[k]=-INFINITY;ix[k]=INT_MAX;}for(int k=0;k<64;++k)insert8(sv[k],si[k],x,ix);for(int k=0;k<8;++k){out[r*8+k]=x[k];ids[r*8+k]=ix[k];}}
+}
+void launch_dspark_markov_topL_top8(const __nv_bfloat16* latent,const __nv_bfloat16* weight,const float* bv,const int32_t* bi,float* out,int32_t* ids,int B,int wp,int step,int L,int off,cudaStream_t stream){
+    markov_topl<<<B*wp,256,0,stream>>>(latent,weight,bv,bi,out,ids,wp,step,L,off);
+}
 __global__ void adaptive_split(const __nv_bfloat16* base,const __nv_bfloat16* bias,const __nv_bfloat16* fold,float* pv,int32_t* pi,int wp,int step,int vocab,int off,int unpadded) {
     int r=blockIdx.x,part=blockIdx.y,tid=threadIdx.x; float v[8];int id[8];for(int k=0;k<8;++k){v[k]=-INFINITY;id[k]=INT_MAX;}
     const auto* a=base+(int64_t(r/wp)*7+step)*vocab;const auto* b=bias+int64_t(r)*vocab;
@@ -689,19 +755,20 @@ __global__ void adaptive_normalize(const float* in,const int32_t* ids,float* out
     for(int k=0;k<8;++k){out[r*8+k]=v[k]-v[0]-z;outid[r*8+k]=ids[r*8+k];}
 }
 void launch_adaptive_normalize(const float* in,const int32_t* ids,float* out,int32_t* outid,int n,float cap,float tau,cudaStream_t stream) {if(n>0)adaptive_normalize<<<(n+127)/128,128,0,stream>>>(in,ids,out,outid,n,cap,tau);}
-// Candidate storage uses a fixed 40-entry row; candidate 0 is the root.
+// Candidate storage uses a fixed 64-entry row; candidate 0 is the root.
 __global__ void adaptive_expand(const float* prior,const float* logp,const int32_t* ids,const int32_t* beamidx,const __nv_bfloat16* st,__nv_bfloat16* nextst,float* nextscore,int32_t* nextprev,int32_t* nextidx,float* scores,int32_t* toks,int32_t* parents,int32_t* depths,int wp,int wn,int step,int offset) {
-    int b=blockIdx.x;__shared__ int chosen[3];
-    if(!threadIdx.x){for(int p=0;p<wp;++p)for(int k=0;k<3;++k){int i=offset+p*3+k, r=b*wp+p;scores[b*40+i]=prior[r]+logp[r*8+k];toks[b*40+i]=ids[r*8+k];parents[b*40+i]=beamidx[r];depths[b*40+i]=step+1;}
-        bool used[9]={};for(int c=0;c<wn;++c){int best=-1;for(int j=0;j<wp*3;++j){int ix=b*40+offset+j;if(used[j])continue;if(best<0 || scores[ix]>scores[b*40+offset+best] || (scores[ix]==scores[b*40+offset+best] && (j/3<best/3 || (j/3==best/3 && toks[ix]<toks[b*40+offset+best]))))best=j;}
-            used[best]=true;chosen[c]=best/3;nextidx[b*wn+c]=offset+best;nextscore[b*wn+c]=scores[b*40+offset+best];nextprev[b*wn+c]=toks[b*40+offset+best];}}
+    int b=blockIdx.x;__shared__ int chosen[4];
+    int children = step == 0 ? 4 : 3;
+    if(!threadIdx.x){for(int p=0;p<wp;++p)for(int k=0;k<children;++k){int i=offset+p*children+k, r=b*wp+p;scores[b*64+i]=prior[r]+logp[r*8+k];toks[b*64+i]=ids[r*8+k];parents[b*64+i]=beamidx[r];depths[b*64+i]=step+1;}
+        bool used[12]={};for(int c=0;c<wn;++c){int best=-1;for(int j=0;j<wp*children;++j){int ix=b*64+offset+j;if(used[j])continue;if(best<0 || scores[ix]>scores[b*64+offset+best] || (scores[ix]==scores[b*64+offset+best] && (j/children<best/children || (j/children==best/children && toks[ix]<toks[b*64+offset+best]))))best=j;}
+            used[best]=true;chosen[c]=best/children;nextidx[b*wn+c]=offset+best;nextscore[b*wn+c]=scores[b*64+offset+best];nextprev[b*wn+c]=toks[b*64+offset+best];}}
     __syncthreads();for(int c=0;c<wn;++c)nextst[(b*wn+c)*256+threadIdx.x]=st[(b*wp+chosen[c])*256+threadIdx.x];
 }
 void launch_adaptive_expand(const float* prior,const float* logp,const int32_t* ids,const int32_t* beamidx,const __nv_bfloat16* st,__nv_bfloat16* nextst,float* nextscore,int32_t* nextprev,int32_t* nextidx,float* scores,int32_t* toks,int32_t* parents,int32_t* depths,int B,int wp,int wn,int step,int offset,cudaStream_t stream) {if(B>0)adaptive_expand<<<B,256,0,stream>>>(prior,logp,ids,beamidx,st,nextst,nextscore,nextprev,nextidx,scores,toks,parents,depths,wp,wn,step,offset);}
 __global__ void adaptive_select(const int32_t* toks,const int32_t* parents,const int32_t* depths,const float* scores,int32_t* out,int32_t* op,int32_t* od,int K) {
-    if(threadIdx.x)return;int b=blockIdx.x;bool used[40]={};int map[40];used[0]=true;map[0]=0;out[b*K]=toks[b*40];op[b*K]=-1;od[b*K]=0;
-    for(int c=1;c<K;++c){int best=-1;for(int j=1;j<37;++j){if(used[j])continue;int ix=b*40+j;if(best<0 || scores[ix]>scores[b*40+best] || (scores[ix]==scores[b*40+best] && (depths[ix]<depths[b*40+best] || (depths[ix]==depths[b*40+best] && (parents[ix]<parents[b*40+best] || (parents[ix]==parents[b*40+best] && toks[ix]<toks[b*40+best]))))))best=j;}
-        used[best]=true;map[best]=c;int ix=b*40+best;out[b*K+c]=toks[ix];op[b*K+c]=map[parents[ix]];od[b*K+c]=depths[ix];}
+    if(threadIdx.x)return;int b=blockIdx.x;bool used[64]={};int map[64];used[0]=true;map[0]=0;out[b*K]=toks[b*64];op[b*K]=-1;od[b*K]=0;
+    for(int c=1;c<K;++c){int best=-1;for(int j=1;j<59;++j){if(used[j])continue;int ix=b*64+j;if(best<0 || scores[ix]>scores[b*64+best] || (scores[ix]==scores[b*64+best] && (depths[ix]<depths[b*64+best] || (depths[ix]==depths[b*64+best] && (parents[ix]<parents[b*64+best] || (parents[ix]==parents[b*64+best] && toks[ix]<toks[b*64+best]))))))best=j;}
+        used[best]=true;map[best]=c;int ix=b*64+best;out[b*K+c]=toks[ix];op[b*K+c]=map[parents[ix]];od[b*K+c]=depths[ix];}
 }
 void launch_adaptive_select(const int32_t* toks,const int32_t* parents,const int32_t* depths,const float* scores,int32_t* out,int32_t* op,int32_t* od,int B,int K,cudaStream_t stream) {if(B>0)adaptive_select<<<B,32,0,stream>>>(toks,parents,depths,scores,out,op,od,K);}
 
