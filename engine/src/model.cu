@@ -602,6 +602,19 @@ void Inkling2Worker::setup_layer_ptrs() {
 
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
+    weights.mtp.erase_free("markov_head.rnn_proj.weight");
+    weights.mtp.erase_free("markov_head.rnn_proj.bias");
+    mtp_rnn_proj_w = nullptr;
+    for (int i = 0; i < 3; ++i) {
+        auto& M = mtp_layers[i];
+        const std::string p = "layers." + std::to_string(i) + ".";
+        for (const char* name : {"self_attn.q_proj.weight", "self_attn.k_proj.weight",
+                                 "self_attn.v_proj.weight", "self_attn.k_proj_ctx.weight",
+                                 "self_attn.v_proj_ctx.weight", "mlp.gate_proj.weight",
+                                 "mlp.up_proj.weight"})
+            weights.mtp.erase_free(p + name);
+        M.q_proj = M.k_proj = M.v_proj = M.k_proj_ctx = M.v_proj_ctx = M.gate_proj = M.up_proj = nullptr;
+    }
 }
 
 void Inkling2Worker::init(const std::string& model_dir, int dev, int tp_sz, int tp_rk,
@@ -724,9 +737,10 @@ void Inkling2Worker::init(const std::string& model_dir, int dev, int tp_sz, int 
     buf_global_id = dev_alloc<int32_t>(max_logits);
 
     // Decode/verify can use up to 64 splits for long contexts.
+    const int max_local_q_heads = std::max(local_q_heads, cfg.mtp_num_attention_heads / tp_size);
     attn_ws_bytes = std::max(
-        attention_workspace_bytes(max_tokens, std::max(local_q_heads, cfg.mtp_num_attention_heads), 1),
-        attention_workspace_bytes(max_batch * kMaxTreeSize, std::max(local_q_heads, cfg.mtp_num_attention_heads), 64));
+        attention_workspace_bytes(max_tokens, max_local_q_heads, 1),
+        attention_workspace_bytes(max_batch * kMaxTreeSize, max_local_q_heads, 64));
     buf_attn_ws = dev_alloc<float>(attn_ws_bytes / sizeof(float));
 
     // MoE workspace

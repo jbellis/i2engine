@@ -320,6 +320,8 @@ void fold_markov_head_gpu(ModelWeights& result, cudaStream_t stream) {
 
     result.mtp.tensors.emplace("fold_weight", std::move(fw));
     result.mtp.tensors.emplace("fold_bias", std::move(fb));
+    result.mtp.erase_free("markov_head.hidden_out.weight");
+    result.mtp.erase_free("markov_head.hidden_out.bias");
 }
 
 } // namespace
@@ -414,6 +416,7 @@ ModelWeights load_weights(const std::string& dir, int device, int tp, int rank, 
             cudaFree(fused.data);
             throw;
         }
+        for (const auto& n : names) result.erase_free(n);
         if (i < 20) {
             for (const char* which : {"w13", "w2"}) {
                 std::string prefix = base + ".mlp.experts." + which;

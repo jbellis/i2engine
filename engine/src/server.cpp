@@ -258,7 +258,7 @@ int run_server(const ServerConfig& config) {
         uint64_t generated=0, steps=0, preemptions=0; int64_t accepted_total=0;
         int fifo_skips = 0;
         bool shutdown=false;
-        const int admit_watermark = std::max(64, (blocks * 85) / 100);
+        const int admit_watermark = std::max(64, (blocks * 92) / 100);
         auto projected_blocks = [&](const ActiveRequest& r) {
             int len = r.in_decode ? r.cur_pos : static_cast<int>(r.target_prefill_tokens.size());
             return (len + 256 + 31) / 32;
@@ -308,20 +308,23 @@ int run_server(const ServerConfig& config) {
             while (active.size()<static_cast<size_t>(config.max_batch) && (!preempted.empty() || !waiting.empty())) {
                 bool resume=!preempted.empty(); auto& q=resume?preempted:waiting;
                 size_t pick_idx = 0;
+                bool head_fits = false;
                 if (!resume) {
                     auto fits = [&](const Req& cand) {
                         int cand_blocks = (static_cast<int>(cand->prompt_tokens.size()) + 256 + 31) / 32;
                         return active.empty() || active_projected + cand_blocks <= admit_watermark;
                     };
-                    if (fifo_skips >= 4) {
-                        if (!fits(q[0])) break;
+                    head_fits = fits(q[0]);
+                    if (fifo_skips >= 4 && head_fits) {
                         pick_idx = 0;
                     } else {
                         size_t best_warm = q.size();
+                        size_t first_fit = q.size();
                         int best_delta = std::numeric_limits<int>::max();
                         size_t scan = std::min<size_t>(q.size(), 96);
                         for (size_t i = 0; i < scan; ++i) {
                             if (!fits(q[i])) continue;
+                            if (first_fit == q.size()) first_fit = i;
                             int m = kv.peek_match_length_hashed(q[i]->prompt_tokens,q[i]->prompt_hashes);
                             if (m > 0) {
                                 int delta = static_cast<int>(q[i]->prompt_tokens.size()) - m;
@@ -329,7 +332,7 @@ int run_server(const ServerConfig& config) {
                             }
                         }
                         if (best_warm < q.size()) pick_idx = best_warm;
-                        else if (fits(q[0])) pick_idx = 0;
+                        else if (first_fit < q.size()) pick_idx = first_fit;
                         else break;
                     }
                 } else {
@@ -343,7 +346,10 @@ int run_server(const ServerConfig& config) {
                 auto a=resume ? kv.acquire_slot_for_prompt(lookup,initial) : kv.acquire_slot_for_prompt_hashed(lookup,r->prompt_hashes,initial);
                 if (!a.ok) { if (active.empty()) { ipc.send_error(r->id,"insufficient KV capacity"); q.erase(q.begin()+pick_idx); } break; }
                 q.erase(q.begin()+pick_idx);
-                if (!resume) fifo_skips = (pick_idx == 0) ? 0 : (fifo_skips + 1);
+                if (!resume) {
+                    if (pick_idx == 0) fifo_skips = 0;
+                    else if (head_fits) ++fifo_skips;
+                }
                 r->slot=a.slot;
                 if (resume) {
                     if (a.matched_tokens==r->cur_pos) { r->in_decode=true; r->resuming_preempted_decode=false; }

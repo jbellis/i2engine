@@ -546,12 +546,12 @@ def auto_replica_specs(a):
     large = [idx for idx, mem in gpus if mem >= 40000]
     smaller = sorted(((idx, mem) for idx, mem in gpus if 14000 <= mem < 40000),
                      key=lambda gpu: -gpu[1])
-    specs = [dict(tp=1, devices=str(idx), max_batch=24, prefill_chunk=2048,
-                  gpu_mem_util=.94, gpu_reserve_gb=.6, cpu_kv_gb=14.0,
-                  cpu_tail_slots=56, speed_weight=1.0, prefill_weight=1.0, decode_weight=1.0) for idx in large]
+    specs = [dict(tp=1, devices=str(idx), max_batch=24, prefill_chunk=4096,
+                  gpu_mem_util=.94, gpu_reserve_gb=.6, cpu_kv_gb=8.0,
+                  cpu_tail_slots=44, speed_weight=1.0, prefill_weight=1.0, decode_weight=1.0) for idx in large]
     specs += [dict(tp=2, devices=f'{smaller[i][0]},{smaller[i+1][0]}', max_batch=8,
-                   prefill_chunk=1024, gpu_mem_util=.95, gpu_reserve_gb=.35,
-                   cpu_kv_gb=6.0, cpu_tail_slots=24, speed_weight=.35, prefill_weight=.22, decode_weight=.45,
+                   prefill_chunk=2048, gpu_mem_util=.95, gpu_reserve_gb=.35,
+                   cpu_kv_gb=4.0, cpu_tail_slots=24, speed_weight=.35, prefill_weight=.22, decode_weight=.45,
                    soft_prompt_cap=24000)
               for i in range(0, len(smaller) - 1, 2)]
     return specs

@@ -14,6 +14,16 @@ struct WeightMap {
     WeightMap(const WeightMap&)=delete; WeightMap& operator=(const WeightMap&)=delete;
     WeightMap(WeightMap&&) noexcept; WeightMap& operator=(WeightMap&&) noexcept;
     const WeightTensor& at(const std::string& name) const { return tensors.at(name); }
+    void erase_free(const std::string& name) {
+        auto it = tensors.find(name);
+        if (it == tensors.end()) return;
+        if (it->second.data) {
+            CUDA_CHECK(cudaSetDevice(device));
+            CUDA_CHECK(cudaFree(it->second.data));
+            it->second.data = nullptr;
+        }
+        tensors.erase(it);
+    }
 };
 struct MtpWeights : WeightMap {};
 struct ModelWeights : WeightMap { int tp_size=1,tp_rank=0,local_vocab=0,vocab_offset=0; MtpWeights mtp; };
