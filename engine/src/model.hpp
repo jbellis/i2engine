@@ -120,6 +120,10 @@ struct Inkling2Worker {
 
     int markov_top_l = 128;
     bool det_w2 = true;
+    bool moe_bf16 = true;
+    bool sconv_vec4 = true;
+    int short_splits = 0;
+    int tail_max_a = 0;
     bool precomp_bank = true;
     bool fuse_wo_sconv = false;
     float *d_base_topl_val = nullptr, *d_base_partial_val = nullptr;
@@ -371,7 +375,8 @@ GenMetrics generate_batch_tp2(
     Inkling2Worker& w1,
     const std::vector<BenchPrompt>& prompts,
     int max_new_tokens,
-    bool use_dspark, int tree_size = 8, int tail_tree_size = 16, float tree_tau = 1.0f, float tree_urgency = -1.f);
+    bool use_dspark, int tree_size = 8, int tail_tree_size = 16, float tree_tau = 1.0f, float tree_urgency = -1.f,
+    Inkling2Worker* dp0 = nullptr, Inkling2Worker* dp1 = nullptr);
 
 // Multi-GPU independent DP=2 generation (splits 8 prompts 4+4 across 2 workers).
 GenMetrics generate_batch_dp2(

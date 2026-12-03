@@ -95,7 +95,7 @@ __global__ void allreduce_bf16_2gpu_kernel(
     }
 }
 
-template<bool Cache>
+template<int Cache>
 __global__ void allreduce_f32_zero_kernel(float* accum, __nv_bfloat16* out,
     __nv_bfloat16* peer0, __nv_bfloat16* peer1, const __nv_bfloat16* recv0, const __nv_bfloat16* recv1,
     uint32_t* pf0, uint32_t* pf1, const uint32_t* lf0, const uint32_t* lf1, uint32_t* counter, int n, bool use_sleep) {
@@ -108,9 +108,9 @@ __global__ void allreduce_f32_zero_kernel(float* accum, __nv_bfloat16* out,
     const auto* lf = (seq & 1) ? lf1 : lf0;
     auto* output = reinterpret_cast<int4*>(out);
     int start = int64_t(n) * blockIdx.x / gridDim.x, end = int64_t(n) * (blockIdx.x + 1) / gridDim.x;
-    int4 saved[3];
-    const int iterations = Cache ? 3 : (end - start + blockDim.x - 1) / blockDim.x;
-    #pragma unroll 3
+    int4 saved[Cache ? Cache : 1];
+    const int iterations = Cache ? Cache : (end - start + blockDim.x - 1) / blockDim.x;
+    #pragma unroll 5
     for (int j = 0; j < iterations; ++j) {
         int i = start + threadIdx.x + j * blockDim.x;
         if (i >= end) continue;
@@ -126,7 +126,7 @@ __global__ void allreduce_f32_zero_kernel(float* accum, __nv_bfloat16* out,
     __threadfence_system(); __syncthreads();
     if (!threadIdx.x) { st_release_sys_u32(pf+blockIdx.x,seq); while(ld_acquire_sys_u32(lf+blockIdx.x)<seq) { if (use_sleep) __nanosleep(64); } }
     __syncthreads();
-    #pragma unroll 3
+    #pragma unroll 5
     for (int j = 0; j < iterations; ++j) {
         int i = start + threadIdx.x + j * blockDim.x;
         if (i >= end) continue;
@@ -158,7 +158,7 @@ __global__ void reduce_w2_slots_kernel(const float* slots,const uint8_t* masks,_
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i<n) reinterpret_cast<int4*>(out)[i]=reduce_slot_vector(slots,masks,i);
 }
-template<bool Cache>
+template<int Cache>
 __global__ void allreduce_w2_slots_kernel(const float* slots,const uint8_t* masks,__nv_bfloat16* out,
     __nv_bfloat16* peer0,__nv_bfloat16* peer1,const __nv_bfloat16* recv0,const __nv_bfloat16* recv1,
     uint32_t* pf0,uint32_t* pf1,const uint32_t* lf0,const uint32_t* lf1,uint32_t* counter,int n,bool use_sleep) {
@@ -169,13 +169,13 @@ __global__ void allreduce_w2_slots_kernel(const float* slots,const uint8_t* mask
     const auto* recv=reinterpret_cast<const int4*>((seq&1)?recv1:recv0);
     auto* pf=(seq&1)?pf1:pf0; const auto* lf=(seq&1)?lf1:lf0;
     int start=int64_t(n)*blockIdx.x/gridDim.x, end=int64_t(n)*(blockIdx.x+1)/gridDim.x;
-    int4 saved[3]; int iterations=Cache ? 3 : (end-start+blockDim.x-1)/blockDim.x;
-    #pragma unroll 3
+    int4 saved[Cache ? Cache : 1]; int iterations=Cache ? Cache : (end-start+blockDim.x-1)/blockDim.x;
+    #pragma unroll 5
     for(int j=0;j<iterations;++j) {int i=start+threadIdx.x+j*blockDim.x; if(i<end){int4 z=reduce_slot_vector(slots,masks,i);peer[i]=z;if constexpr(Cache) saved[j]=z;else reinterpret_cast<int4*>(out)[i]=z;}}
     __threadfence_system();__syncthreads();
     if(!threadIdx.x) {st_release_sys_u32(pf+blockIdx.x,seq);while(ld_acquire_sys_u32(lf+blockIdx.x)<seq){if(use_sleep)__nanosleep(64);}}
     __syncthreads();
-    #pragma unroll 3
+    #pragma unroll 5
     for(int j=0;j<iterations;++j) {int i=start+threadIdx.x+j*blockDim.x;if(i<end) {
         int4 a=Cache ? saved[j] : reinterpret_cast<int4*>(out)[i],b=recv[i],z; auto* av=reinterpret_cast<__nv_bfloat162*>(&a);auto* bv=reinterpret_cast<__nv_bfloat162*>(&b);auto* zv=reinterpret_cast<__nv_bfloat162*>(&z);
         #pragma unroll
@@ -324,7 +324,7 @@ void launch_allreduce_bf16_2gpu(
     __nv_bfloat16* out,
     int num_elems,
     cudaStream_t stream) {
-    constexpr int kFixedBlocks = 32;
+    const int kFixedBlocks = comm.ar_blocks;
     constexpr int kThreads = 256;
     const int peer = 1 - rank;
     const int num_vec8 = num_elems / 8;
@@ -339,10 +339,11 @@ void launch_allreduce_bf16_2gpu(
 }
 
 void launch_allreduce_f32_zero_to_bf16_2gpu(const DualGpuComm& c, int rank, float* a, __nv_bfloat16* out, int n, cudaStream_t stream) {
-    constexpr int blocks=32, threads=256; int p=1-rank, v=n/8;
+    const int blocks=c.ar_blocks, threads=256; int p=1-rank, v=n/8;
     #define FUSED_ARGS a,out,c.recv_buf[p][0],c.recv_buf[p][1],c.recv_buf[rank][0],c.recv_buf[rank][1],c.recv_flags[p][0],c.recv_flags[p][1],c.recv_flags[rank][0],c.recv_flags[rank][1],c.dev_seq_counter[rank],v,!c.p2p_enabled
-    if ((v+blocks-1)/blocks <= 3*threads) allreduce_f32_zero_kernel<true><<<blocks,threads,0,stream>>>(FUSED_ARGS);
-    else allreduce_f32_zero_kernel<false><<<blocks,threads,0,stream>>>(FUSED_ARGS);
+    if ((v+blocks-1)/blocks <= 3*threads) allreduce_f32_zero_kernel<3><<<blocks,threads,0,stream>>>(FUSED_ARGS);
+    else if ((v+blocks-1)/blocks <= 5*threads) allreduce_f32_zero_kernel<5><<<blocks,threads,0,stream>>>(FUSED_ARGS);
+    else allreduce_f32_zero_kernel<0><<<blocks,threads,0,stream>>>(FUSED_ARGS);
     #undef FUSED_ARGS
 }
 
@@ -350,10 +351,11 @@ void launch_reduce_w2_slots_to_bf16(const float* slots,const uint8_t* masks,__nv
     int v=n/8; if(v) reduce_w2_slots_kernel<<<(v+255)/256,256,0,stream>>>(slots,masks,out,v);
 }
 void launch_allreduce_w2_slots_to_bf16_2gpu(const DualGpuComm& c,int rank,const float* slots,const uint8_t* masks,__nv_bfloat16* out,int n,cudaStream_t stream) {
-    int p=1-rank;
+    int p=1-rank, blocks=c.ar_blocks;
     #define W2_ARGS slots,masks,out,c.recv_buf[p][0],c.recv_buf[p][1],c.recv_buf[rank][0],c.recv_buf[rank][1],c.recv_flags[p][0],c.recv_flags[p][1],c.recv_flags[rank][0],c.recv_flags[rank][1],c.dev_seq_counter[rank],n/8,!c.p2p_enabled
-    if ((n/8+31)/32<=3*256) allreduce_w2_slots_kernel<true><<<32,256,0,stream>>>(W2_ARGS);
-    else allreduce_w2_slots_kernel<false><<<32,256,0,stream>>>(W2_ARGS);
+    if ((n/8+blocks-1)/blocks<=3*256) allreduce_w2_slots_kernel<3><<<blocks,256,0,stream>>>(W2_ARGS);
+    else if ((n/8+blocks-1)/blocks<=5*256) allreduce_w2_slots_kernel<5><<<blocks,256,0,stream>>>(W2_ARGS);
+    else allreduce_w2_slots_kernel<0><<<blocks,256,0,stream>>>(W2_ARGS);
     #undef W2_ARGS
 }
 

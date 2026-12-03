@@ -18,6 +18,7 @@ struct DualGpuComm {
 
     int devices[2] = {0, 1};
     bool p2p_enabled = false;
+    int ar_blocks = 24;
     size_t max_bytes = 0;
 
     // For each rank r in {0, 1}:

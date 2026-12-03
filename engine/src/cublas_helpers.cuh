@@ -120,7 +120,8 @@ struct CublasCtx {
         const __nv_bfloat16* A,
         const __nv_bfloat16* B,
         void* C,
-        float beta) const {
+        float beta,
+        bool allow_tune = true) const {
 
         GemmCacheKey key{M, N, K, lda_rm, ldb_rm, ldc_rm, f32_out};
         auto it = plan_cache.find(key);
@@ -175,8 +176,8 @@ struct CublasCtx {
         plan.algo = results[0].algo;
         plan.valid = true;
 
-        // Autotune candidate algos + explicit split-K variants on first eager call when beta == 0
-        const bool hot_m = (M == 176 || M == 128 || M == 64 || M == 56 || M == 48 || M == 32 || M == 24 || M == 16 || M == 8);
+        // Autotune hot A=8 decode/tree M shapes (including K=5 M=40) + explicit split-K variants
+        const bool hot_m = allow_tune && (M == 176 || M == 128 || M == 64 || M == 56 || M == 48 || M == 40 || M == 32 || M == 24 || M == 16 || M == 8);
         if (cap == cudaStreamCaptureStatusNone && beta == 0.0f && hot_m) {
             std::vector<cublasLtMatmulAlgo_t> candidates;
             candidates.reserve(returned + 12);
@@ -215,13 +216,13 @@ struct CublasCtx {
             float best_ms = 1e30f;
             const float one = 1.0f, zero = 0.0f;
             for (const auto& cand : candidates) {
-                // 1 warmup + 4 timed calls
+                // 1 warmup + 8 timed calls
                 cublasStatus_t st = cublasLtMatmul(
                     lt_handle, plan.op_desc, &one, B, plan.a_desc, A, plan.b_desc,
                     &zero, C, plan.c_desc, C, plan.c_desc, &cand, workspace, workspace_size, stream);
                 if (st != CUBLAS_STATUS_SUCCESS) continue;
                 CUDA_CHECK(cudaEventRecord(ev0, stream));
-                for (int r = 0; r < 4; ++r) {
+                for (int r = 0; r < 8; ++r) {
                     st = cublasLtMatmul(
                         lt_handle, plan.op_desc, &one, B, plan.a_desc, A, plan.b_desc,
                         &zero, C, plan.c_desc, C, plan.c_desc, &cand, workspace, workspace_size, stream);
@@ -248,8 +249,8 @@ struct CublasCtx {
                       const __nv_bfloat16* A, int lda_rm,
                       const __nv_bfloat16* B, int ldb_rm,
                       __nv_bfloat16* C, int ldc_rm,
-                      float alpha = 1.0f, float beta = 0.0f) const {
-        const CachedLtPlan* plan = get_or_tune_plan(M, N, K, lda_rm, ldb_rm, ldc_rm, false, A, B, C, beta);
+                      float alpha = 1.0f, float beta = 0.0f, bool allow_tune = true) const {
+        const CachedLtPlan* plan = get_or_tune_plan(M, N, K, lda_rm, ldb_rm, ldc_rm, false, A, B, C, beta, allow_tune);
         if (plan) {
             CUBLAS_CHECK(cublasLtMatmul(
                 lt_handle, plan->op_desc, &alpha,

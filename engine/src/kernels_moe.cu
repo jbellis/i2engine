@@ -1,6 +1,7 @@
 #include "kernels_moe.cuh"
 #include "fp4_fp8_ptx.cuh"
 #include <cstdint>
+#include <type_traits>
 #ifndef MOE_DECODE_BM
 #define MOE_DECODE_BM 32
 #endif
@@ -100,10 +101,10 @@ __global__ void route_pack_fused(const int* ids,const float* weights,int p,int r
     }
 }
 
-template<bool FP4, int NT, int K>
+template<bool FP4, int NT, int K, bool BF=false>
 __device__ __forceinline__ void tile_dot(const uint8_t* weights, const uint8_t* scales,
         float g_scale, int e, int mt, int chunk, int lane,
-        const __half* tile, float (&acc)[NT][4]) {
+        const std::conditional_t<BF, __nv_bfloat16, __half>* tile, float (&acc)[NT][4]) {
     int gid=lane/4, tg=lane%4;
     constexpr int CK=FP4 ? 64 : 32;
     int64_t first=(int64_t(e)*144+mt)*(K/CK)+chunk/CK;
@@ -126,16 +127,21 @@ __device__ __forceinline__ void tile_dot(const uint8_t* weights, const uint8_t* 
         }
         uint32_t words[4]={pack.x,pack.y,pack.z,pack.w};
         float s0[4], s1[4];
+        __half2 s0_lo, s0_hi, s1_lo, s1_hi;
         if constexpr(FP4) {
             uint2 sp=scale4;
-            __half2 a,b;
-            fp8x4_e4m3_to_half2x2(sp.x,a,b);
-            float2 x=__half22float2(a), y=__half22float2(b);
-            float g=g_scale;
-            s0[0]=x.x*g; s0[1]=x.y*g; s0[2]=y.x*g; s0[3]=y.y*g;
-            fp8x4_e4m3_to_half2x2(sp.y,a,b);
-            x=__half22float2(a); y=__half22float2(b);
-            s1[0]=x.x*g; s1[1]=x.y*g; s1[2]=y.x*g; s1[3]=y.y*g;
+            if constexpr(BF) {
+                fp8x4_e4m3_to_half2x2(sp.x,s0_lo,s0_hi);
+                fp8x4_e4m3_to_half2x2(sp.y,s1_lo,s1_hi);
+            } else {
+                __half2 a,b;
+                fp8x4_e4m3_to_half2x2(sp.x,a,b);
+                float2 x=__half22float2(a), y=__half22float2(b);
+                s0[0]=x.x*g_scale; s0[1]=x.y*g_scale; s0[2]=y.x*g_scale; s0[3]=y.y*g_scale;
+                fp8x4_e4m3_to_half2x2(sp.y,a,b);
+                x=__half22float2(a); y=__half22float2(b);
+                s1[0]=x.x*g_scale; s1[1]=x.y*g_scale; s1[2]=y.x*g_scale; s1[3]=y.y*g_scale;
+            }
         } else {
             uint16_t sp=scale8;
             s0[0]=ue8m0_to_f32(sp & 255); s1[0]=ue8m0_to_f32(sp >> 8);
@@ -149,20 +155,28 @@ __device__ __forceinline__ void tile_dot(const uint8_t* weights, const uint8_t* 
                 fp8x4_e4m3_to_half2x2(words[kg*2],h0,h1);
                 fp8x4_e4m3_to_half2x2(words[kg*2+1],h2,h3);
             }
-            uint32_t a0=reinterpret_cast<const uint32_t&>(h0), a1=reinterpret_cast<const uint32_t&>(h1);
-            uint32_t a2=reinterpret_cast<const uint32_t&>(h2), a3=reinterpret_cast<const uint32_t&>(h3);
+            if constexpr(BF && FP4) {
+                __half2 sc0=(kg & 1) ? __high2half2(kg < 2 ? s0_lo : s0_hi) : __low2half2(kg < 2 ? s0_lo : s0_hi);
+                __half2 sc1=(kg & 1) ? __high2half2(kg < 2 ? s1_lo : s1_hi) : __low2half2(kg < 2 ? s1_lo : s1_hi);
+                h0=__hmul2(h0,sc0); h2=__hmul2(h2,sc0); h1=__hmul2(h1,sc1); h3=__hmul2(h3,sc1);
+            }
+            uint32_t a0=BF ? half2_to_bf16x2_u32(h0) : reinterpret_cast<const uint32_t&>(h0), a1=BF ? half2_to_bf16x2_u32(h1) : reinterpret_cast<const uint32_t&>(h1);
+            uint32_t a2=BF ? half2_to_bf16x2_u32(h2) : reinterpret_cast<const uint32_t&>(h2), a3=BF ? half2_to_bf16x2_u32(h3) : reinterpret_cast<const uint32_t&>(h3);
             #pragma unroll
             for(int n=0;n<NT;n++) {
                 int off=(gid+n*8)*136+c*CK+kg*16+tg*2;
                 uint32_t b0=*reinterpret_cast<const uint32_t*>(tile+off);
                 uint32_t b1=*reinterpret_cast<const uint32_t*>(tile+off+8);
-                if constexpr(FP4) {
+                if constexpr(BF && FP4) {
+                    mma_bf16_m16n8k16(acc[n][0],acc[n][1],acc[n][2],acc[n][3],a0,a1,a2,a3,b0,b1,acc[n][0],acc[n][1],acc[n][2],acc[n][3]);
+                } else if constexpr(FP4) {
                     float d0,d1,d2,d3;
                     mma_f16_m16n8k16(d0,d1,d2,d3,a0,a1,a2,a3,b0,b1,0,0,0,0);
                     acc[n][0]+=d0*s0[kg]; acc[n][1]+=d1*s0[kg];
                     acc[n][2]+=d2*s1[kg]; acc[n][3]+=d3*s1[kg];
                 } else {
-                    mma_f16_m16n8k16(d[n][0],d[n][1],d[n][2],d[n][3],a0,a1,a2,a3,b0,b1,d[n][0],d[n][1],d[n][2],d[n][3]);
+                    if constexpr(BF) mma_bf16_m16n8k16(d[n][0],d[n][1],d[n][2],d[n][3],a0,a1,a2,a3,b0,b1,d[n][0],d[n][1],d[n][2],d[n][3]);
+                    else mma_f16_m16n8k16(d[n][0],d[n][1],d[n][2],d[n][3],a0,a1,a2,a3,b0,b1,d[n][0],d[n][1],d[n][2],d[n][3]);
                 }
             }
         }
@@ -176,15 +190,15 @@ __device__ __forceinline__ void tile_dot(const uint8_t* weights, const uint8_t* 
     }
 }
 
-template<bool FIRST, int NT>
-__device__ __forceinline__ void load_tile_async(const __half* x, MoeWorkspace ws,
-        int base, int mb, int chunk, __half* tile, const int* tid) {
+template<bool FIRST, int NT, bool BF>
+__device__ __forceinline__ void load_tile_async(const std::conditional_t<BF, __nv_bfloat16, __half>* x, MoeWorkspace ws,
+        int base, int mb, int chunk, std::conditional_t<BF, __nv_bfloat16, __half>* tile, const int* tid) {
     for(int q=threadIdx.x;q<NT*128;q+=blockDim.x) {
         int t=q/16, k=(q%16)*8;
-        const __half* src;
+        const std::conditional_t<BF, __nv_bfloat16, __half>* src;
         // Keep the pointer valid even for zero-filled rows.
         if constexpr(FIRST) src=x+int64_t(t<mb ? tid[t] : 0)*H+chunk+k;
-        else src=ws.activated+int64_t(base+(t<mb ? t : 0))*I+chunk+k;
+        else src=reinterpret_cast<const std::conditional_t<BF, __nv_bfloat16, __half>*>(ws.activated)+int64_t(base+(t<mb ? t : 0))*I+chunk+k;
         unsigned dst=static_cast<unsigned>(__cvta_generic_to_shared(tile+t*136+k));
         int bytes=t<mb ? 16 : 0;
         asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;" :: "r"(dst), "l"(src), "r"(bytes) : "memory");
@@ -192,24 +206,28 @@ __device__ __forceinline__ void load_tile_async(const __half* x, MoeWorkspace ws
     asm volatile("cp.async.commit_group;" ::: "memory");
 }
 
-template<bool FP4, bool FIRST, int NT, bool DET=false>
-__device__ __forceinline__ void run_tile(const __half* x, MoeWeights w, MoeWorkspace ws,
-        int e, int mt, int base, int mb, __half* tile, const int* tid, const float* rw, const int* slots=nullptr) {
+template<bool FP4, bool FIRST, int NT, bool DET=false, bool BF=false>
+__device__ __forceinline__ void run_tile(const std::conditional_t<BF, __nv_bfloat16, __half>* x, MoeWeights w, MoeWorkspace ws,
+        int e, int mt, int base, int mb, std::conditional_t<BF, __nv_bfloat16, __half>* tile, const int* tid, const float* rw, const int* slots=nullptr) {
     constexpr int K=FIRST ? H : I;
     int lane=threadIdx.x%32, gid=lane/4, tg=lane%4;
     float acc[NT][4]={};
     float g_scale=FP4 ? (FIRST ? w.g13[e] : w.g2[e]) : 1.0f;
     constexpr int STAGE=NT*8*136;
-    load_tile_async<FIRST,NT>(x,ws,base,mb,0,tile,tid);
+    load_tile_async<FIRST,NT,BF>(x,ws,base,mb,0,tile,tid);
     asm volatile("cp.async.wait_group 0;" ::: "memory");
     __syncthreads();
     for(int chunk=0;chunk<K;chunk+=128) {
         int stage=(chunk/128)&1;
-        if(chunk+128<K) load_tile_async<FIRST,NT>(x,ws,base,mb,chunk+128,tile+(1-stage)*STAGE,tid);
-        tile_dot<FP4,NT,K>(FIRST ? w.w13 : w.w2,FIRST ? w.s13 : w.s2,
+        if(chunk+128<K) load_tile_async<FIRST,NT,BF>(x,ws,base,mb,chunk+128,tile+(1-stage)*STAGE,tid);
+        tile_dot<FP4,NT,K,BF>(FIRST ? w.w13 : w.w2,FIRST ? w.s13 : w.s2,
                           g_scale,e,mt,chunk,lane,tile+stage*STAGE,acc);
         asm volatile("cp.async.wait_group 0;" ::: "memory");
         __syncthreads();
+    }
+    if constexpr(BF && FP4) {
+        #pragma unroll
+        for(int n=0;n<NT;n++) for(int j=0;j<4;j++) acc[n][j]*=g_scale;
     }
     #pragma unroll
     for(int n=0;n<NT;n++) {
@@ -221,7 +239,8 @@ __device__ __forceinline__ void run_tile(const __half* x, MoeWeights w, MoeWorks
                 if constexpr(FIRST) {
                     float g=acc[n][j], u=acc[n][j+2];
                     float v=(4.0f*tanhf(g*0.25f)/(1.0f+expf(-g)))*(25.0f*tanhf(u*0.04f))*rw[t];
-                    ws.activated[int64_t(base+t)*I+mt*8+gid]=__float2half_rn(fminf(65504.0f,fmaxf(-65504.0f,v)));
+                    if constexpr(BF) reinterpret_cast<__nv_bfloat16*>(ws.activated)[int64_t(base+t)*I+mt*8+gid]=__float2bfloat16_rn(v);
+                    else ws.activated[int64_t(base+t)*I+mt*8+gid]=__float2half_rn(fminf(65504.0f,fmaxf(-65504.0f,v)));
                 } else {
                     int row=mt*16+gid;
                     if constexpr(DET) {
@@ -237,9 +256,9 @@ __device__ __forceinline__ void run_tile(const __half* x, MoeWeights w, MoeWorks
     }
 }
 
-template<bool FP4, bool FIRST, bool DET=false>
-__global__ void grouped(const __half* x,MoeWeights w,MoeWorkspace ws) {
-    __shared__ __align__(16) __half tile[2*MOE_DECODE_BM*136];
+template<bool FP4, bool FIRST, bool DET=false, bool BF=false>
+__global__ void grouped(const std::conditional_t<BF, __nv_bfloat16, __half>* x,MoeWeights w,MoeWorkspace ws) {
+    __shared__ __align__(16) std::conditional_t<BF, __nv_bfloat16, __half> tile[2*MOE_DECODE_BM*136];
     __shared__ int tid[MOE_DECODE_BM], slots[MOE_DECODE_BM];
     __shared__ float rw[MOE_DECODE_BM];
     if(blockIdx.y>=*ws.num_active) return;
@@ -251,17 +270,17 @@ __global__ void grouped(const __half* x,MoeWeights w,MoeWorkspace ws) {
         if(threadIdx.x<mb) { tid[threadIdx.x]=ws.sorted_token_ids[base+threadIdx.x]; rw[threadIdx.x]=ws.sorted_weights[base+threadIdx.x]; if constexpr(DET) slots[threadIdx.x]=ws.sorted_slot_ids[base+threadIdx.x]; }
         __syncthreads();
         if constexpr(MOE_DECODE_BM == 32) {
-            if(mb>16) { run_tile<FP4,FIRST,4,DET>(x,w,ws,e,mt,base,mb,tile,tid,rw,slots); }
-            else if(mb>8) { run_tile<FP4,FIRST,2,DET>(x,w,ws,e,mt,base,mb,tile,tid,rw,slots); }
-            else { run_tile<FP4,FIRST,1,DET>(x,w,ws,e,mt,base,mb,tile,tid,rw,slots); }
-        } else if(mb>8) run_tile<FP4,FIRST,2,DET>(x,w,ws,e,mt,base,mb,tile,tid,rw,slots);
-        else run_tile<FP4,FIRST,1,DET>(x,w,ws,e,mt,base,mb,tile,tid,rw,slots);
+            if(mb>16) { run_tile<FP4,FIRST,4,DET,BF>(x,w,ws,e,mt,base,mb,tile,tid,rw,slots); }
+            else if(mb>8) { run_tile<FP4,FIRST,2,DET,BF>(x,w,ws,e,mt,base,mb,tile,tid,rw,slots); }
+            else { run_tile<FP4,FIRST,1,DET,BF>(x,w,ws,e,mt,base,mb,tile,tid,rw,slots); }
+        } else if(mb>8) run_tile<FP4,FIRST,2,DET,BF>(x,w,ws,e,mt,base,mb,tile,tid,rw,slots);
+        else run_tile<FP4,FIRST,1,DET,BF>(x,w,ws,e,mt,base,mb,tile,tid,rw,slots);
         __syncthreads();
     }
 }
-template<bool FP4, bool FIRST, bool DET=false>
-__global__ void grouped_prefill(const __half* x,MoeWeights w,MoeWorkspace ws) {
-    __shared__ __align__(16) __half tile[2*32*136];
+template<bool FP4, bool FIRST, bool DET=false, bool BF=false>
+__global__ void grouped_prefill(const std::conditional_t<BF, __nv_bfloat16, __half>* x,MoeWeights w,MoeWorkspace ws) {
+    __shared__ __align__(16) std::conditional_t<BF, __nv_bfloat16, __half> tile[2*32*136];
     __shared__ int tid[32], slots[32];
     __shared__ float rw[32];
     if(blockIdx.y>=*ws.num_tiles) return;
@@ -269,9 +288,9 @@ __global__ void grouped_prefill(const __half* x,MoeWeights w,MoeWorkspace ws) {
     int mt=blockIdx.x*MOE_WARPS+threadIdx.x/32;
     if(threadIdx.x<mb) { tid[threadIdx.x]=ws.sorted_token_ids[base+threadIdx.x]; rw[threadIdx.x]=ws.sorted_weights[base+threadIdx.x]; if constexpr(DET) slots[threadIdx.x]=ws.sorted_slot_ids[base+threadIdx.x]; }
     __syncthreads();
-    if(mb>16) run_tile<FP4,FIRST,4,DET>(x,w,ws,e,mt,base,mb,tile,tid,rw,slots);
-    else if(mb>8) run_tile<FP4,FIRST,2,DET>(x,w,ws,e,mt,base,mb,tile,tid,rw,slots);
-    else run_tile<FP4,FIRST,1,DET>(x,w,ws,e,mt,base,mb,tile,tid,rw,slots);
+    if(mb>16) run_tile<FP4,FIRST,4,DET,BF>(x,w,ws,e,mt,base,mb,tile,tid,rw,slots);
+    else if(mb>8) run_tile<FP4,FIRST,2,DET,BF>(x,w,ws,e,mt,base,mb,tile,tid,rw,slots);
+    else run_tile<FP4,FIRST,1,DET,BF>(x,w,ws,e,mt,base,mb,tile,tid,rw,slots);
 }
 __global__ void cast_input(const __nv_bfloat16* x, __half* out, int n) {
     int i=(blockIdx.x*blockDim.x+threadIdx.x)*8;
@@ -296,7 +315,7 @@ __global__ void cast_out(float* a,__nv_bfloat16* out,int64_t n) {
 }
 
 }
-void launch_moe(const __nv_bfloat16* x,const int* ids,const float* rw,__nv_bfloat16* out,int t,int rank,int tp,int ne,const MoeWeights& w,const MoeWorkspace& ws,cudaStream_t stream,bool skip_cast_out,bool det_w2) {
+void launch_moe(const __nv_bfloat16* x,const int* ids,const float* rw,__nv_bfloat16* out,int t,int rank,int tp,int ne,const MoeWeights& w,const MoeWorkspace& ws,cudaStream_t stream,bool skip_cast_out,bool det_w2,bool moe_bf16) {
     if(t<=0 || ne<=0) return;
     int p=t*8;
     if(p<=1024 && ne<=128) route_pack_fused<<<1,256,0,stream>>>(ids,rw,p,rank,tp,ne,ws);
@@ -307,8 +326,18 @@ void launch_moe(const __nv_bfloat16* x,const int* ids,const float* rw,__nv_bfloa
         chunk_scatter<<<chunks,256,8*ne*sizeof(int),stream>>>(ids,rw,p,rank,tp,ne,ws);
         if(det_w2) route_masks<<<(t+255)/256,256,0,stream>>>(ids,ws.local_route_mask,t,rank,tp,ne);
     }
-    cast_input<<<(size_t(t)*H/8+255)/256,256,0,stream>>>(x,ws.x_fp16,t*H);
-    if(t>128 && w.nvfp4) {
+    if(!moe_bf16) cast_input<<<(size_t(t)*H/8+255)/256,256,0,stream>>>(x,ws.x_fp16,t*H);
+    if(t>128 && moe_bf16) {
+        if(w.nvfp4) {
+            grouped_prefill<true,true,false,true><<<dim3(144/MOE_WARPS,(p+31)/32+ne),32*MOE_WARPS,0,stream>>>(x,w,ws);
+            if(det_w2) grouped_prefill<true,false,true,true><<<dim3(144/MOE_WARPS,(p+31)/32+ne),32*MOE_WARPS,0,stream>>>(x,w,ws);
+            else grouped_prefill<true,false,false,true><<<dim3(144/MOE_WARPS,(p+31)/32+ne),32*MOE_WARPS,0,stream>>>(x,w,ws);
+        } else {
+            grouped_prefill<false,true,false,true><<<dim3(144/MOE_WARPS,(p+31)/32+ne),32*MOE_WARPS,0,stream>>>(x,w,ws);
+            if(det_w2) grouped_prefill<false,false,true,true><<<dim3(144/MOE_WARPS,(p+31)/32+ne),32*MOE_WARPS,0,stream>>>(x,w,ws);
+            else grouped_prefill<false,false,false,true><<<dim3(144/MOE_WARPS,(p+31)/32+ne),32*MOE_WARPS,0,stream>>>(x,w,ws);
+        }
+    } else if(t>128 && w.nvfp4) {
         grouped_prefill<true,true><<<dim3(144/MOE_WARPS,(p+31)/32+ne),32*MOE_WARPS,0,stream>>>(ws.x_fp16,w,ws);
         if(det_w2) grouped_prefill<true,false,true><<<dim3(144/MOE_WARPS,(p+31)/32+ne),32*MOE_WARPS,0,stream>>>(ws.x_fp16,w,ws);
         else grouped_prefill<true,false><<<dim3(144/MOE_WARPS,(p+31)/32+ne),32*MOE_WARPS,0,stream>>>(ws.x_fp16,w,ws);
@@ -316,6 +345,17 @@ void launch_moe(const __nv_bfloat16* x,const int* ids,const float* rw,__nv_bfloa
         grouped_prefill<false,true><<<dim3(144/MOE_WARPS,(p+31)/32+ne),32*MOE_WARPS,0,stream>>>(ws.x_fp16,w,ws);
         if(det_w2) grouped_prefill<false,false,true><<<dim3(144/MOE_WARPS,(p+31)/32+ne),32*MOE_WARPS,0,stream>>>(ws.x_fp16,w,ws);
         else grouped_prefill<false,false><<<dim3(144/MOE_WARPS,(p+31)/32+ne),32*MOE_WARPS,0,stream>>>(ws.x_fp16,w,ws);
+    } else if(moe_bf16) {
+        const __nv_bfloat16* bx=x;
+        if(w.nvfp4) {
+            grouped<true,true,false,true><<<dim3(144/MOE_WARPS,ne),32*MOE_WARPS,0,stream>>>(bx,w,ws);
+            if(det_w2 && ne<=128) grouped<true,false,true,true><<<dim3(144/MOE_WARPS,ne),32*MOE_WARPS,0,stream>>>(bx,w,ws);
+            else grouped<true,false,false,true><<<dim3(144/MOE_WARPS,ne),32*MOE_WARPS,0,stream>>>(bx,w,ws);
+        } else {
+            grouped<false,true,false,true><<<dim3(144/MOE_WARPS,ne),32*MOE_WARPS,0,stream>>>(bx,w,ws);
+            if(det_w2 && ne<=128) grouped<false,false,true,true><<<dim3(144/MOE_WARPS,ne),32*MOE_WARPS,0,stream>>>(bx,w,ws);
+            else grouped<false,false,false,true><<<dim3(144/MOE_WARPS,ne),32*MOE_WARPS,0,stream>>>(bx,w,ws);
+        }
     } else if(w.nvfp4) {
         grouped<true,true><<<dim3(144/MOE_WARPS,ne),32*MOE_WARPS,0,stream>>>(ws.x_fp16,w,ws);
         if(det_w2 && ne<=128) grouped<true,false,true><<<dim3(144/MOE_WARPS,ne),32*MOE_WARPS,0,stream>>>(ws.x_fp16,w,ws);

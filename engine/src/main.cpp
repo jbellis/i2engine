@@ -57,7 +57,7 @@ int main(int argc, char** argv) {
     int het_split = 7, pair2_tree_size = 0;
     int max_tokens = 512;
     int top_l = 64;
-    int tree_size = 8;
+    int tree_size = 6;
     int tail_tree_size = 16;
     float tree_tau = 1.0f;
     float tree_urgency = -1.0f;
@@ -66,10 +66,15 @@ int main(int argc, char** argv) {
     int num_prompts = 8;
     bool use_dspark = true;
     bool det_w2 = true;
+    bool moe_bf16 = true;
+    bool sconv_vec4 = true;
+    int short_splits = 0, tail_max_a = 0, ar_blocks = 24;
     bool precomp_bank = true;
     bool fuse_wo_sconv = false;
     bool also_long0_check = false;
     bool profile = false;
+    std::string dp_prefill = "auto";
+    bool want_dp_prefill = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -98,7 +103,13 @@ int main(int argc, char** argv) {
         else if (a == "--num-prompts") num_prompts = std::stoi(next());
         else if (a == "--fuse-wo-sconv") { auto v=next(); if(v!="0" && v!="1") throw std::runtime_error("--fuse-wo-sconv expects 0 or 1"); fuse_wo_sconv=(v=="1"); }
         else if (a == "--precomp-bank") { auto v=next(); if(v!="0" && v!="1") throw std::runtime_error("--precomp-bank expects 0 or 1"); precomp_bank=(v=="1"); }
+        else if (a == "--ar-blocks") ar_blocks = std::stoi(next());
+        else if (a == "--short-splits") short_splits = std::stoi(next());
+        else if (a == "--tail-max-a") tail_max_a = std::stoi(next());
+        else if (a == "--sconv-vec4") { auto v=next(); if(v!="0" && v!="1") throw std::runtime_error("--sconv-vec4 expects 0 or 1"); sconv_vec4=(v=="1"); }
+        else if (a == "--moe-bf16") { auto v=next(); if(v!="0" && v!="1") throw std::runtime_error("--moe-bf16 expects 0 or 1"); moe_bf16=(v=="1"); }
         else if (a == "--det-w2") { auto v=next(); if(v!="0" && v!="1") throw std::runtime_error("--det-w2 expects 0 or 1"); det_w2=(v=="1"); }
+        else if (a == "--dp-prefill") { dp_prefill=next(); if(dp_prefill!="auto" && dp_prefill!="0" && dp_prefill!="1") throw std::runtime_error("--dp-prefill expects auto, 0 or 1"); }
         else if (a == "--dspark") use_dspark = (std::stoi(next()) != 0);
         else if (a == "--dump-out") dump_out = next();
         else if (a == "--also-long0") also_long0_check = true;
@@ -109,6 +120,8 @@ int main(int argc, char** argv) {
         }
     }
 
+    if ((ar_blocks != 16 && ar_blocks != 24 && ar_blocks != 32) || (short_splits != 0 && short_splits != 3 && short_splits != 4) || tail_max_a < 0) { std::cerr << "Invalid short splits or tail threshold\n"; return 2; }
+    if (dp_prefill == "1" && mode != "tp2") throw std::runtime_error("--dp-prefill requires --mode tp2");
     if ((tree_size != 1 && (tree_size < 2 || tree_size > 16)) || tail_tree_size < 2 || tail_tree_size > 16 || !std::isfinite(tree_tau) || tree_tau <= 0 || !std::isfinite(tree_urgency) || (tree_urgency < 0 && tree_urgency != -1)) { std::cerr << "Invalid tree size or temperature\n"; return 2; }
 
     if (top_l != 0 && top_l != 64 && top_l != 128 && top_l != 256) { std::cerr << "Invalid top-l (expected 0, 64, 128, or 256)\n"; return 2; }
@@ -128,12 +141,19 @@ int main(int argc, char** argv) {
 
     int max_seq_len = (suite_name == "long" || also_long0_check) ? 6144 : 2048;
     int max_tok = (suite_name == "long" || also_long0_check) ? 4608 : 2048;
+    int total_prompt_tokens = 0;
+    for (const auto& prompt : active_prompts) total_prompt_tokens += static_cast<int>(prompt.token_ids.size());
     int max_b = (mode == "dp2") ? std::max(1, num_prompts / 2) : num_prompts;
 
     double t_load0 = i2m::now_ms();
     i2m::DualGpuComm comm, comm23;
-    i2m::Inkling2Worker w0, w1, w2, w3;
+    comm.ar_blocks = comm23.ar_blocks = ar_blocks;
+    i2m::Inkling2Worker w0, w1, w2, w3, dp0, dp1;
     w0.markov_top_l = w1.markov_top_l = w2.markov_top_l = w3.markov_top_l = top_l;
+    w0.short_splits = w1.short_splits = w2.short_splits = w3.short_splits = short_splits;
+    w0.tail_max_a = w1.tail_max_a = w2.tail_max_a = w3.tail_max_a = tail_max_a;
+    w0.sconv_vec4 = w1.sconv_vec4 = w2.sconv_vec4 = w3.sconv_vec4 = sconv_vec4;
+    w0.moe_bf16 = w1.moe_bf16 = w2.moe_bf16 = w3.moe_bf16 = moe_bf16;
     w0.det_w2 = w1.det_w2 = w2.det_w2 = w3.det_w2 = det_w2;
     w0.precomp_bank = w1.precomp_bank = w2.precomp_bank = w3.precomp_bank = precomp_bank;
     w0.fuse_wo_sconv = w1.fuse_wo_sconv = w2.fuse_wo_sconv = w3.fuse_wo_sconv = fuse_wo_sconv;
@@ -151,6 +171,33 @@ int main(int argc, char** argv) {
         std::thread t1([&]() { w1.init(model_dir, dev1, 2, 1, &comm, max_b, max_seq_len, max_tok); });
         w0.init(model_dir, dev0, 2, 0, &comm, max_b, max_seq_len, max_tok);
         t1.join();
+        bool enough_memory = true;
+        if (dp_prefill != "0" && (dp_prefill == "1" || (active_prompts.size() >= 2 && total_prompt_tokens > max_tok))) {
+            for (int dev : {dev0, dev1}) {
+                size_t free_bytes = 0, total_bytes = 0;
+                CUDA_CHECK(cudaSetDevice(dev));
+                CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+                enough_memory &= free_bytes >= 28ull * 1000 * 1000 * 1000;
+            }
+            if (dp_prefill == "1" && (!comm.p2p_enabled || !enough_memory))
+                throw std::runtime_error("--dp-prefill requires bidirectional P2P and 28 GB free per GPU");
+            want_dp_prefill = comm.p2p_enabled && enough_memory;
+        }
+        if (dp_prefill == "auto" && !want_dp_prefill)
+            std::fprintf(stderr, "DP prefill auto: using TP2 prefill\n");
+        if (want_dp_prefill) {
+            dp0.markov_top_l = dp1.markov_top_l = top_l;
+            dp0.moe_bf16 = dp1.moe_bf16 = moe_bf16;
+            dp0.sconv_vec4 = dp1.sconv_vec4 = sconv_vec4;
+            dp0.short_splits = dp1.short_splits = short_splits;
+            dp0.tail_max_a = dp1.tail_max_a = tail_max_a;
+            dp0.det_w2 = dp1.det_w2 = det_w2;
+            dp0.precomp_bank = dp1.precomp_bank = precomp_bank;
+            dp0.fuse_wo_sconv = dp1.fuse_wo_sconv = fuse_wo_sconv;
+            std::thread tdp([&]() { dp1.init(model_dir, dev1, 1, 0, nullptr, 1, max_seq_len, max_tok); });
+            dp0.init(model_dir, dev0, 1, 0, nullptr, 1, max_seq_len, max_tok);
+            tdp.join();
+        }
     } else if (mode == "het4") {
         const int b2 = static_cast<int>(active_prompts.size()) - het_split;
         const int tok2 = suite_name == "long" ? 4608 : 2048;
@@ -175,7 +222,7 @@ int main(int argc, char** argv) {
         if (mode == "single") return w0.generate_batch(ps, ntok, use_dspark, tree_size, tail_tree_size, tree_tau, tree_urgency);
         if (mode == "dp2") return i2m::generate_batch_dp2(w0, w1, ps, ntok, use_dspark, tree_size, tail_tree_size, tree_tau, tree_urgency);
         if (mode == "het4") return i2m::generate_batch_het4(w0, w1, w2, w3, ps, het_split, ntok, use_dspark, tree_size, pair2_tree_size, tail_tree_size, tree_tau, tree_urgency);
-        return i2m::generate_batch_tp2(w0, w1, ps, ntok, use_dspark, tree_size, tail_tree_size, tree_tau, tree_urgency);
+        return i2m::generate_batch_tp2(w0, w1, ps, ntok, use_dspark, tree_size, tail_tree_size, tree_tau, tree_urgency, want_dp_prefill ? &dp0 : nullptr, want_dp_prefill ? &dp1 : nullptr);
     };
 
     for (int w = 0; w < warmup; ++w) {
