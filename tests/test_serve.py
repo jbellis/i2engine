@@ -257,6 +257,24 @@ def test_hardware_replica_plans():
     constrained = plan_replicas(rig, 24)
     assert all(a['cpu_kv_gb'] < b['cpu_kv_gb'] and a['cpu_tail_slots'] < b['cpu_tail_slots'] for a, b in zip(constrained, specs))
     assert sum(s['cpu_kv_gb'] + s['cpu_tail_slots'] * 0.10 for s in constrained) <= 18.5
+    # Unsupported architectures (< sm_80) are excluded from automatic placement.
+    with_v100 = plan_replicas([gpu(0, 48, 8.9), gpu(1, 32, 7.0)], 64)
+    assert [(s['devices'], s['tp']) for s in with_v100] == [('0', 1)]
+    assert plan_replicas([gpu(0, 32, 7.0)], 64) == []
+    # CUDA_VISIBLE_DEVICES remaps physical indices/UUIDs to CUDA ordinals 0..k-1.
+    from i2engine.serve import _map_visible_gpus
+    tagged = [
+        GpuInfo(0, 20 * 1024, 8.9, 9001, 'ada', 'GPU-aaaa'),
+        GpuInfo(1, 48 * 1024, 12.0, 14001, 'b0', 'GPU-bbbb'),
+        GpuInfo(2, 16 * 1024, 8.6, 7001, 'amp', 'GPU-cccc'),
+        GpuInfo(3, 48 * 1024, 12.0, 14001, 'b1', 'GPU-dddd'),
+    ]
+    vis = _map_visible_gpus(tagged, '3,1')
+    assert [(g.index, g.uuid) for g in vis] == [(0, 'GPU-dddd'), (1, 'GPU-bbbb')]
+    assert [s['devices'] for s in plan_replicas(vis, 80)] == ['0', '1']
+    assert [(g.index, g.uuid) for g in _map_visible_gpus(tagged, 'GPU-bbbb')] == [(0, 'GPU-bbbb')]
+    assert _map_visible_gpus(tagged, '') == [] and _map_visible_gpus(tagged, 'none') == []
+    assert len(_map_visible_gpus(tagged, 'all')) == 4
 
 
 def test_adaptive_busy_time_weights(monkeypatch):
@@ -307,3 +325,35 @@ def test_adaptive_busy_time_weights(monkeypatch):
         endpoint.in_flight_prefill_tokens -= work
         endpoint.in_flight_prefill_reqs -= 1
     assert choices.count('a') > choices.count('b')
+
+
+def test_disconnect_during_prompt_encode_returns_503():
+    from aiohttp.test_utils import TestClient, TestServer
+    from i2engine.serve import ReplicaEndpoint, ReplicaRouter, create_app
+
+    class _Client:
+        def __init__(self):
+            self.connected = True
+            self.ready = {'model': 'test', 'max_context': 4096, 'max_batch': 8}
+
+        async def close(self):
+            pass
+
+    class _Formatter:
+        def __init__(self, client):
+            self.client = client
+            self.tokenizer = None
+
+        def encode_prompt(self, messages, tools=None, effort=None):
+            self.client.connected = False
+            return [1, 2, 3, 4]
+
+    async def run():
+        client = _Client()
+        router = ReplicaRouter([ReplicaEndpoint('r0', client)])
+        app = create_app(formatter=_Formatter(client), router=router)
+        async with TestClient(TestServer(app)) as http:
+            resp = await http.post('/v1/chat/completions', json={'messages': [{'role': 'user', 'content': 'hi'}]})
+            assert resp.status == 503
+
+    asyncio.run(run())

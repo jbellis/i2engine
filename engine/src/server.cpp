@@ -233,7 +233,7 @@ struct HostBlockPool {
                     if (!p) {
                         --allocated[prewarm_size];
                         // Retry only after the pool changes, avoiding a busy loop on allocation failure.
-                        prewarm_cv.wait(lock);
+                        if (!prewarm_stop) prewarm_cv.wait(lock);
                         break;
                     }
                     try {
@@ -373,7 +373,7 @@ int run_server(const ServerConfig& config) {
         std::vector<Req> active;
         uint64_t generated=0, steps=0, preemptions=0; int64_t accepted_total=0;
         double ema_prefill_work=0.0, ema_prefill_s=0.0, ema_decode_stream_toks=0.0, ema_decode_s=0.0;
-        int large_cold_skips = 0;
+        int large_cold_skips = 0, warm_skips = 0;
         bool shutdown=false;
         const int admit_watermark = std::max(64, (blocks * 92) / 100);
         auto projected_blocks = [&](const ActiveRequest& r) {
@@ -425,7 +425,7 @@ int run_server(const ServerConfig& config) {
             while (active.size()<static_cast<size_t>(config.max_batch) && (!preempted.empty() || !waiting.empty())) {
                 bool resume=!preempted.empty(); auto& q=resume?preempted:waiting;
                 size_t pick_idx = 0;
-                bool picked_warm = false, picked_head_cold = false;
+                bool picked_warm = false, picked_head_cold = false, warm_bypassed_cold = false;
                 if (!resume) {
                     auto fits = [&](const Req& cand) {
                         int cand_blocks = (static_cast<int>(cand->prompt_tokens.size()) + 256 + 31) / 32;
@@ -444,9 +444,12 @@ int run_server(const ServerConfig& config) {
                             if (first_cold_fit == q.size() && fits(q[i])) first_cold_fit = i;
                         }
                     }
-                    if (best_warm < q.size()) { pick_idx = best_warm; picked_warm = true; }
+                    const int max_warm_skips = std::max(24, config.max_batch * 2);
+                    if (first_cold >= q.size()) warm_skips = 0;
+                    bool allow_warm = best_warm < q.size() && (first_cold >= q.size() || best_warm < first_cold || warm_skips < max_warm_skips);
+                    if (allow_warm) { pick_idx = best_warm; picked_warm = true; warm_bypassed_cold = (first_cold < q.size() && best_warm > first_cold); }
                     else if (first_cold < q.size() && first_cold_fit == first_cold) { pick_idx = first_cold; picked_head_cold = true; }
-                    else if (first_cold_fit < q.size() && large_cold_skips < 4) pick_idx = first_cold_fit;
+                    else if (first_cold_fit < q.size() && large_cold_skips < 4 && warm_skips < max_warm_skips) pick_idx = first_cold_fit;
                     else break;
                 } else {
                     int cand_blocks = (q[0]->cur_pos + 256 + 31) / 32;
@@ -459,8 +462,9 @@ int run_server(const ServerConfig& config) {
                 auto a=resume ? kv.acquire_slot_for_prompt(lookup,initial) : kv.acquire_slot_for_prompt_hashed(lookup,r->prompt_hashes,initial);
                 if (!a.ok) { if (active.empty()) { ipc.send_error(r->id,"insufficient KV capacity"); q.erase(q.begin()+pick_idx); } break; }
                 q.erase(q.begin()+pick_idx);
-                if (!resume && !picked_warm) {
-                    if (picked_head_cold) large_cold_skips = 0;
+                if (!resume) {
+                    if (picked_head_cold) { large_cold_skips = 0; warm_skips = 0; }
+                    else if (picked_warm) { if (warm_bypassed_cold) ++warm_skips; }
                     else ++large_cold_skips;
                 }
                 r->slot=a.slot;

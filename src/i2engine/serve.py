@@ -130,7 +130,7 @@ class EngineSubprocessManager:
     async def start(self):
         # Inherit stderr so daemon diagnostics remain visible without pipe deadlocks.
         env = os.environ.copy()
-        env.setdefault('CUDA_DEVICE_ORDER', 'PCI_BUS_ID')
+        env['CUDA_DEVICE_ORDER'] = 'PCI_BUS_ID'
         self.process = await asyncio.create_subprocess_exec(*self.args, env=env)
         deadline = asyncio.get_running_loop().time() + self.timeout
         while asyncio.get_running_loop().time() < deadline:
@@ -489,7 +489,15 @@ def create_app(engine=None, formatter=None, *, engine_socket=None, model_dir=MOD
                 tokens = state.formatter.encode_prompt(messages, body.get('tools'), effort)
                 return tokens, block_hashes(tokens) if state.router else []
             prompt, hashes = await asyncio.to_thread(encode)
-            max_context = max(r.client.ready['max_context'] for r in state.router.connected) if state.router else client.ready['max_context']
+            if state.router:
+                connected = state.router.connected
+                if not connected:
+                    return _error('Engine disconnected', 503)
+                max_context = max(r.client.ready['max_context'] for r in connected)
+            else:
+                if not (client and client.connected):
+                    return _error('Engine disconnected', 503)
+                max_context = client.ready['max_context']
             if not prompt:
                 return _error('Rendered prompt is empty')
             if len(prompt) >= max_context:
@@ -657,6 +665,33 @@ class GpuInfo:
     compute_cap: float
     mem_clock_mhz: float = 0.0
     name: str = ''
+    uuid: str = ''
+
+
+def _map_visible_gpus(gpus, visible_env=None):
+    if visible_env is None:
+        return list(gpus)
+    spec = visible_env.strip()
+    if spec.lower() == 'all':
+        return list(gpus)
+    if not spec or spec.lower() in ('-1', 'none', 'void', 'nodevfiles'):
+        return []
+    by_index = {str(g.index): g for g in gpus}
+    mapped = []
+    seen = set()
+    for raw in spec.split(','):
+        token = raw.strip()
+        if not token:
+            break
+        match = by_index.get(token)
+        if match is None and token.startswith(('GPU-', 'MIG-')):
+            matches = [g for g in gpus if g.uuid and g.uuid.startswith(token)]
+            match = matches[0] if len(matches) == 1 else None
+        if match is None or match.index in seen:
+            break
+        seen.add(match.index)
+        mapped.append(GpuInfo(len(mapped), match.mem_mib, match.compute_cap, match.mem_clock_mhz, match.name, match.uuid))
+    return mapped
 
 
 def _available_host_ram_gib():
@@ -672,12 +707,16 @@ def plan_replicas(gpus, avail_ram_gib=None, explicit_groups=None):
     by_index = {g.index: g for g in gpus}
     if explicit_groups is not None:
         groups = [[by_index[int(i)] for i in group] for group in explicit_groups]
-    elif len(gpus) == 1:
-        groups = [[gpus[0]]] if gpus[0].mem_mib >= 26000 else []
     else:
-        large = sorted((g for g in gpus if g.mem_mib >= 28000), key=lambda g: g.index)
-        small = sorted((g for g in gpus if 13500 <= g.mem_mib < 28000), key=lambda g: (-round(g.compute_cap, 1), -g.mem_mib, g.index))
-        groups = [large + small] if len(large) == len(small) == 1 and large[0].mem_mib < 40000 else [[g] for g in large] + [small[i:i+2] for i in range(0, len(small)-1, 2)]
+        gpus = [g for g in gpus if g.compute_cap >= 8.0]
+        if not gpus:
+            groups = []
+        elif len(gpus) == 1:
+            groups = [[gpus[0]]] if gpus[0].mem_mib >= 26000 else []
+        else:
+            large = sorted((g for g in gpus if g.mem_mib >= 28000), key=lambda g: g.index)
+            small = sorted((g for g in gpus if 13500 <= g.mem_mib < 28000), key=lambda g: (-round(g.compute_cap, 1), -g.mem_mib, g.index))
+            groups = [large + small] if len(large) == len(small) == 1 and large[0].mem_mib < 40000 else [[g] for g in large] + [small[i:i+2] for i in range(0, len(small)-1, 2)]
     specs, estimates, priors = [], [], []
     def factors(g):
         c = g.compute_cap
@@ -727,17 +766,19 @@ def plan_replicas(gpus, avail_ram_gib=None, explicit_groups=None):
 
 def auto_replica_specs(a, explicit_groups=None):
     env = {**os.environ, 'CUDA_DEVICE_ORDER': 'PCI_BUS_ID'}
-    for fields in ('index,memory.total,compute_cap,clocks.max.memory,name', 'index,memory.total,compute_cap'):
+    visible_env = os.environ.get('CUDA_VISIBLE_DEVICES')
+    for fields in ('index,uuid,memory.total,compute_cap,clocks.max.memory,name', 'index,uuid,memory.total,compute_cap'):
         try:
             output = subprocess.run(['nvidia-smi', '--query-gpu=' + fields, '--format=csv,noheader,nounits'], capture_output=True, text=True, check=True, timeout=5, env=env).stdout
             gpus = []
             for line in output.splitlines():
-                parts = [v.strip() for v in line.split(',', 4)]
-                if len(parts) != (5 if 'name' in fields else 3):
+                parts = [v.strip() for v in line.split(',', 5)]
+                if len(parts) != (6 if 'name' in fields else 4):
                     raise ValueError('invalid GPU data')
-                gpus.append(GpuInfo(int(parts[0]), int(parts[1]), float(parts[2]), float(parts[3]) if len(parts) == 5 else 0.0, parts[4] if len(parts) == 5 else ''))
+                gpus.append(GpuInfo(int(parts[0]), int(parts[2]), float(parts[3]), float(parts[4]) if len(parts) == 6 else 0.0, parts[5] if len(parts) == 6 else '', parts[1]))
             if not gpus or len({g.index for g in gpus}) != len(gpus):
                 raise ValueError('missing or duplicate GPUs')
+            gpus = _map_visible_gpus(gpus, visible_env)
             return plan_replicas(gpus, _available_host_ram_gib(), explicit_groups)
         except (OSError, subprocess.SubprocessError, ValueError, KeyError):
             continue
