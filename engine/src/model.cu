@@ -1227,6 +1227,7 @@ void Inkling2Worker::enqueue_forward_target_body(int B, int T, int max_q_len, in
         ap.seq_ids = d_req_seq_ids_ptr;
         ap.start_pos = d_start_pos_ptr;
         ap.batch = B;
+        ap.total_tokens = T; ap.ws_bytes = attn_ws_bytes;
         ap.max_q_len = max_q_len;
         ap.local_q_heads = local_q_heads;
         ap.local_kv_heads = local_kv_heads;
@@ -1236,7 +1237,8 @@ void Inkling2Worker::enqueue_forward_target_body(int B, int T, int max_q_len, in
         ap.global_kv_pool = global_kv_pool; ap.block_table = d_block_table;
         ap.max_blocks_per_seq = max_blocks_per_seq; ap.global_layer_idx = visit_global_idx[visit];
         if (L.is_local && !fused_kv) { ap.k_cur=buf_k_conv; ap.v_cur=buf_v_conv; }
-        const int attn_splits = max_q_len > 16 && !tree_mode ? 1 :
+        const int attn_splits = max_q_len > 16 && !tree_mode ?
+            (!L.is_local && kv_bucket >= 2 ? (kv_bucket >= 4 ? 32 : (kv_bucket == 3 ? 16 : 8)) : 1) :
             (kv_bucket >= 2 && !L.is_local ? (kv_bucket >= 4 ? 64 : (kv_bucket == 3 ? 32 : 16)) :
              (kv_bucket && (L.is_local || kv_bucket == 1) ? 8 : (tree_mode ? (short_splits ? short_splits : (B <= 3 ? 8 : (B >= 7 ? 3 : 4))) : (max_q_len <= 8 ? 8 : 1))));
         launch_inkling_attention(ap, attn_splits, buf_attn_ws, stream);
@@ -1592,6 +1594,7 @@ void Inkling2Worker::enqueue_dspark_propose_body(int B, int block_size, int tree
         ap.seq_ids = d_req_seq_ids_ptr;
         ap.start_pos = d_start_pos_ptr;
         ap.batch = B;
+        ap.total_tokens = T; ap.ws_bytes = attn_ws_bytes;
         ap.max_q_len = block_size;
         ap.local_q_heads = cfg.mtp_num_attention_heads / tp_size;
         ap.local_kv_heads = cfg.mtp_num_key_value_heads / tp_size;
@@ -1600,7 +1603,7 @@ void Inkling2Worker::enqueue_dspark_propose_body(int B, int block_size, int tree
         ap.is_ring = M.is_local;
         ap.global_kv_pool=global_kv_pool; ap.block_table=d_block_table;
         ap.max_blocks_per_seq=max_blocks_per_seq; ap.global_layer_idx=i==1?8:-1;
-        int ds_splits = (kv_bucket == 0) ? (short_splits ? short_splits : (B <= 3 ? 8 : (B >= 7 ? 3 : 4))) : 8;
+        int ds_splits = !M.is_local && kv_bucket >= 2 ? (kv_bucket >= 4 ? 64 : (kv_bucket == 3 ? 32 : 16)) : (kv_bucket == 0) ? (short_splits ? short_splits : (B <= 3 ? 8 : (B >= 7 ? 3 : 4))) : 8;
         launch_dspark_block_attention(ap, ds_splits, buf_attn_ws, stream);
 
         cublas.gemm_bf16_nt(T, H, q_dim, buf_ds_attn_out, q_dim, M.o_proj, q_dim, buf_ds_x, H);
