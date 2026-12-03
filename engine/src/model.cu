@@ -535,6 +535,7 @@ void Inkling2Worker::init(const std::string& model_dir, int dev, int tp_sz, int 
     moe_ws.num_active = dev_alloc<int>(1);
     moe_ws.activated = dev_alloc<bf16>(P * cfg.intermediate_size);
     moe_ws.accum = dev_alloc<float>(static_cast<size_t>(max_tokens) * H);
+    CUDA_CHECK(cudaMemsetAsync(moe_ws.accum, 0, static_cast<size_t>(max_tokens) * H * sizeof(float), stream));
 
     // DSpark scratch buffers
     buf_aux_features = dev_alloc<bf16>(static_cast<size_t>(max_tokens) * 4 * H);
@@ -602,6 +603,7 @@ void Inkling2Worker::destroy() {
 void Inkling2Worker::reset_caches() {
     CUDA_CHECK(cudaSetDevice(device));
     const int H = cfg.hidden_size;
+    CUDA_CHECK(cudaMemsetAsync(moe_ws.accum, 0, static_cast<size_t>(max_tokens) * H * sizeof(float), stream));
     const int kv_dim = local_kv_heads * cfg.head_dim;
     const size_t sconv_kv_bytes = static_cast<size_t>(max_batch) * kSconvStride * kv_dim * sizeof(bf16);
     const size_t sconv_h_bytes = static_cast<size_t>(max_batch) * kSconvStride * H * sizeof(bf16);
@@ -945,7 +947,7 @@ void Inkling2Worker::forward_target(
         launch_router_topk(buf_router_logits, L.gate_bias, buf_topk_ids, buf_topk_weights,
                            T, cfg.route_scale, stream);
         launch_moe(buf_mlp_in_bf16, buf_topk_ids, buf_topk_weights, buf_moe_out,
-                   T, expert_start, local_experts, L.moe, moe_ws, stream);
+                   T, tp_rank, tp_size, local_experts, L.moe, moe_ws, stream);
         double pt9 = do_prof ? prof_stamp() : 0.0;
         if (do_prof) prof.moe_ms += (pt9 - pt8);
 

@@ -119,6 +119,16 @@ void copy_tensor(WeightMap& dst, const TensorInfo& t, int axis, int tp, int rank
     size_t chunk = inner * (axis < 0 ? 1 : dim / tp) * elem;
     size_t total = outer * chunk;
 
+    // Expert shards are interleaved by global expert ID.
+    if (tp > 1 && axis == 0 && t.name.find(".mlp.experts.") != std::string::npos) {
+        size_t expert_bytes = inner * elem;
+        stager.ensure(total);
+        for (size_t e = 0; e < dim / tp; ++e)
+            std::memcpy(stager.buf + e * expert_bytes, t.ptr + (e * tp + rank) * expert_bytes, expert_bytes);
+        put(dst, t.name, stager.buf, total, shape, t.dtype, stream);
+        return;
+    }
+
     // Fast path: contiguous slice with no scaling -> copy directly from mmap in chunks through reusable pinned buffer
     if (outer == 1 && !scale) {
         const uint8_t* src = t.ptr + (axis < 0 ? 0 : size_t(rank) * (dim / tp) * inner * elem);
@@ -402,7 +412,7 @@ ModelWeights load_weights(const std::string& dir, int device, int tp, int rank, 
                 std::vector<float> v(128 / tp);
                 for (size_t e = 0; e < v.size(); e++) {
                     float x = 0.0f;
-                    std::memcpy(&x, am.ptr + (rank * v.size() + e) * 4, 4);
+                    std::memcpy(&x, am.ptr + (e * tp + rank) * 4, 4);
                     v[e] = x / denom;
                 }
                 put(result, prefix + "_global_scale", v.data(), v.size() * 4, {int64_t(v.size())}, "F32", stream);

@@ -176,7 +176,8 @@ struct CublasCtx {
         plan.valid = true;
 
         // Autotune candidate algos + explicit split-K variants on first eager call when beta == 0
-        if (cap == cudaStreamCaptureStatusNone && beta == 0.0f && M <= 128) {
+        const bool hot_m = (M == 64 || M == 56 || M == 8);
+        if (cap == cudaStreamCaptureStatusNone && beta == 0.0f && hot_m) {
             std::vector<cublasLtMatmulAlgo_t> candidates;
             candidates.reserve(returned + 12);
             for (int i = 0; i < returned; ++i) {
