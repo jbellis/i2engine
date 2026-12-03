@@ -1,5 +1,6 @@
 """Inkling prompt rendering and incremental response parsing."""
 import codecs
+from collections import OrderedDict
 import json
 import uuid
 import weakref
@@ -82,14 +83,19 @@ def _byte_decoder():
 
 _BYTE_MAP = _byte_decoder()
 _TOKENIZER_META = weakref.WeakKeyDictionary()
-_TOKENIZER_META_FALLBACK = {}
+_TOKENIZER_META_FALLBACK = OrderedDict()
 
 
 def _get_tokenizer_meta(tokenizer):
     try:
         meta = _TOKENIZER_META.get(tokenizer)
     except TypeError:
-        meta = _TOKENIZER_META_FALLBACK.get(id(tokenizer))
+        cached = _TOKENIZER_META_FALLBACK.get(id(tokenizer))
+        if cached is not None and cached[0] is tokenizer:
+            _TOKENIZER_META_FALLBACK.move_to_end(id(tokenizer))
+            meta = cached[1]
+        else:
+            meta = None
     if meta is not None:
         return meta
     ids = {
@@ -113,7 +119,10 @@ def _get_tokenizer_meta(tokenizer):
     try:
         _TOKENIZER_META[tokenizer] = meta
     except TypeError:
-        _TOKENIZER_META_FALLBACK[id(tokenizer)] = meta
+        _TOKENIZER_META_FALLBACK[id(tokenizer)] = (tokenizer, meta)
+        _TOKENIZER_META_FALLBACK.move_to_end(id(tokenizer))
+        if len(_TOKENIZER_META_FALLBACK) > 8:
+            _TOKENIZER_META_FALLBACK.popitem(last=False)
     return meta
 
 

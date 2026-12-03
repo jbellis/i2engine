@@ -57,3 +57,16 @@ target_link_libraries(i2m_hw_probe PRIVATE
     CUDA::cuda_driver
     pthread
 )
+
+add_executable(test_kv_cache tests/test_kv_cache.cpp src/kv_cache.cpp)
+target_include_directories(test_kv_cache PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_options(test_kv_cache PRIVATE -UNDEBUG)
+
+add_executable(test_sampling_math tests/test_sampling_math.cpp)
+target_include_directories(test_sampling_math PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_options(test_sampling_math PRIVATE -UNDEBUG)
+
+add_executable(test_server_ipc tests/test_server_ipc.cpp src/server_ipc.cpp)
+target_include_directories(test_server_ipc PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_options(test_server_ipc PRIVATE -UNDEBUG)
+target_link_libraries(test_server_ipc PRIVATE pthread)

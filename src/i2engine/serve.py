@@ -710,12 +710,33 @@ def _map_visible_gpus(gpus, visible_env=None):
     return mapped
 
 
+def _cgroup_available_ram_gib():
+    for limit_path, usage_path in (
+        ('/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory.current'),
+        ('/sys/fs/cgroup/memory/memory.limit_in_bytes', '/sys/fs/cgroup/memory/memory.usage_in_bytes'),
+    ):
+        try:
+            raw_limit = Path(limit_path).read_text().strip()
+            if raw_limit == 'max':
+                continue
+            limit = int(raw_limit)
+            if limit <= 0 or limit >= (1 << 60):
+                continue
+            usage = int(Path(usage_path).read_text().strip())
+            return max(0.0, (limit - usage) / (1024 ** 3))
+        except (OSError, ValueError):
+            continue
+    return None
+
+
 def _available_host_ram_gib():
     try:
         with open('/proc/meminfo') as f:
-            return next(int(line.split()[1]) / 1048576 for line in f if line.startswith('MemAvailable:'))
+            avail = next(int(line.split()[1]) / 1048576 for line in f if line.startswith('MemAvailable:'))
     except (OSError, ValueError, StopIteration, IndexError):
-        return 64.0
+        avail = 64.0
+    cgroup_avail = _cgroup_available_ram_gib()
+    return min(avail, cgroup_avail) if cgroup_avail is not None else avail
 
 
 def plan_replicas(gpus, avail_ram_gib=None, explicit_groups=None):

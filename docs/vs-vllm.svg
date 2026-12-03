@@ -89,7 +89,7 @@
   <text x="228" y="310" class="colhead">short_ctx E2E (tok/s)</text>
   <text x="228" y="323" class="dir">higher is better</text>
   <text x="468" y="310" class="colhead">short_ctx TTFT (ms)</text>
-  <text x="468" y="323" class="dir">lower is better</text>
+  <text x="468" y="323" class="dir">lower is better · vLLM 1-tok est.</text>
   <text x="704" y="310" class="colhead">long_ctx ~4k E2E (tok/s)</text>
   <text x="704" y="323" class="dir">higher is better</text>
 
@@ -120,7 +120,7 @@
   <rect x="228" y="395" width="136.3" height="18" class="bar-i2-2g"/>
   <text x="370" y="408" class="val-blue">1,136</text>
   <rect x="468" y="395" width="48.5" height="18" class="bar-i2-2g"/>
-  <text x="523" y="408" class="val-blue">57 ms <tspan class="mult">2.5× lower</tspan></text>
+  <text x="523" y="408" class="val-blue">57 ms</text>
   <rect x="704" y="395" width="106.5" height="18" class="bar-i2-2g"/>
   <text x="817" y="408" class="val-blue">819</text>
 </svg>

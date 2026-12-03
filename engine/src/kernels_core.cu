@@ -230,9 +230,10 @@ void launch_logit_softcap_argmax(const bf16* x,float* v,int32_t* id,float* o,int
 namespace i2m {
 __device__ float sample_z(const bf16* logits, const SamplingRow& r, int v, int V, int off, int unpad, float cap) {
     if (off+v >= unpad || r.temp <= 0) return -INFINITY;
-    float z=__bfloat162float(logits[size_t(r.row)*V+v]);
-    z=(cap>0 ? cap*tanhf(z/cap) : z)/r.temp;
-    return isnan(z) ? -INFINITY : z;
+    float raw=__bfloat162float(logits[size_t(r.row)*V+v]);
+    float ic=cap>0 ? 1.f/cap : 0.f, it=1.f/r.temp;
+    float z=(cap>0 ? cap*tanhf(raw*ic) : raw)*it;
+    return isfinite(z) ? z : -INFINITY;
 }
 __device__ void combine_lse(float &m, float &s, float n, float t) {
     if (t > 0) { float q=fmaxf(m,n); s=(s>0?s*__expf(m-q):0)+t*__expf(n-q); m=q; }
