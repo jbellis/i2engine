@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -41,53 +42,228 @@ struct CudaTimer {
     }
 };
 
+struct GemmCacheKey {
+    int M, N, K, lda, ldb, ldc;
+    bool f32_out;
+    bool operator==(const GemmCacheKey& o) const = default;
+};
+
+struct GemmCacheHash {
+    size_t operator()(const GemmCacheKey& k) const noexcept {
+        size_t h = static_cast<size_t>(k.M) * 1315423911ULL;
+        h ^= static_cast<size_t>(k.N) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= static_cast<size_t>(k.K) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= static_cast<size_t>(k.lda) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= static_cast<size_t>(k.ldb) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= static_cast<size_t>(k.ldc) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= static_cast<size_t>(k.f32_out) * 0x517cc1b727220a95ULL;
+        return h;
+    }
+};
+
+struct CachedLtPlan {
+    cublasLtMatmulDesc_t op_desc = nullptr;
+    cublasLtMatrixLayout_t a_desc = nullptr;
+    cublasLtMatrixLayout_t b_desc = nullptr;
+    cublasLtMatrixLayout_t c_desc = nullptr;
+    cublasLtMatmulAlgo_t algo{};
+    bool valid = false;
+};
+
 struct CublasCtx {
     cublasHandle_t handle = nullptr;
     cublasLtHandle_t lt_handle = nullptr;
+    cudaStream_t stream = nullptr;
     void* workspace = nullptr;
     size_t workspace_size = 32 * 1024 * 1024; // 32 MB
+    cudaEvent_t ev0 = nullptr;
+    cudaEvent_t ev1 = nullptr;
+    mutable std::unordered_map<GemmCacheKey, CachedLtPlan, GemmCacheHash> plan_cache;
 
-    void init(int dev, cudaStream_t stream) {
+    void init(int dev, cudaStream_t s) {
         CUDA_CHECK(cudaSetDevice(dev));
+        stream = s;
         CUBLAS_CHECK(cublasCreate(&handle));
         CUBLAS_CHECK(cublasSetStream(handle, stream));
         CUBLAS_CHECK(cublasSetMathMode(handle, CUBLAS_DEFAULT_MATH));
         CUBLAS_CHECK(cublasLtCreate(&lt_handle));
         CUDA_CHECK(cudaMalloc(&workspace, workspace_size));
+        CUDA_CHECK(cudaEventCreate(&ev0));
+        CUDA_CHECK(cudaEventCreate(&ev1));
     }
 
     void destroy(int dev) {
         CUDA_CHECK(cudaSetDevice(dev));
+        for (auto& kv : plan_cache) {
+            if (kv.second.op_desc) cublasLtMatmulDescDestroy(kv.second.op_desc);
+            if (kv.second.a_desc) cublasLtMatrixLayoutDestroy(kv.second.a_desc);
+            if (kv.second.b_desc) cublasLtMatrixLayoutDestroy(kv.second.b_desc);
+            if (kv.second.c_desc) cublasLtMatrixLayoutDestroy(kv.second.c_desc);
+        }
+        plan_cache.clear();
+        if (ev0) cudaEventDestroy(ev0);
+        if (ev1) cudaEventDestroy(ev1);
+        ev0 = ev1 = nullptr;
         if (workspace) cudaFree(workspace);
         if (lt_handle) cublasLtDestroy(lt_handle);
         if (handle) cublasDestroy(handle);
         workspace = nullptr;
         lt_handle = nullptr;
         handle = nullptr;
+        stream = nullptr;
+    }
+
+    const CachedLtPlan* get_or_tune_plan(
+        int M, int N, int K,
+        int lda_rm, int ldb_rm, int ldc_rm,
+        bool f32_out,
+        const __nv_bfloat16* A,
+        const __nv_bfloat16* B,
+        void* C,
+        float beta) const {
+
+        GemmCacheKey key{M, N, K, lda_rm, ldb_rm, ldc_rm, f32_out};
+        auto it = plan_cache.find(key);
+        if (it != plan_cache.end()) {
+            return it->second.valid ? &it->second : nullptr;
+        }
+
+        CachedLtPlan plan{};
+        cudaDataType_t out_type = f32_out ? CUDA_R_32F : CUDA_R_16BF;
+        cublasOperation_t opA = CUBLAS_OP_T;
+        cublasOperation_t opB = CUBLAS_OP_N;
+
+        if (cublasLtMatmulDescCreate(&plan.op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA)) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB)) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatrixLayoutCreate(&plan.a_desc, CUDA_R_16BF, K, N, ldb_rm) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatrixLayoutCreate(&plan.b_desc, CUDA_R_16BF, K, M, lda_rm) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatrixLayoutCreate(&plan.c_desc, out_type, N, M, ldc_rm) != CUBLAS_STATUS_SUCCESS) {
+            if (plan.op_desc) cublasLtMatmulDescDestroy(plan.op_desc);
+            if (plan.a_desc) cublasLtMatrixLayoutDestroy(plan.a_desc);
+            if (plan.b_desc) cublasLtMatrixLayoutDestroy(plan.b_desc);
+            if (plan.c_desc) cublasLtMatrixLayoutDestroy(plan.c_desc);
+            plan_cache.emplace(key, CachedLtPlan{});
+            return nullptr;
+        }
+
+        cublasLtMatmulPreference_t pref = nullptr;
+        CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&pref));
+        CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(
+            pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace_size, sizeof(workspace_size)));
+
+        constexpr int kMaxAlgos = 16;
+        cublasLtMatmulHeuristicResult_t results[kMaxAlgos];
+        int returned = 0;
+        cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
+            lt_handle, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
+            pref, kMaxAlgos, results, &returned);
+        cublasLtMatmulPreferenceDestroy(pref);
+
+        if (hs != CUBLAS_STATUS_SUCCESS || returned == 0) {
+            cublasLtMatmulDescDestroy(plan.op_desc);
+            cublasLtMatrixLayoutDestroy(plan.a_desc);
+            cublasLtMatrixLayoutDestroy(plan.b_desc);
+            cublasLtMatrixLayoutDestroy(plan.c_desc);
+            plan_cache.emplace(key, CachedLtPlan{});
+            return nullptr;
+        }
+
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        cudaStreamIsCapturing(stream, &cap);
+
+        plan.algo = results[0].algo;
+        plan.valid = true;
+
+        // Autotune candidate algos + explicit split-K variants on first eager call when beta == 0
+        if (cap == cudaStreamCaptureStatusNone && beta == 0.0f && M <= 128) {
+            std::vector<cublasLtMatmulAlgo_t> candidates;
+            candidates.reserve(returned + 12);
+            for (int i = 0; i < returned; ++i) {
+                if (results[i].state == CUBLAS_STATUS_SUCCESS && results[i].workspaceSize <= workspace_size) {
+                    candidates.push_back(results[i].algo);
+                }
+            }
+            // Add explicit split-K variants (2, 4, 8, 16) for top heuristics that support split-K
+            const int split_vals[4] = {2, 4, 8, 16};
+            int n_base = std::min(returned, 4);
+            for (int i = 0; i < n_base; ++i) {
+                int split_sup = 0;
+                size_t sz = 0;
+                if (cublasLtMatmulAlgoCapGetAttribute(&results[i].algo, CUBLASLT_ALGO_CAP_SPLITK_SUPPORT,
+                                                      &split_sup, sizeof(split_sup), &sz) == CUBLAS_STATUS_SUCCESS &&
+                    split_sup != 0) {
+                    for (int sk : split_vals) {
+                        cublasLtMatmulAlgo_t a_sk = results[i].algo;
+                        if (cublasLtMatmulAlgoConfigSetAttribute(&a_sk, CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
+                                                                 &sk, sizeof(sk)) == CUBLAS_STATUS_SUCCESS) {
+                            int red = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+                            cublasLtMatmulAlgoConfigSetAttribute(&a_sk, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
+                                                                 &red, sizeof(red));
+                            cublasLtMatmulHeuristicResult_t chk{};
+                            if (cublasLtMatmulAlgoCheck(lt_handle, plan.op_desc, plan.a_desc, plan.b_desc,
+                                                        plan.c_desc, plan.c_desc, &a_sk, &chk) == CUBLAS_STATUS_SUCCESS &&
+                                chk.state == CUBLAS_STATUS_SUCCESS && chk.workspaceSize <= workspace_size) {
+                                candidates.push_back(a_sk);
+                            }
+                        }
+                    }
+                }
+            }
+
+            float best_ms = 1e30f;
+            const float one = 1.0f, zero = 0.0f;
+            for (const auto& cand : candidates) {
+                // 1 warmup + 4 timed calls
+                cublasStatus_t st = cublasLtMatmul(
+                    lt_handle, plan.op_desc, &one, B, plan.a_desc, A, plan.b_desc,
+                    &zero, C, plan.c_desc, C, plan.c_desc, &cand, workspace, workspace_size, stream);
+                if (st != CUBLAS_STATUS_SUCCESS) continue;
+                CUDA_CHECK(cudaEventRecord(ev0, stream));
+                for (int r = 0; r < 4; ++r) {
+                    st = cublasLtMatmul(
+                        lt_handle, plan.op_desc, &one, B, plan.a_desc, A, plan.b_desc,
+                        &zero, C, plan.c_desc, C, plan.c_desc, &cand, workspace, workspace_size, stream);
+                    if (st != CUBLAS_STATUS_SUCCESS) break;
+                }
+                if (st != CUBLAS_STATUS_SUCCESS) continue;
+                CUDA_CHECK(cudaEventRecord(ev1, stream));
+                CUDA_CHECK(cudaEventSynchronize(ev1));
+                float ms = 1e30f;
+                CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+                if (ms < best_ms) {
+                    best_ms = ms;
+                    plan.algo = cand;
+                }
+            }
+        }
+
+        auto [ins_it, _] = plan_cache.emplace(key, plan);
+        return &ins_it->second;
     }
 
     // Row-major C[M, N] = alpha * A[M, K] * B[N, K]^T + beta * C[M, N]
-    // All matrices BF16, FP32 accumulation.
-    // In column-major view: C^T[N, M] = B^T_cm^T[N, K] * A^T_cm[K, M]
-    // Since B is stored row-major [N, K], its col-major interpretation is [K, N] (lda = K), so OP_T gives [N, K].
-    // Since A is stored row-major [M, K], its col-major interpretation is [K, M] (ldb = K), so OP_N gives [K, M].
-    // Result C^T is col-major [N, M] (ldc = N) == row-major C[M, N].
     void gemm_bf16_nt(int M, int N, int K,
                       const __nv_bfloat16* A, int lda_rm,
                       const __nv_bfloat16* B, int ldb_rm,
                       __nv_bfloat16* C, int ldc_rm,
                       float alpha = 1.0f, float beta = 0.0f) const {
+        const CachedLtPlan* plan = get_or_tune_plan(M, N, K, lda_rm, ldb_rm, ldc_rm, false, A, B, C, beta);
+        if (plan) {
+            CUBLAS_CHECK(cublasLtMatmul(
+                lt_handle, plan->op_desc, &alpha,
+                B, plan->a_desc, A, plan->b_desc,
+                &beta, C, plan->c_desc, C, plan->c_desc,
+                &plan->algo, workspace, workspace_size, stream));
+            return;
+        }
         CUBLAS_CHECK(cublasGemmEx(
-            handle,
-            CUBLAS_OP_T, CUBLAS_OP_N,
-            N, M, K,
-            &alpha,
+            handle, CUBLAS_OP_T, CUBLAS_OP_N,
+            N, M, K, &alpha,
             B, CUDA_R_16BF, ldb_rm,
             A, CUDA_R_16BF, lda_rm,
-            &beta,
-            C, CUDA_R_16BF, ldc_rm,
-            CUBLAS_COMPUTE_32F,
-            CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            &beta, C, CUDA_R_16BF, ldc_rm,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     }
 
     // Row-major C[M, N] (FP32) = alpha * A[M, K] (BF16) * B[N, K]^T (BF16) + beta * C[M, N] (FP32)
@@ -96,17 +272,22 @@ struct CublasCtx {
                              const __nv_bfloat16* B, int ldb_rm,
                              float* C, int ldc_rm,
                              float alpha = 1.0f, float beta = 0.0f) const {
+        const CachedLtPlan* plan = get_or_tune_plan(M, N, K, lda_rm, ldb_rm, ldc_rm, true, A, B, C, beta);
+        if (plan) {
+            CUBLAS_CHECK(cublasLtMatmul(
+                lt_handle, plan->op_desc, &alpha,
+                B, plan->a_desc, A, plan->b_desc,
+                &beta, C, plan->c_desc, C, plan->c_desc,
+                &plan->algo, workspace, workspace_size, stream));
+            return;
+        }
         CUBLAS_CHECK(cublasGemmEx(
-            handle,
-            CUBLAS_OP_T, CUBLAS_OP_N,
-            N, M, K,
-            &alpha,
+            handle, CUBLAS_OP_T, CUBLAS_OP_N,
+            N, M, K, &alpha,
             B, CUDA_R_16BF, ldb_rm,
             A, CUDA_R_16BF, lda_rm,
-            &beta,
-            C, CUDA_R_32F, ldc_rm,
-            CUBLAS_COMPUTE_32F,
-            CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            &beta, C, CUDA_R_32F, ldc_rm,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     }
 };
 
