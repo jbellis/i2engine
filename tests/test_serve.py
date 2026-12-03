@@ -300,6 +300,31 @@ def test_hardware_replica_plans():
     assert sorted(['00000000:C1:00.0', '00000000:11:00.0', '00000000:F1:00.0', '00000000:21:00.0'], key=_pci_bus_key) == [
         '00000000:11:00.0', '00000000:21:00.0', '00000000:C1:00.0', '00000000:F1:00.0',
     ]
+    # Busy GPUs with insufficient free VRAM are skipped in auto planning; tight RAM budget is never exceeded.
+    busy_mix = [GpuInfo(0, 48 * 1024, 12.0, 14001, 'b0', 'GPU-0', free_mib=47 * 1024),
+                GpuInfo(1, 48 * 1024, 12.0, 14001, 'b1', 'GPU-1', free_mib=2 * 1024)]
+    assert [s['devices'] for s in plan_replicas(busy_mix, 64)] == ['0']
+    tight = plan_replicas([gpu(i, 48, 12.0) for i in range(4)], 8.0)
+    assert sum(s['cpu_kv_gb'] + s['cpu_tail_slots'] * 0.185 for s in tight) <= 6.1
+    # Best-effort startup keeps healthy replicas serving when one auto-planned replica fails.
+    from i2engine.serve import MultiReplicaManager
+    class _StubMgr:
+        def __init__(self, name, fail=False):
+            self.name, self.fail, self.closed = name, fail, False
+            self.speed_weight = self.prefill_weight = self.decode_weight = 1.0
+            self.soft_prompt_cap = None
+        async def start(self):
+            if self.fail:
+                raise RuntimeError('busy GPU')
+            return SimpleNamespace(connected=True, ready={'max_context': 131072, 'max_batch': 24})
+        async def close(self):
+            self.closed = True
+    async def check_best_effort():
+        ok_m, bad_m = _StubMgr('gpu-0', False), _StubMgr('gpu-1', True)
+        mgr = MultiReplicaManager([ok_m, bad_m], best_effort=True)
+        router = await mgr.start()
+        assert [r.name for r in router.endpoints] == ['gpu-0'] and bad_m.closed and not ok_m.closed
+    asyncio.run(check_best_effort())
 
 
 def test_adaptive_busy_time_weights(monkeypatch):

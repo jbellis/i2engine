@@ -973,6 +973,11 @@ void run(const AttentionParams& p,int splits,float* ws,cudaStream_t stream,bool 
         if (psplits > 1) attention_merge<<<dim3(p.batch,p.max_q_len,p.local_q_heads),32,0,stream>>>(p,psplits,ws,false,false);
         return;
     }
+    if (p.ws_bytes > 0 && p.total_tokens > 0 && splits > 1) {
+        size_t ws_tok_splits = p.ws_bytes / (sizeof(float) * STRIDE * size_t(p.local_q_heads));
+        int max_ws_splits = std::max(1, int(ws_tok_splits / size_t(p.total_tokens)));
+        splits = std::min(splits, max_ws_splits);
+    }
     bool seq_adaptive = false;
     if (p.max_q_len == 1) {
         attention_partial<<<dim3(1,p.batch*p.local_kv_heads,splits),32,0,stream>>>(p,splits,ws,draft);

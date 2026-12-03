@@ -390,8 +390,9 @@ class ReplicaRouter:
 
 
 class MultiReplicaManager:
-    def __init__(self, managers):
+    def __init__(self, managers, best_effort=False):
         self.managers = list(managers)
+        self.best_effort = best_effort
 
     async def start(self):
         try:
@@ -399,12 +400,18 @@ class MultiReplicaManager:
         except BaseException:
             await self.close()
             raise
-        error = next((r for r in results if isinstance(r, BaseException)), None)
-        if error:
+        ok = [(m, r) for m, r in zip(self.managers, results) if not isinstance(r, BaseException)]
+        failed = [(m, r) for m, r in zip(self.managers, results) if isinstance(r, BaseException)]
+        if failed and (not self.best_effort or not ok):
             await self.close()
-            raise error
+            raise failed[0][1]
+        if failed:
+            await asyncio.gather(*(m.close() for m, _ in failed), return_exceptions=True)
+            self.managers = [m for m, _ in ok]
+            for m, err in failed:
+                print(f'Warning: skipping replica {m.name or "replica"}: {err}', file=sys.stderr)
         return ReplicaRouter([ReplicaEndpoint(m.name or f'replica-{i}', client, m.speed_weight, m.prefill_weight, m.decode_weight, m.soft_prompt_cap)
-                              for i, (m, client) in enumerate(zip(self.managers, results))])
+                              for i, (m, client) in enumerate(ok)])
 
     async def close(self):
         await asyncio.gather(*(m.close() for m in self.managers), return_exceptions=True)
@@ -674,6 +681,7 @@ class GpuInfo:
     mem_clock_mhz: float = 0.0
     name: str = ''
     uuid: str = ''
+    free_mib: int | None = None
 
 
 def _map_visible_gpus(gpus, visible_env=None):
@@ -698,7 +706,7 @@ def _map_visible_gpus(gpus, visible_env=None):
         if match is None or match.index in seen:
             break
         seen.add(match.index)
-        mapped.append(GpuInfo(len(mapped), match.mem_mib, match.compute_cap, match.mem_clock_mhz, match.name, match.uuid))
+        mapped.append(GpuInfo(len(mapped), match.mem_mib, match.compute_cap, match.mem_clock_mhz, match.name, match.uuid, match.free_mib))
     return mapped
 
 
@@ -713,18 +721,20 @@ def _available_host_ram_gib():
 def plan_replicas(gpus, avail_ram_gib=None, explicit_groups=None):
     gpus = list(gpus)
     by_index = {g.index: g for g in gpus}
+    def usable_mib(g):
+        return g.mem_mib if g.free_mib is None else min(g.mem_mib, g.free_mib + 512)
     if explicit_groups is not None:
         groups = [[by_index[int(i)] for i in group] for group in explicit_groups]
     else:
-        gpus = [g for g in gpus if g.compute_cap >= 8.0 and g.mem_mib >= 13500]
+        gpus = [g for g in gpus if g.compute_cap >= 8.0 and usable_mib(g) >= 13500]
         if not gpus:
             groups = []
         elif len(gpus) == 1:
-            groups = [[gpus[0]]] if gpus[0].mem_mib >= 26000 else []
+            groups = [[gpus[0]]] if usable_mib(gpus[0]) >= 26000 else []
         else:
-            large = sorted((g for g in gpus if g.mem_mib >= 26000), key=lambda g: g.index)
-            small = sorted((g for g in gpus if g.mem_mib < 26000), key=lambda g: (-round(g.compute_cap, 1), -g.mem_mib, g.index))
-            groups = [large + small] if len(large) == len(small) == 1 and large[0].mem_mib < 40000 else [[g] for g in large] + [small[i:i+2] for i in range(0, len(small)-1, 2)]
+            large = sorted((g for g in gpus if usable_mib(g) >= 26000), key=lambda g: g.index)
+            small = sorted((g for g in gpus if usable_mib(g) < 26000), key=lambda g: (-round(g.compute_cap, 1), -usable_mib(g), g.index))
+            groups = [large + small] if len(large) == len(small) == 1 and usable_mib(large[0]) < 40000 else [[g] for g in large] + [small[i:i+2] for i in range(0, len(small)-1, 2)]
     specs, estimates, priors = [], [], []
     def factors(g):
         c = g.compute_cap
@@ -738,7 +748,7 @@ def plan_replicas(gpus, avail_ram_gib=None, explicit_groups=None):
         return pw, dw
     for group in groups:
         tp = len(group)
-        vram = min(g.mem_mib for g in group) / 1024
+        vram = min(usable_mib(g) for g in group) / 1024
         util, reserve = (.95, .35) if vram < 20 else (.94, .60)
         head = max(.8, vram * util - reserve - (22.4 if tp == 1 else 12.0))
         slot = .180 if tp == 1 else .093
@@ -762,12 +772,12 @@ def plan_replicas(gpus, avail_ram_gib=None, explicit_groups=None):
         spec['speed_weight'] = round((spec['prefill_weight'] + spec['decode_weight']) / 2, 3)
         spec['cpu_kv_gb'], spec['cpu_tail_slots'] = (8.0, 96) if cap else (12.0, 112 if len(specs) == 1 else 64)
     ram = 64.0 if avail_ram_gib is None else avail_ram_gib
-    budget = max(4.0, min(ram * .80, ram - 6.0))
+    budget = max(0.0, min(ram * .80, ram - min(6.0, ram * .25)))
     footprint = sum(s['cpu_kv_gb'] + s['cpu_tail_slots'] * .185 for s in specs)
-    scale = min(1.0, budget / footprint)
+    scale = min(1.0, budget / footprint) if footprint > 0 else 0.0
     for spec in specs:
-        spec['cpu_kv_gb'] = max(1.0, round(spec['cpu_kv_gb'] * scale, 2))
-        spec['cpu_tail_slots'] = max(8, int(spec['cpu_tail_slots'] * scale))
+        spec['cpu_kv_gb'] = round(spec['cpu_kv_gb'] * scale, 2)
+        spec['cpu_tail_slots'] = int(spec['cpu_tail_slots'] * scale)
     return specs
 
 
@@ -778,20 +788,24 @@ def _pci_bus_key(bus_id):
 def auto_replica_specs(a, explicit_groups=None):
     env = {**os.environ, 'CUDA_DEVICE_ORDER': 'PCI_BUS_ID'}
     visible_env = os.environ.get('CUDA_VISIBLE_DEVICES')
-    for fields in ('pci.bus_id,uuid,memory.total,compute_cap,clocks.max.memory,name', 'pci.bus_id,uuid,memory.total,compute_cap'):
+    for fields in (
+        'pci.bus_id,uuid,memory.total,memory.free,compute_cap,clocks.max.memory,name',
+        'pci.bus_id,uuid,memory.total,memory.free,compute_cap',
+    ):
         try:
             output = subprocess.run(['nvidia-smi', '--query-gpu=' + fields, '--format=csv,noheader,nounits'], capture_output=True, text=True, check=True, timeout=5, env=env).stdout
             rows = []
+            expected = 7 if 'name' in fields else 5
             for line in output.splitlines():
-                parts = [v.strip() for v in line.split(',', 5)]
-                if len(parts) != (6 if 'name' in fields else 4):
+                parts = [v.strip() for v in line.split(',', expected - 1)]
+                if len(parts) != expected:
                     raise ValueError('invalid GPU data')
                 rows.append((_pci_bus_key(parts[0]), parts))
             if not rows or len({k for k, _ in rows}) != len(rows):
                 raise ValueError('missing or duplicate GPUs')
             rows.sort(key=lambda item: item[0])
             gpus = [
-                GpuInfo(ordinal, int(p[2]), float(p[3]), float(p[4]) if len(p) == 6 else 0.0, p[5] if len(p) == 6 else '', p[1])
+                GpuInfo(ordinal, int(p[2]), float(p[4]), float(p[5]) if len(p) == 7 else 0.0, p[6] if len(p) == 7 else '', p[1], int(p[3]))
                 for ordinal, (_, p) in enumerate(rows)
             ]
             gpus = _map_visible_gpus(gpus, visible_env)
@@ -824,6 +838,8 @@ def main():
     specs = []
     if replicas == 'auto':
         specs = auto_replica_specs(a)
+        if not specs:
+            p.error('automatic GPU discovery found no supported replica configuration (need >=26 GB free on 1 SM80+ GPU for TP=1 or >=14 GB free on 2 SM80+ GPUs for TP=2); pass --tp/--devices or --replicas explicitly')
     elif replicas:
         used = set()
         for devices in replicas.split('|'):
@@ -842,7 +858,7 @@ def main():
     if a.engine_socket:
         manager = None
     elif specs:
-        manager = MultiReplicaManager([EngineSubprocessManager(**common, **{**defaults, **spec, 'name': f"gpu-{spec['devices']}"}) for spec in specs])
+        manager = MultiReplicaManager([EngineSubprocessManager(**common, **{**defaults, **spec, 'name': f"gpu-{spec['devices']}"}) for spec in specs], best_effort=(replicas == 'auto'))
     else:
         manager = EngineSubprocessManager(**common, **defaults)
     web.run_app(create_app(engine_socket=a.engine_socket, model_dir=a.model_dir, served_model_name=a.served_model_name, api_key=a.api_key, manager=manager), host=a.host, port=a.port, handler_cancellation=True)
