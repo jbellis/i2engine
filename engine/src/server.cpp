@@ -44,6 +44,11 @@ ServerConfig parse_server_args(int argc, char** argv) {
         else if (arg == "--max-context") c.max_context = parse_int(value);
         else if (arg == "--prefill-chunk") c.prefill_chunk = parse_int(value);
         else if (arg == "--gpu-mem-util") c.gpu_mem_util = parse_float(value);
+        else if (arg == "--gpu-reserve-gb") {
+            c.gpu_reserve_gb = parse_float(value);
+            if (c.gpu_reserve_gb < 0 || double(c.gpu_reserve_gb) * 1073741824.0 >= double(std::numeric_limits<size_t>::max()))
+                throw std::runtime_error("invalid gpu reserve");
+        }
         else if (arg == "--cpu-kv-gb") c.cpu_kv_gb = parse_float(value);
         else if (arg == "--cpu-tail-slots") c.cpu_tail_slots = parse_int(value);
         else if (arg == "--tree-size") c.tree_size = parse_int(value);
@@ -166,7 +171,8 @@ int run_server(const ServerConfig& config) {
         } guard{pool, bounce, bt};
         pool.run_all([&](int r, Inkling2Worker& w) { w.init(config.model, config.devices[r], config.tp, r, config.tp == 2 ? &comm : nullptr, config.max_batch, config.max_context, max_tok, -1); });
         size_t free_blocks[2]{};
-        pool.run_all([&](int r, Inkling2Worker& w) { free_blocks[r] = w.estimate_free_kv_blocks(config.gpu_mem_util); });
+        const size_t reserve_bytes = (config.gpu_reserve_gb >= 0.0f) ? static_cast<size_t>(double(config.gpu_reserve_gb) * 1024.0 * 1024.0 * 1024.0) : (3ULL << 30);
+        pool.run_all([&](int r, Inkling2Worker& w) { free_blocks[r] = w.estimate_free_kv_blocks(config.gpu_mem_util, reserve_bytes); });
         size_t min_blocks = free_blocks[0];
         if (config.tp == 2) min_blocks = std::min(min_blocks, free_blocks[1]);
         if (min_blocks < 64 || min_blocks > static_cast<size_t>(std::numeric_limits<int>::max())) throw std::runtime_error("invalid available GPU KV block count");

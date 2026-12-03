@@ -13,6 +13,7 @@ struct ServerConfig {
     int max_context = 131072;
     int prefill_chunk = 2048;
     float gpu_mem_util = 0.88f;
+    float gpu_reserve_gb = -1.0f;
     float cpu_kv_gb = 24.0f;
     int cpu_tail_slots = 128;
     int tree_size = 5;

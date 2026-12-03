@@ -124,3 +124,69 @@ def test_disconnect_cancels(tmp_path):
         server.close()
         await server.wait_closed()
     asyncio.run(run())
+
+
+def test_replica_routing():
+    from i2engine.serve import ReplicaEndpoint, ReplicaRouter, block_hashes
+
+    class Client:
+        connected = True
+        def __init__(self, capacity):
+            self.ready = {'max_context': 200000, 'gpu_kv_tokens': capacity}
+
+    a, b = [ReplicaEndpoint(str(i), Client(1000000)) for i in range(2)]
+    router = ReplicaRouter([a, b])
+    system = list(range(1024))
+    agent_a = system + [1000] * 64
+    agent_b = system + [2000] * 64
+    first, _ = router.select(agent_a, block_hashes(agent_a))
+    second, _ = router.select(agent_b, block_hashes(agent_b))
+    assert (first, second) == (a, b)
+    assert router.select(agent_a + [3] * 32, block_hashes(agent_a + [3] * 32))[0] is a
+    assert router.select(agent_b + [4] * 32, block_hashes(agent_b + [4] * 32))[0] is b
+    small = ReplicaEndpoint('small', Client(115000))
+    large = ReplicaEndpoint('large', Client(500000))
+    router = ReplicaRouter([small, large])
+    prompt = list(range(70000))
+    assert router.select(prompt, block_hashes(prompt))[0] is large
+    # Sticky Turn 2 that outgrows small replica's KV pool must spill to large replica.
+    tiny = ReplicaEndpoint('tiny', Client(25000))
+    big = ReplicaEndpoint('big', Client(500000))
+    router2 = ReplicaRouter([tiny, big])
+    turn1 = list(range(4000))
+    assert router2.select(turn1, block_hashes(turn1))[0] is tiny
+    turn2 = turn1 + list(range(4000, 24000))
+    assert router2.select(turn2, block_hashes(turn2))[0] is big
+
+
+def test_replica_health_metrics(tmp_path):
+    from i2engine.serve import EngineClient, ReplicaEndpoint, ReplicaRouter
+
+    async def run():
+        servers = []
+        endpoints = []
+        for i in range(2):
+            async def engine(reader, writer, index=i):
+                async def send(msg):
+                    writer.write((json.dumps(msg) + '\n').encode())
+                    await writer.drain()
+                await send({'type': 'ready', 'model': 'test', 'max_context': 4096 + index, 'max_batch': 10 + index})
+                while line := await reader.readline():
+                    if json.loads(line)['type'] == 'stats':
+                        await send({'type': 'stats_resp', 'running': index + 1, 'gen_tokens_total': 10 * (index + 1), 'mean_accept_len': index + 1})
+                writer.close()
+            path = str(tmp_path / f'{i}.sock')
+            servers.append(await asyncio.start_unix_server(engine, path))
+            endpoints.append(ReplicaEndpoint(str(i), EngineClient(path)))
+        async with TestClient(TestServer(create_app(router=ReplicaRouter(endpoints)))) as client:
+            health = await (await client.get('/health')).json()
+            assert (health['replicas'], health['max_batch'], health['max_context']) == (2, 21, 4097)
+            metrics = await (await client.get('/metrics')).json()
+            assert metrics['running'] == 3
+            assert metrics['gen_tokens_total'] == 30
+            assert metrics['mean_accept_len'] == 5 / 3
+            assert len(metrics['replicas']) == 2
+        for server in servers:
+            server.close()
+            await server.wait_closed()
+    asyncio.run(run())
