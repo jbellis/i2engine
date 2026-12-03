@@ -124,6 +124,8 @@ struct Inkling2Worker {
     bool sconv_vec4 = true;
     int short_splits = 0;
     int tail_max_a = 0;
+    bool gpu_loop = true;
+    int gpu_chunk = 8;
     bool precomp_bank = true;
     bool fuse_wo_sconv = false;
     float *d_base_topl_val = nullptr, *d_base_partial_val = nullptr;
@@ -283,6 +285,13 @@ struct Inkling2Worker {
     int32_t *d_accept_path=nullptr, *d_accept_len=nullptr, *d_accept_sids=nullptr, *d_accept_pos0=nullptr, *d_kv_positions=nullptr;
     int32_t* d_tree_cu=nullptr;
     bf16** d_visit_caches=nullptr;
+    int32_t *d_state_cur_tok=nullptr, *d_state_cur_pos=nullptr, *d_state_last_aux=nullptr, *d_state_out_len=nullptr, *d_state_out_tokens=nullptr;
+    int32_t *d_state_max_tokens=nullptr, *d_state_active_sids=nullptr;
+    int64_t* d_state_accept_total=nullptr;
+    int32_t* h_state_sync=nullptr;
+    struct FullStepGraphKey { int B, tree_size, kv_bucket, top_l; float tau; };
+    struct FullStepGraphEntry { FullStepGraphKey key; int hits = 0; cudaGraphExec_t exec = nullptr; };
+    std::vector<FullStepGraphEntry> full_step_graphs;
     struct TargetGraphKey { int B, T, max_q_len, num_logits, kv_bucket; bool capture_aux, tree_mode; };
     struct DsparkGraphKey { int B, block_size, tree_size, top_l; float tau; };
     struct TargetGraphEntry { TargetGraphKey key; int hits = 0; cudaGraphExec_t exec = nullptr; };
@@ -299,6 +308,11 @@ struct Inkling2Worker {
               DualGpuComm* comm_ptr, int max_b, int max_seq, int max_tok);
     void destroy();
     void reset_caches();
+
+    void enqueue_forward_target_body(int B, int T, int max_q_len, int num_logits, int kv_bucket, bool capture_aux, bool tree_mode, int32_t* d_token_ids_ptr, int32_t* d_seq_ids_ptr, int32_t* d_positions_ptr, int32_t* d_cu_seqlens_q_ptr, int32_t* d_req_seq_ids_ptr, int32_t* d_start_pos_ptr, int32_t* d_logit_indices_ptr, bool copy_d2h);
+    void enqueue_dspark_propose_body(int B, int block_size, int tree_size, float tree_tau, int32_t* d_token_ids_ptr, int32_t* d_seq_ids_ptr, int32_t* d_positions_ptr, int32_t* d_cu_seqlens_q_ptr, int32_t* d_req_seq_ids_ptr, int32_t* d_start_pos_ptr, int32_t* d_logit_indices_ptr, bool copy_d2h);
+
+    void enqueue_dspark_store_context_device(int T, const int32_t* seq_ids_dev, const int32_t* pos_dev, const int32_t* aux_idx_dev);
 
     // Forward target model on a packed batch of B sequences.
     // `logit_indices` specifies which `num_logits` token positions (0..T-1) to run lm_head + argmax on.

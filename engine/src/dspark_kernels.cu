@@ -294,6 +294,7 @@ __global__ void dspark_ctx_packed_kernel(
     const int t = blockIdx.x;
     const int h = blockIdx.y;
     const int seq = seq_ids[t];
+    if (seq < 0) return;
     const int pos = positions[t];
     const int cache_pos = is_ring ? (pos % kv_stride) : pos;
 

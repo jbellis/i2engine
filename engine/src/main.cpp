@@ -61,6 +61,8 @@ int main(int argc, char** argv) {
     int tail_tree_size = 16;
     float tree_tau = 1.0f;
     float tree_urgency = -1.0f;
+    bool gpu_loop = true;
+    int gpu_chunk = 8;
     int warmup = 1;
     int iters = 3;
     int num_prompts = 8;
@@ -98,6 +100,8 @@ int main(int argc, char** argv) {
         else if (a == "--tail-tree-size") tail_tree_size = std::stoi(next());
         else if (a == "--tree-tau") tree_tau = std::stof(next());
         else if (a == "--tree-urgency") tree_urgency = std::stof(next());
+        else if (a == "--gpu-loop") { auto v=next(); if(v!="0" && v!="1") throw std::runtime_error("--gpu-loop expects 0 or 1"); gpu_loop=(v=="1"); }
+        else if (a == "--gpu-chunk") gpu_chunk=std::stoi(next());
         else if (a == "--warmup") warmup = std::stoi(next());
         else if (a == "--iters") iters = std::stoi(next());
         else if (a == "--num-prompts") num_prompts = std::stoi(next());
@@ -120,6 +124,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (gpu_chunk < 1 || gpu_chunk > 16) { std::cerr << "Invalid gpu chunk\n"; return 2; }
     if ((ar_blocks != 16 && ar_blocks != 24 && ar_blocks != 32) || (short_splits != 0 && short_splits != 3 && short_splits != 4) || tail_max_a < 0) { std::cerr << "Invalid short splits or tail threshold\n"; return 2; }
     if (dp_prefill == "1" && mode != "tp2") throw std::runtime_error("--dp-prefill requires --mode tp2");
     if ((tree_size != 1 && (tree_size < 2 || tree_size > 16)) || tail_tree_size < 2 || tail_tree_size > 16 || !std::isfinite(tree_tau) || tree_tau <= 0 || !std::isfinite(tree_urgency) || (tree_urgency < 0 && tree_urgency != -1)) { std::cerr << "Invalid tree size or temperature\n"; return 2; }
@@ -158,6 +163,7 @@ int main(int argc, char** argv) {
     w0.precomp_bank = w1.precomp_bank = w2.precomp_bank = w3.precomp_bank = precomp_bank;
     w0.fuse_wo_sconv = w1.fuse_wo_sconv = w2.fuse_wo_sconv = w3.fuse_wo_sconv = fuse_wo_sconv;
 
+    for (auto* w : {&w0, &w1, &w2, &w3, &dp0, &dp1}) { w->gpu_loop=gpu_loop; w->gpu_chunk=gpu_chunk; }
     if (mode == "single") {
         w0.init(model_dir, dev0, 1, 0, nullptr, max_b, max_seq_len, max_tok);
     } else if (mode == "dp2") {
