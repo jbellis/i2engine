@@ -1,0 +1,23 @@
+[project]
+name = "i2engine"
+version = "0.1.0"
+description = "High-throughput C++20/CUDA Inkling-2-Mini inference engine and OpenAI serving backend"
+requires-python = ">=3.12,<3.14"
+dependencies = ["aiohttp", "jinja2", "tokenizers"]
+
+[project.scripts]
+i2engine-serve = "i2engine.serve:main"
+
+[dependency-groups]
+dev = ["pytest", "pytest-asyncio"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/i2engine"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
