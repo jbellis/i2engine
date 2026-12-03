@@ -8,11 +8,11 @@ High-throughput C++20/CUDA inference engine and OpenAI-compatible serving backen
 
 ![i2engine vs. stock vLLM benchmark comparison](docs/vs-vllm.svg)
 
-All runs below use identical native `thinkingmachines/Inkling-2-Mini` weights (`inkling2` NVFP4/MXFP8/BF16, BF16 KV cache) and DSpark speculative decoding on the same host (2× RTX PRO 5000 Blackwell 48 GB, plus 1× RTX 4000 Ada 20 GB and 1× RTX A4000 16 GB for the 4-GPU heterogeneous row). Stock vLLM is `0.35.0rc1.dev90+gc38b543e5` with `--gpu-memory-utilization 0.94`, `--max-model-len 131072`, DSpark-7 probabilistic drafting, and prefix caching enabled.
+All runs below use identical native `thinkingmachines/Inkling-2-Mini` weights (`inkling2` NVFP4/MXFP8/BF16, BF16 KV cache) and DSpark speculative decoding on the same host (2× RTX PRO 5000 Blackwell 48 GB, plus 1× RTX 4000 Ada 20 GB and 1× RTX A4000 16 GB for the 4-GPU heterogeneous row). Stock vLLM is `0.35.0rc1.dev90+gc38b543e5` with DSpark-7 probabilistic drafting.
 
 ### 1. 89-Agent Multi-Turn Concurrent Serving (TB2.1 Trace Replay)
 
-Workload: 89 concurrent coding/cyber agents replaying 3 turns each (266 requests, 7.06M prompt tokens, prompt lengths 1.6k–103.6k tokens, `max_completion_tokens=384`, `temperature=1.0`, 150 ms inter-turn think pause). Every configuration completed 266/266 requests with 0 errors.
+Workload: 89 concurrent coding/cyber agents replaying 3 turns each (266 requests, 7.06M prompt tokens, prompt lengths 1.6k–103.6k tokens, `max_completion_tokens=384`, `temperature=1.0`, 150 ms inter-turn think pause). Stock vLLM ran with `--gpu-memory-utilization 0.94`, `--max-model-len 131072`, and automatic prefix caching enabled (`enable_prefix_caching=True`). Every configuration completed 266/266 requests with 0 errors.
 
 | Configuration | GPUs | Turns / min | Wall (s) | Output (tok/s) | Median TTFT | Prefix Cache Hit | GPU KV Pool |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -28,7 +28,7 @@ Workload: 89 concurrent coding/cyber agents replaying 3 turns each (266 requests
 
 ### 2. Offline 8-Stream Batching (2× RTX PRO 5000 Blackwell)
 
-Workload: 8 concurrent streams × 512 generated tokens (`bench/prompts_8.json`, greedy decoding, median of 3 timed iterations after warmup). Stock vLLM baselines are recorded in [bench/vllm_baseline.json](bench/vllm_baseline.json).
+Workload: 8 concurrent streams × 512 generated tokens (`bench/prompts_8.json`, greedy decoding, median of 3 timed iterations after warmup). Stock vLLM baselines are recorded in [bench/vllm_baseline.json](bench/vllm_baseline.json) (`max_model_len=5000`, `prefix_caching=False`, with vLLM TTFT estimated via separate one-token batch timing; `i2engine` measures prefill-to-first-token time directly in the run).
 
 | Configuration | Suite | E2E (tok/s) | Decode (tok/s) | TTFT (ms) |
 |---|---|---:|---:|---:|

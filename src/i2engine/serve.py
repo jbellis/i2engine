@@ -330,7 +330,7 @@ class ReplicaRouter:
             else:
                 max_ctx = max(r.client.ready['max_context'] for _, r in connected)
                 connected = [(i, r) for i, r in connected if r.client.ready['max_context'] >= max_ctx]
-        need_kv = len(tokens) + min(max_tokens, 512) + 64
+        need_kv = len(tokens) + (max_tokens if require_max_tokens else min(max_tokens, 512)) + 64
         fitting = [(i, r) for i, r in connected
                    if int((r.client.ready or {}).get('gpu_kv_tokens') or 1000000) * .88 >= need_kv]
         if fitting:
@@ -760,11 +760,10 @@ def plan_replicas(gpus, avail_ram_gib=None, explicit_groups=None):
         spec['prefill_weight'] = round(max(.15, pw / max(p[0] for p in priors)), 3)
         spec['decode_weight'] = round(max(.15, dw / max(p[1] for p in priors)), 3)
         spec['speed_weight'] = round((spec['prefill_weight'] + spec['decode_weight']) / 2, 3)
-        spec['cpu_kv_gb'], spec['cpu_tail_slots'] = (8.0, 112) if cap else (12.0, 112 if len(specs) == 1 else 72)
+        spec['cpu_kv_gb'], spec['cpu_tail_slots'] = (8.0, 96) if cap else (12.0, 112 if len(specs) == 1 else 64)
     ram = 64.0 if avail_ram_gib is None else avail_ram_gib
-    tail_gib = .185 if len(specs) == 1 else .10
-    budget = max(4.0, min(ram * .85, ram - 6.0))
-    footprint = sum(s['cpu_kv_gb'] + s['cpu_tail_slots'] * tail_gib for s in specs)
+    budget = max(4.0, min(ram * .80, ram - 6.0))
+    footprint = sum(s['cpu_kv_gb'] + s['cpu_tail_slots'] * .185 for s in specs)
     scale = min(1.0, budget / footprint)
     for spec in specs:
         spec['cpu_kv_gb'] = max(1.0, round(spec['cpu_kv_gb'] * scale, 2))
@@ -772,20 +771,29 @@ def plan_replicas(gpus, avail_ram_gib=None, explicit_groups=None):
     return specs
 
 
+def _pci_bus_key(bus_id):
+    return tuple(int(part, 16) for part in bus_id.strip().replace('.', ':').split(':'))
+
+
 def auto_replica_specs(a, explicit_groups=None):
     env = {**os.environ, 'CUDA_DEVICE_ORDER': 'PCI_BUS_ID'}
     visible_env = os.environ.get('CUDA_VISIBLE_DEVICES')
-    for fields in ('index,uuid,memory.total,compute_cap,clocks.max.memory,name', 'index,uuid,memory.total,compute_cap'):
+    for fields in ('pci.bus_id,uuid,memory.total,compute_cap,clocks.max.memory,name', 'pci.bus_id,uuid,memory.total,compute_cap'):
         try:
             output = subprocess.run(['nvidia-smi', '--query-gpu=' + fields, '--format=csv,noheader,nounits'], capture_output=True, text=True, check=True, timeout=5, env=env).stdout
-            gpus = []
+            rows = []
             for line in output.splitlines():
                 parts = [v.strip() for v in line.split(',', 5)]
                 if len(parts) != (6 if 'name' in fields else 4):
                     raise ValueError('invalid GPU data')
-                gpus.append(GpuInfo(int(parts[0]), int(parts[2]), float(parts[3]), float(parts[4]) if len(parts) == 6 else 0.0, parts[5] if len(parts) == 6 else '', parts[1]))
-            if not gpus or len({g.index for g in gpus}) != len(gpus):
+                rows.append((_pci_bus_key(parts[0]), parts))
+            if not rows or len({k for k, _ in rows}) != len(rows):
                 raise ValueError('missing or duplicate GPUs')
+            rows.sort(key=lambda item: item[0])
+            gpus = [
+                GpuInfo(ordinal, int(p[2]), float(p[3]), float(p[4]) if len(p) == 6 else 0.0, p[5] if len(p) == 6 else '', p[1])
+                for ordinal, (_, p) in enumerate(rows)
+            ]
             gpus = _map_visible_gpus(gpus, visible_env)
             return plan_replicas(gpus, _available_host_ram_gib(), explicit_groups)
         except (OSError, subprocess.SubprocessError, ValueError, KeyError):

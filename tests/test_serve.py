@@ -235,13 +235,13 @@ def test_hardware_replica_plans():
     assert len(s5090) == 1 and s5090[0]['tp'] == 1 and s5090[0]['max_batch'] == 12
     assert plan_replicas([gpu(0, 24, 8.9)], 64) == []
     rig = [gpu(0, 20, 8.9, 9001), gpu(1, 47.79, 12, 14001), gpu(2, 15.99, 8.6, 7001), gpu(3, 47.79, 12, 14001)]
-    specs = plan_replicas(rig, 80)
+    specs = plan_replicas(rig, 100)
     assert [(s['devices'], s['tp'], s['max_batch'], s['prefill_chunk']) for s in specs] == [
         ('1', 1, 24, 4096), ('3', 1, 24, 4096), ('0,2', 2, 10, 2048),
     ]
     assert specs[0]['soft_prompt_cap'] is None and specs[2]['soft_prompt_cap'] == 23552
     assert 0.40 <= specs[2]['prefill_weight'] <= 0.50 and 0.75 <= specs[2]['decode_weight'] <= 0.90
-    assert [(s['cpu_kv_gb'], s['cpu_tail_slots']) for s in specs] == [(12.0, 72), (12.0, 72), (8.0, 112)]
+    assert [(s['cpu_kv_gb'], s['cpu_tail_slots']) for s in specs] == [(12.0, 64), (12.0, 64), (8.0, 96)]
     h100 = plan_replicas([gpu(0, 80, 9), gpu(1, 24, 8.9, 10501), gpu(2, 24, 8.9, 10501)], 128)
     assert [(s['devices'], s['tp'], s['max_batch'], s['soft_prompt_cap']) for s in h100] == [
         ('0', 1, 32, None), ('1,2', 2, 24, None),
@@ -252,18 +252,18 @@ def test_hardware_replica_plans():
     assert [s['devices'] for s in plan_replicas([gpu(0, 48, 12), gpu(1, 16, 8.6)])] == ['0']
     mixed4 = plan_replicas([gpu(0, 24, 8.6), gpu(1, 24, 8.9), gpu(2, 24, 8.6), gpu(3, 24, 8.9)])
     assert [s['devices'] for s in mixed4] == ['1,3', '0,2']
-    explicit = plan_replicas(rig, 80, explicit_groups=[['1', '3'], ['0', '2']])
+    explicit = plan_replicas(rig, 100, explicit_groups=[['1', '3'], ['0', '2']])
     assert [(s['devices'], s['tp'], s['max_batch']) for s in explicit] == [('1,3', 2, 24), ('0,2', 2, 10)]
     constrained = plan_replicas(rig, 24)
     assert all(a['cpu_kv_gb'] < b['cpu_kv_gb'] and a['cpu_tail_slots'] < b['cpu_tail_slots'] for a, b in zip(constrained, specs))
-    assert sum(s['cpu_kv_gb'] + s['cpu_tail_slots'] * 0.10 for s in constrained) <= 18.5
+    assert sum(s['cpu_kv_gb'] + s['cpu_tail_slots'] * 0.185 for s in constrained) <= 18.5
     # Unsupported architectures (< sm_80) and tiny display cards (< 13.5 GiB) never drop eligible TP=1 cards.
     with_v100 = plan_replicas([gpu(0, 48, 8.9), gpu(1, 32, 7.0)], 64)
     assert [(s['devices'], s['tp']) for s in with_v100] == [('0', 1)]
     assert plan_replicas([gpu(0, 32, 7.0)], 64) == []
     with_display = plan_replicas([GpuInfo(0, 27000, 8.9), GpuInfo(1, 8192, 8.9)], 64)
     assert [(s['devices'], s['tp']) for s in with_display] == [('0', 1)]
-    # Heterogeneous max_context replicas prefer a replica that fits prompt + requested max_tokens.
+    # Heterogeneous max_context and KV pool routing uses prompt + explicit max_tokens.
     from i2engine.serve import ReplicaEndpoint, ReplicaRouter
     from types import SimpleNamespace
     c_small = SimpleNamespace(connected=True, ready={'max_context': 4096, 'gpu_kv_tokens': 100000})
@@ -273,6 +273,14 @@ def test_hardware_replica_plans():
     r_ctx = ReplicaRouter([ep_small, ep_large])
     picked, _ = r_ctx.select([1] * 3900, [], max_tokens=1000, require_max_tokens=True)
     assert picked is ep_large
+    c_kv_small = SimpleNamespace(connected=True, ready={'max_context': 131072, 'gpu_kv_tokens': 110000})
+    c_kv_large = SimpleNamespace(connected=True, ready={'max_context': 131072, 'gpu_kv_tokens': 512000})
+    ep_kv_s = ReplicaEndpoint('kvs', c_kv_small)
+    ep_kv_l = ReplicaEndpoint('kvl', c_kv_large)
+    r_kv = ReplicaRouter([ep_kv_s, ep_kv_l])
+    r_kv._record_hash(12345, 0)
+    picked_kv, _ = r_kv.select([1] * 80000, [12345], max_tokens=40000, require_max_tokens=True)
+    assert picked_kv is ep_kv_l
     # CUDA_VISIBLE_DEVICES remaps physical indices/UUIDs to CUDA ordinals 0..k-1.
     from i2engine.serve import _map_visible_gpus
     tagged = [
@@ -287,6 +295,11 @@ def test_hardware_replica_plans():
     assert [(g.index, g.uuid) for g in _map_visible_gpus(tagged, 'GPU-bbbb')] == [(0, 'GPU-bbbb')]
     assert _map_visible_gpus(tagged, '') == [] and _map_visible_gpus(tagged, 'none') == []
     assert len(_map_visible_gpus(tagged, 'all')) == 4
+    # PCI bus ID sorting maps unordered NVML rows to CUDA_DEVICE_ORDER=PCI_BUS_ID ordinals.
+    from i2engine.serve import _pci_bus_key
+    assert sorted(['00000000:C1:00.0', '00000000:11:00.0', '00000000:F1:00.0', '00000000:21:00.0'], key=_pci_bus_key) == [
+        '00000000:11:00.0', '00000000:21:00.0', '00000000:C1:00.0', '00000000:F1:00.0',
+    ]
 
 
 def test_adaptive_busy_time_weights(monkeypatch):
