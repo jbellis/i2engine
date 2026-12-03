@@ -98,10 +98,18 @@ class WorkerPool {
     unsigned generation_ = 0;
     int remaining_ = 0;
     bool stopping_ = false;
+    int single_device_ = -1;
+    bool single_thread_ = false;
     std::exception_ptr error_;
 public:
     explicit WorkerPool(const std::vector<int>& devices) {
         for (size_t i = 0; i < devices.size(); ++i) workers_.push_back(std::make_unique<Inkling2Worker>());
+        if (devices.size() == 1) {
+            single_device_ = devices[0]; single_thread_ = true;
+            cudaError_t err = cudaSetDevice(single_device_);
+            if (err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
+            return;
+        }
         try {
             for (size_t i = 0; i < devices.size(); ++i) threads_.emplace_back([this, i, dev=devices[i]] {
                 unsigned seen = 0;
@@ -130,6 +138,7 @@ public:
     }
     ~WorkerPool() { shutdown(); }
     template<class F> void run_all(F f) {
+        if (single_thread_) { f(0, *workers_[0]); return; }
         std::unique_lock lock(mu_);
         task_ = f; remaining_ = static_cast<int>(workers_.size()); error_ = nullptr; ++generation_;
         start_.notify_all();
@@ -211,7 +220,7 @@ int run_server(const ServerConfig& config) {
                 try { pool.run_all([&](int r, Inkling2Worker& w) { for(auto e:events[r]) if(e) cudaEventDestroy(e); if (bt[r]) cudaFreeHost(bt[r]); w.destroy(); }); } catch (...) {}
             }
         } guard{pool, bt, events};
-        pool.run_all([&](int r, Inkling2Worker& w) { w.init(config.model, config.devices[r], config.tp, r, config.tp == 2 ? &comm : nullptr, config.max_batch, config.max_context, max_tok, -1); w.cublas.enable_autotune = false; w.markov_top_l = 64; });
+        pool.run_all([&](int r, Inkling2Worker& w) { w.init(config.model, config.devices[r], config.tp, r, config.tp == 2 ? &comm : nullptr, config.max_batch, config.max_context, max_tok, -1); w.cublas.enable_autotune = false; w.markov_top_l = 64; w.det_w2 = false; });
         size_t free_blocks[2]{};
         const size_t reserve_bytes = (config.gpu_reserve_gb >= 0.0f) ? static_cast<size_t>(double(config.gpu_reserve_gb) * 1024.0 * 1024.0 * 1024.0) : (3ULL << 30);
         pool.run_all([&](int r, Inkling2Worker& w) { free_blocks[r] = w.estimate_free_kv_blocks(config.gpu_mem_util, reserve_bytes); });

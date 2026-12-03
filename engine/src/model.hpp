@@ -337,7 +337,7 @@ struct Inkling2Worker {
     int32_t *d_state_max_tokens=nullptr, *d_state_active_sids=nullptr;
     int64_t* d_state_accept_total=nullptr;
     int32_t* h_state_sync=nullptr;
-    struct ServingStepGraphKey { int B, tree_size, kv_bucket, top_l; float tau; };
+    struct ServingStepGraphKey { int B, tree_size, kv_bucket, top_l; float tau; bool compute_argmax; };
     struct ServingStepGraphEntry { ServingStepGraphKey key; int hits = 0; cudaGraphExec_t exec = nullptr; };
     std::vector<ServingStepGraphEntry> serving_step_graphs;
     struct FullStepGraphKey { int B, tree_size, kv_bucket, top_l; float tau; };
@@ -378,7 +378,7 @@ struct Inkling2Worker {
                              std::vector<std::vector<int32_t>>& accepted_tokens_out,
                              int64_t* accept_len_sum = nullptr);
 
-    void enqueue_forward_target_body(int B, int T, int max_q_len, int num_logits, int kv_bucket, bool capture_aux, bool tree_mode, int32_t* d_token_ids_ptr, int32_t* d_seq_ids_ptr, int32_t* d_positions_ptr, int32_t* d_cu_seqlens_q_ptr, int32_t* d_req_seq_ids_ptr, int32_t* d_start_pos_ptr, int32_t* d_logit_indices_ptr, bool copy_d2h);
+    void enqueue_forward_target_body(int B, int T, int max_q_len, int num_logits, int kv_bucket, bool capture_aux, bool tree_mode, int32_t* d_token_ids_ptr, int32_t* d_seq_ids_ptr, int32_t* d_positions_ptr, int32_t* d_cu_seqlens_q_ptr, int32_t* d_req_seq_ids_ptr, int32_t* d_start_pos_ptr, int32_t* d_logit_indices_ptr, bool copy_d2h, bool compute_argmax = true);
     void enqueue_dspark_propose_body(int B, int block_size, int tree_size, float tree_tau, int kv_bucket, int32_t* d_token_ids_ptr, int32_t* d_seq_ids_ptr, int32_t* d_positions_ptr, int32_t* d_cu_seqlens_q_ptr, int32_t* d_req_seq_ids_ptr, int32_t* d_start_pos_ptr, int32_t* d_logit_indices_ptr, bool copy_d2h);
 
     void enqueue_dspark_store_context_device(int T, const int32_t* seq_ids_dev, const int32_t* pos_dev, const int32_t* aux_idx_dev);

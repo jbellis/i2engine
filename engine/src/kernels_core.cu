@@ -258,6 +258,12 @@ __global__ void sampling_probe(const bf16* x,const SamplingRow* rows,float* out,
     for(int v=t;v<V/width;v+=blockDim.x){int4 pack;const bf16* el;if(width==8){pack=reinterpret_cast<const int4*>(ptr)[v];el=reinterpret_cast<const bf16*>(&pack);}else el=ptr+v;for(int k=0;k<width;++k){int global=off+v*width+k;if(global>=unpad)continue;float raw=__bfloat162float(el[k]),z=(cap>0?cap*tanhf(raw*ic):raw)*it;if(!isfinite(z))continue;float p=__expf(z-r.lse);if(z>r.tau)gt+=p;else if(z==r.tau){eq+=p;if(global<=r.cut)le+=p;}}}
     for(int d=16;d;d>>=1){gt+=__shfl_xor_sync(0xffffffff,gt,d);eq+=__shfl_xor_sync(0xffffffff,eq,d);le+=__shfl_xor_sync(0xffffffff,le,d);}if(!(t&31)){a[t/32]=gt;b[t/32]=eq;c[t/32]=le;}__syncthreads();if(t<32){gt=t<16?a[t]:0;eq=t<16?b[t]:0;le=t<16?c[t]:0;for(int d=16;d;d>>=1){gt+=__shfl_xor_sync(0xffffffff,gt,d);eq+=__shfl_xor_sync(0xffffffff,eq,d);le+=__shfl_xor_sync(0xffffffff,le,d);}if(!t){out[3*row]=gt;out[3*row+1]=eq;out[3*row+2]=le;}}
 }
+__global__ void sampling_gather_z(const bf16* x,const SamplingRow* rows,const int* ids,float* out,int V,int off,int unpad,float cap,int n) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x; if(i>=n)return;
+    SamplingRow r=rows[i]; int v=ids[i]-off;
+    out[i]=(v>=0 && v<V) ? sample_z(x,r,v,V,off,unpad,cap) : -INFINITY;
+}
+void launch_sampling_gather_z(const bf16*x,const SamplingRow*r,const int*ids,float*o,int n,int V,int off,int unpad,float cap,cudaStream_t s) { if(n) sampling_gather_z<<<(n+127)/128,128,0,s>>>(x,r,ids,o,V,off,unpad,cap,n); }
 __global__ void sampling_gather(const bf16* x,const SamplingRow* rows,const int* ids,float* out,int V,int off,int unpad,float cap,int n) {
     int i=blockIdx.x*blockDim.x+threadIdx.x; if(i>=n)return; SamplingRow r=rows[i];int v=ids[i]-off;float p=0;
     if(v>=0&&v<V){float z=sample_z(x,r,v,V,off,unpad,cap);if(isfinite(z)&&(z>r.tau||(z==r.tau&&ids[i]<=r.cut)))p=expf(z-r.lse)/r.mass;}

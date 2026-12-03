@@ -1,8 +1,8 @@
 """Inkling prompt rendering and incremental response parsing."""
 import codecs
-import copy
 import json
 import uuid
+import weakref
 from pathlib import Path
 
 from jinja2 import Environment, nodes
@@ -34,26 +34,35 @@ class InklingFormatter:
         self.template = env.from_string((model_dir / 'chat_template.jinja').read_text())
 
     def render_prompt(self, messages, tools=None, reasoning_effort=None):
-        messages = copy.deepcopy(messages)
-        for msg in messages:
+        normalized = []
+        for raw_msg in messages:
+            msg = dict(raw_msg)
             if msg.get('role') == 'developer':
                 msg['role'] = 'system'
             msg.setdefault('content', None)
             if msg.get('role') == 'assistant':
                 if msg.get('reasoning_content') is None and 'reasoning' in msg:
                     msg['reasoning_content'] = msg['reasoning']
-                for call in msg.get('tool_calls') or []:
-                    fn = call['function']
-                    args = fn.get('arguments') or {}
-                    if isinstance(args, str):
-                        try:
-                            args = json.loads(args)
-                        except ValueError as exc:
-                            raise ValueError('Invalid tool call arguments JSON') from exc
-                    if not isinstance(args, dict):
-                        raise ValueError('Tool call arguments must be an object')
-                    fn['arguments'] = args
-        return self.template.render(messages=messages, tools=tools, reasoning_effort=reasoning_effort)
+                raw_calls = msg.get('tool_calls')
+                if raw_calls:
+                    calls = []
+                    for raw_call in raw_calls:
+                        call = dict(raw_call)
+                        fn = dict(call['function'])
+                        args = fn.get('arguments') or {}
+                        if isinstance(args, str):
+                            try:
+                                args = json.loads(args)
+                            except ValueError as exc:
+                                raise ValueError('Invalid tool call arguments JSON') from exc
+                        if not isinstance(args, dict):
+                            raise ValueError('Tool call arguments must be an object')
+                        fn['arguments'] = args
+                        call['function'] = fn
+                        calls.append(call)
+                    msg['tool_calls'] = calls
+            normalized.append(msg)
+        return self.template.render(messages=normalized, tools=tools, reasoning_effort=reasoning_effort)
 
     def encode_prompt(self, messages, tools=None, reasoning_effort=None):
         return self.tokenizer.encode(self.render_prompt(messages, tools, reasoning_effort), add_special_tokens=False).ids
@@ -71,6 +80,52 @@ def _byte_decoder():
     return dict(zip(map(chr, chars), values))
 
 
+_BYTE_MAP = _byte_decoder()
+_TOKENIZER_META = weakref.WeakKeyDictionary()
+_TOKENIZER_META_FALLBACK = {}
+
+
+def _get_tokenizer_meta(tokenizer):
+    try:
+        meta = _TOKENIZER_META.get(tokenizer)
+    except TypeError:
+        meta = _TOKENIZER_META_FALLBACK.get(id(tokenizer))
+    if meta is not None:
+        return meta
+    ids = {
+        tokenizer.token_to_id(name): state
+        for name, state in [
+            ('<|message_model|>', 'HEADER'),
+            ('<|content_thinking|>', 'REASONING'),
+            ('<|content_text|>', 'CONTENT'),
+            ('<|content_tool_error|>', 'CONTENT'),
+            ('<|content_invoke_tool_text|>', 'CONTENT'),
+            ('<|content_invoke_tool_json|>', 'TOOL_JSON'),
+        ]
+    }
+    end = tokenizer.token_to_id('<|end_message|>')
+    eos_id = tokenizer.token_to_id('<|content_model_end_sampling|>')
+    special_ids = {
+        tid for tid, tok in tokenizer.get_added_tokens_decoder().items()
+        if getattr(tok, 'special', False)
+    }
+    meta = (ids, end, eos_id, special_ids, {})
+    try:
+        _TOKENIZER_META[tokenizer] = meta
+    except TypeError:
+        _TOKENIZER_META_FALLBACK[id(tokenizer)] = meta
+    return meta
+
+
+def _append_event(events, key, value):
+    if not value:
+        return
+    if events and len(events[-1]) == 1 and key in events[-1]:
+        events[-1][key] += value
+    else:
+        events.append({key: value})
+
+
 class InklingStreamParser:
     def __init__(self, tokenizer, stop=None):
         self.tokenizer = tokenizer
@@ -85,23 +140,23 @@ class InklingStreamParser:
         self.tool_tokens = []
         self.index = 0
         self.decoder = codecs.getincrementaldecoder('utf-8')('replace')
-        self.byte_map = _byte_decoder()
-        self.ids = {tokenizer.token_to_id(name): state for name, state in [('<|message_model|>', 'HEADER'), ('<|content_thinking|>', 'REASONING'), ('<|content_text|>', 'CONTENT'), ('<|content_tool_error|>', 'CONTENT'), ('<|content_invoke_tool_text|>', 'CONTENT'), ('<|content_invoke_tool_json|>', 'TOOL_JSON')]}
-        self.end = tokenizer.token_to_id('<|end_message|>')
-        self.eos_id = tokenizer.token_to_id('<|content_model_end_sampling|>')
-        self.special_ids = {tid for tid, tok in tokenizer.get_added_tokens_decoder().items() if getattr(tok, 'special', False)}
+        self.byte_map = _BYTE_MAP
+        self.ids, self.end, self.eos_id, self.special_ids, self._token_bytes = _get_tokenizer_meta(tokenizer)
 
     def _content(self, value, final=False):
         self.pending += value
-        found = [(self.pending.find(s), s) for s in self.stops if s in self.pending]
-        if found:
-            pos, _ = min(found)
-            value, self.pending = self.pending[:pos], ''
-            self.stopped = True
+        if self.stops:
+            found = [(self.pending.find(s), s) for s in self.stops if s in self.pending]
+            if found:
+                pos, _ = min(found)
+                value, self.pending = self.pending[:pos], ''
+                self.stopped = True
+            else:
+                keep = 0 if final else max(len(s) - 1 for s in self.stops)
+                cut = max(0, len(self.pending) - keep)
+                value, self.pending = self.pending[:cut], self.pending[cut:]
         else:
-            keep = 0 if final else max((len(s) - 1 for s in self.stops), default=0)
-            cut = max(0, len(self.pending) - keep)
-            value, self.pending = self.pending[:cut], self.pending[cut:]
+            value, self.pending = self.pending, ''
         return [{'content': value}] if value else []
 
     def _flush(self, length=False):
@@ -131,11 +186,18 @@ class InklingStreamParser:
 
     def feed(self, tokens):
         events = []
+        byte_map = self.byte_map
+        token_bytes = self._token_bytes
         for token in tokens:
             if self.stopped or self.eos:
                 break
             if token == self.end or token == self.eos_id or token in self.ids:
-                events += self._flush()
+                for ev in self._flush():
+                    if len(ev) == 1 and ('content' in ev or 'reasoning_content' in ev):
+                        k, v = next(iter(ev.items()))
+                        _append_event(events, k, v)
+                    else:
+                        events.append(ev)
                 if token == self.eos_id:
                     self.eos = True
                     self.state = 'IDLE'
@@ -151,16 +213,20 @@ class InklingStreamParser:
                     continue
                 if self.state == 'REASONING':
                     self.reasoning_tokens += 1
-                piece = self.tokenizer.id_to_token(token) or ''
-                if all(c in self.byte_map for c in piece):
-                    data = bytes(self.byte_map[c] for c in piece)
-                else:
-                    data = piece.encode('utf-8')
+                data = token_bytes.get(token)
+                if data is None:
+                    piece = self.tokenizer.id_to_token(token) or ''
+                    if all(c in byte_map for c in piece):
+                        data = bytes(byte_map[c] for c in piece)
+                    else:
+                        data = piece.encode('utf-8')
+                    token_bytes[token] = data
                 value = self.decoder.decode(data)
                 if self.state == 'CONTENT':
-                    events += self._content(value)
+                    for ev in self._content(value):
+                        _append_event(events, 'content', ev['content'])
                 elif value:
-                    events.append({'reasoning_content': value})
+                    _append_event(events, 'reasoning_content', value)
         return events
 
     def finish(self, finish_reason='stop'):

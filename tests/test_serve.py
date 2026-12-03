@@ -157,6 +157,42 @@ def test_replica_routing():
     assert router2.select(turn1, block_hashes(turn1))[0] is tiny
     turn2 = turn1 + list(range(4000, 24000))
     assert router2.select(turn2, block_hashes(turn2))[0] is big
+    # Heterogeneous routing: large prompts always route to large-VRAM replicas,
+    # while shorter prompts spread across all replicas once large replicas carry load.
+    fast0 = ReplicaEndpoint('fast0', Client(500000), speed_weight=1.0, prefill_weight=1.0, decode_weight=1.0)
+    fast1 = ReplicaEndpoint('fast1', Client(500000), speed_weight=1.0, prefill_weight=1.0, decode_weight=1.0)
+    spec = ReplicaEndpoint('spec', Client(112000), speed_weight=0.42, prefill_weight=0.28, decode_weight=0.62, soft_prompt_cap=24000)
+    hetero = ReplicaRouter([fast0, fast1, spec])
+    long0 = [50000 + i for i in range(40000)]
+    long1 = [90000 + i for i in range(40000)]
+    assert hetero.select(long0, block_hashes(long0))[0] is fast0
+    assert hetero.select(long1, block_hashes(long1))[0] is fast1
+    short0 = [9000 + i for i in range(3000)]
+    assert hetero.select(short0, block_hashes(short0))[0] is spec
+
+
+def test_stream_parser_coalescing_and_immutability():
+    from i2engine.inkling_format import InklingStreamParser
+
+    fmt = InklingFormatter()
+    orig = [
+        {'role': 'developer', 'content': 'sys'},
+        {'role': 'assistant', 'reasoning': 'r', 'tool_calls': [{'id': 'c1', 'type': 'function', 'function': {'name': 'f', 'arguments': '{"a": 1}'}}]},
+        {'role': 'user', 'content': 'hi'},
+    ]
+    snapshot = json.dumps(orig, sort_keys=True)
+    rendered = fmt.render_prompt(orig)
+    assert json.dumps(orig, sort_keys=True) == snapshot
+    assert '<|content_thinking|>r' in rendered
+    parser = InklingStreamParser(fmt.tokenizer, stop='STOP')
+    ids = fmt.tokenizer.encode(
+        '<|content_thinking|>alpha beta gamma<|end_message|>'
+        '<|content_text|>hello world STOP ignored<|end_message|>',
+        add_special_tokens=False,
+    ).ids
+    events = parser.feed(ids)
+    assert events == [{'reasoning_content': 'alpha beta gamma'}, {'content': 'hello world '}]
+    assert parser.stopped is True
 
 
 def test_replica_health_metrics(tmp_path):

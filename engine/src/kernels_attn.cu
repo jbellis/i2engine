@@ -189,6 +189,14 @@ __device__ __forceinline__ void relative_mma(const __nv_bfloat16 (*r)[16],
         out[row1*cols+col+tg*2]=x2; out[row1*cols+col+tg*2+1]=x3;
     }
 }
+__device__ __forceinline__ int seq_eff_splits(const AttentionParams& p, int b, int qstart, int qlen, int splits, bool draft) {
+    if (splits <= 1 || p.global_layer_idx < 0) return splits;
+    bool tree = !draft && p.tree_mask != nullptr;
+    int blk_last = draft ? (p.start_pos[b] + 7) : (p.start_pos[b] + (tree ? qlen : min(qstart + BQ, qlen)) - 1);
+    int count = blk_last + 1;
+    return max(1, min(splits, (count + 1023) / 1024));
+}
+
 // Two warps cover eight tokens and their three grouped query heads.
 __global__ void attention_tensor(AttentionParams p, int splits, float* tmp, bool draft) {
     __shared__ __align__(16) __nv_bfloat16 sq[32][136], skbuf[2][16][136], svbuf[2][16][136];
@@ -200,16 +208,18 @@ __global__ void attention_tensor(AttentionParams p, int splits, float* tmp, bool
     if (qstart >= qlen) return;
     int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, gid = lane / 4, tg = lane % 4;
     int split = blockIdx.z;
+    int eff_splits = seq_eff_splits(p, b, qstart, qlen, splits, draft);
+    if (split >= eff_splits) return;
     bool tree = !draft && p.tree_mask != nullptr;
     int blk_first = p.is_local ? max(0, p.start_pos[b] + (draft ? -1024 : (tree ? 0 : qstart) - 1023)) : 0;
     int blk_last = draft ? p.start_pos[b] + 7 : p.start_pos[b] + (tree ? qlen : min(qstart + BQ, qlen)) - 1;
     int count = blk_last - blk_first + 1;
-    int begin = blk_first + int(int64_t(count) * split / splits);
-    int end = blk_first + int(int64_t(count) * (split + 1) / splits);
-    if (splits > 1 && p.global_layer_idx >= 0 && blk_first == 0 && count >= splits * 32) {
+    int begin = blk_first + int(int64_t(count) * split / eff_splits);
+    int end = blk_first + int(int64_t(count) * (split + 1) / eff_splits);
+    if (eff_splits > 1 && p.global_layer_idx >= 0 && blk_first == 0 && count >= eff_splits * 32) {
         int num_pages = (count + 31) / 32;
-        begin = int(int64_t(num_pages) * split / splits) * 32;
-        end = min(blk_last + 1, int(int64_t(num_pages) * (split + 1) / splits) * 32);
+        begin = int(int64_t(num_pages) * split / eff_splits) * 32;
+        end = min(blk_last + 1, int(int64_t(num_pages) * (split + 1) / eff_splits) * 32);
     }
     for (int i = tid; i < 32 * 16; i += 64) {
         int row = i / 16, col = i % 16, qi = qstart + row / 3;
@@ -241,6 +251,69 @@ __global__ void attention_tensor(AttentionParams p, int splits, float* tmp, bool
     int rows[2] = {warp*16+gid, warp*16+gid+8};
     constexpr float scale = 0.08838834764831845f * 1.4426950408889634f;
     constexpr float log2e = 1.4426950408889634f;
+    int far_end=begin;
+    int far_limit=draft ? (p.start_pos[b]-1) : (p.start_pos[b]-1024);
+    if (!p.is_local && p.global_layer_idx >= 0 && (begin & 15) == 0 && far_limit >= begin+15 && end >= begin+16) {
+        int max_far=min(end,far_limit+1);
+        far_end=begin+((max_far-begin)&~15);
+    }
+    if (far_end>begin) {
+        issue_global_tile(p,b,kvh,begin,16,skbuf[0],svbuf[0]);
+        cp_async_wait0();
+        __syncthreads();
+    }
+    for (int base=begin; base<far_end; base+=16) {
+        int stage=((base-begin)/16)&1;
+        auto sk=stage ? skbuf[1] : skbuf[0];
+        auto sv=stage ? svbuf[1] : svbuf[0];
+        if (base+16<far_end) issue_global_tile(p,b,kvh,base+16,16,stage ? skbuf[0] : skbuf[1],stage ? svbuf[0] : svbuf[1]);
+        float s[2][4] = {};
+        #pragma unroll
+        for (int d=0; d<128; d+=16) {
+            uint32_t a0,a1,a2,a3;
+            ldmatrix_x4(a0,a1,a2,a3,&sq[warp*16+(lane%16)][d+(lane/16)*8]);
+            #pragma unroll
+            for (int half=0; half<2; half+=2) {
+                uint32_t b0,b1,b2,b3;
+                ldmatrix_x4(b0,b1,b2,b3,&sk[half*8+(lane/16)*8+(lane%8)][d+((lane/8)%2)*8]);
+                mma_bf16_m16n8k16(s[half][0],s[half][1],s[half][2],s[half][3],a0,a1,a2,a3,b0,b1,s[half][0],s[half][1],s[half][2],s[half][3]);
+                mma_bf16_m16n8k16(s[half+1][0],s[half+1][1],s[half+1][2],s[half+1][3],a0,a1,a2,a3,b2,b3,s[half+1][0],s[half+1][1],s[half+1][2],s[half+1][3]);
+            }
+        }
+        #pragma unroll
+        for (int h=0;h<2;++h) for (int j=0;j<4;++j) s[h][j]*=scale;
+        float prob[2][4];
+        #pragma unroll
+        for (int row=0;row<2;++row) {
+            int ix=row*2;
+            float rm=fmaxf(fmaxf(s[0][ix],s[0][ix+1]),fmaxf(s[1][ix],s[1][ix+1]));
+            rm=fmaxf(rm,__shfl_xor_sync(FULL,rm,1)); rm=fmaxf(rm,__shfl_xor_sync(FULL,rm,2));
+            float ps=0;
+            float nm=fmaxf(m[row],rm);
+            float alpha=(base > begin) ? exp2f(m[row]-nm) : 0.0f;
+            l[row]*=alpha;
+            #pragma unroll
+            for (int dt=0;dt<16;++dt) { o[dt][ix]*=alpha; o[dt][ix+1]*=alpha; }
+            #pragma unroll
+            for (int j=0;j<4;++j) { prob[row][j]=exp2f(s[j/2][ix+j%2]-nm); ps+=prob[row][j]; }
+            ps+=__shfl_xor_sync(FULL,ps,1); ps+=__shfl_xor_sync(FULL,ps,2);
+            l[row]+=ps; m[row]=nm;
+        }
+        uint32_t a0=pack_probs(prob[0][0],prob[0][1]);
+        uint32_t a1=pack_probs(prob[1][0],prob[1][1]);
+        uint32_t a2=pack_probs(prob[0][2],prob[0][3]);
+        uint32_t a3=pack_probs(prob[1][2],prob[1][3]);
+        #pragma unroll
+        for (int dt=0;dt<16;dt+=2) {
+            uint32_t b0,b1,b2,b3;
+            ldmatrix_x4_trans(b0,b1,b2,b3,&sv[lane%16][(dt+lane/16)*8]);
+            mma_bf16_m16n8k16(o[dt][0],o[dt][1],o[dt][2],o[dt][3],a0,a1,a2,a3,b0,b1,o[dt][0],o[dt][1],o[dt][2],o[dt][3]);
+            mma_bf16_m16n8k16(o[dt+1][0],o[dt+1][1],o[dt+1][2],o[dt+1][3],a0,a1,a2,a3,b2,b3,o[dt+1][0],o[dt+1][1],o[dt+1][2],o[dt+1][3]);
+        }
+        if (base+16<far_end) { cp_async_wait0(); __syncthreads(); }
+    }
+    if (far_end>begin && far_end<end) __syncthreads();
+    if (far_end < end) {
     int qis[2], depths[2], positions[2], firsts[2], lasts[2];
     uint32_t masks[2];
     #pragma unroll
@@ -253,26 +326,9 @@ __global__ void attention_tensor(AttentionParams p, int splits, float* tmp, bool
         firsts[row]=p.is_local ? max(0,draft ? p.start_pos[b]-1024 : positions[row]-1023) : 0;
         lasts[row]=draft ? p.start_pos[b]+7 : positions[row];
     }
-    int far_end=begin;
-    int far_limit=draft ? (p.start_pos[b]-1) : (p.start_pos[b]-1024);
-    if (!p.is_local && p.global_layer_idx >= 0 && (begin & 15) == 0 && far_limit >= begin+15 && end >= begin+16) {
-        int max_far=min(end,far_limit+1);
-        far_end=begin+((max_far-begin)&~15);
-    }
-    if (far_end>begin) {
-        issue_global_tile(p,b,kvh,begin,16,skbuf[0],svbuf[0]);
-        cp_async_wait0();
-        __syncthreads();
-    }
-    for (int base = begin; base < end; base += 16) {
-        bool far=base<far_end;
-        int stage=((base-begin)/16)&1;
-        auto sk=far && stage ? skbuf[1] : skbuf[0];
-        auto sv=far && stage ? svbuf[1] : svbuf[0];
-        if (far && base+16<far_end)
-            issue_global_tile(p,b,kvh,base+16,16,stage ? skbuf[0] : skbuf[1],stage ? svbuf[0] : svbuf[1]);
-        int nk = min(16, end-base), dlo = p.start_pos[b] + (tree ? 0 : qstart) - (base+15);
-        if (!far) {
+    for (int base=far_end; base<end; base+=16) {
+        auto sk=skbuf[0]; auto sv=svbuf[0];
+        int nk=min(16,end-base), dlo=p.start_pos[b]+(tree ? 0 : qstart)-(base+15);
         bool page_aligned = p.global_layer_idx >= 0 && (base & 15) == 0;
         const __nv_bfloat16* page_k = nullptr;
         if (page_aligned) {
@@ -304,7 +360,6 @@ __global__ void attention_tensor(AttentionParams p, int splits, float* tmp, bool
             relative_mma(sr, srp, &rel[0][0], 24);
             __syncthreads();
         }
-        }
         float s[2][4] = {};
         #pragma unroll
         for (int d=0; d<128; d+=16) {
@@ -318,11 +373,6 @@ __global__ void attention_tensor(AttentionParams p, int splits, float* tmp, bool
                 mma_bf16_m16n8k16(s[half+1][0],s[half+1][1],s[half+1][2],s[half+1][3],a0,a1,a2,a3,b2,b3,s[half+1][0],s[half+1][1],s[half+1][2],s[half+1][3]);
             }
         }
-        if (far) {
-            #pragma unroll
-            for (int half=0; half<2; ++half)
-                for (int j=0; j<4; ++j) s[half][j]*=scale;
-        } else {
         #pragma unroll
         for (int row=0; row<2; ++row) {
             int qr=rows[row], qi=qis[row], depth=depths[row], pos=positions[row];
@@ -348,7 +398,6 @@ __global__ void attention_tensor(AttentionParams p, int splits, float* tmp, bool
                     s[half][index]=score;
                 }
             }
-        }
         }
         float prob[2][4];
         #pragma unroll
@@ -384,8 +433,8 @@ __global__ void attention_tensor(AttentionParams p, int splits, float* tmp, bool
             mma_bf16_m16n8k16(o[dt][0],o[dt][1],o[dt][2],o[dt][3],a0,a1,a2,a3,b0,b1,o[dt][0],o[dt][1],o[dt][2],o[dt][3]);
             mma_bf16_m16n8k16(o[dt+1][0],o[dt+1][1],o[dt+1][2],o[dt+1][3],a0,a1,a2,a3,b2,b3,o[dt+1][0],o[dt+1][1],o[dt+1][2],o[dt+1][3]);
         }
-        if (far) cp_async_wait0();
         __syncthreads();
+    }
     }
     #pragma unroll
     for (int row=0;row<2;++row) {
@@ -394,9 +443,9 @@ __global__ void attention_tensor(AttentionParams p, int splits, float* tmp, bool
         int t=p.cu_seqlens_q[b]+qi, h=kvh*3+qr%3;
         float mn=m[row]>-1e30f ? m[row]*0.6931471805599453f : -CUDART_INF_F;
         int64_t off=((int64_t(t)*p.local_q_heads+h)*splits+split)*STRIDE;
-        if (splits>1 && tg==0) { tmp[off+128]=mn; tmp[off+129]=l[row]; }
+        if (eff_splits>1 && tg==0) { tmp[off+128]=mn; tmp[off+129]=l[row]; }
         float factor=0;
-        if (splits==1 && l[row]>0) {
+        if (eff_splits==1 && l[row]>0) {
             factor=1.0f/l[row];
             if (!draft) factor*=1.0f/(1.0f+expf(__bfloat162float(p.sink[int64_t(t)*p.local_q_heads+h])-mn-logf(l[row])));
         }
@@ -404,7 +453,7 @@ __global__ void attention_tensor(AttentionParams p, int splits, float* tmp, bool
         for (int dt=0;dt<16;++dt) {
             int d=dt*8+tg*2;
             float x=o[dt][row*2], y=o[dt][row*2+1];
-            if (splits>1) *reinterpret_cast<float2*>(tmp+off+d)=make_float2(x,y);
+            if (eff_splits>1) *reinterpret_cast<float2*>(tmp+off+d)=make_float2(x,y);
             else {
                 int64_t idx=(int64_t(t)*p.local_q_heads+h)*128+d;
                 x*=factor; y*=factor;
@@ -471,6 +520,74 @@ __global__ void attention_prefill(AttentionParams p, int splits, float* tmp, boo
     int rows[2] = {warp*16+gid, warp*16+gid+8};
     constexpr float scale = 0.08838834764831845f * 1.4426950408889634f;
     constexpr float log2e = 1.4426950408889634f;
+    int far_end=begin;
+    int far_limit=p.start_pos[b]+qstart-1024;
+    if (!draft && !tree && !p.is_local && p.global_layer_idx >= 0 && (begin & 31) == 0 && far_limit >= begin+31 && end >= begin+32) {
+        int max_far=min(end,far_limit+1);
+        far_end=begin+((max_far-begin)&~31);
+    }
+    if (far_end>begin) {
+        issue_global_tile(p,b,kvh,begin,32,sk0,sv0);
+        cp_async_wait0();
+        __syncthreads();
+    }
+    for (int base=begin; base<far_end; base+=32) {
+        int stage=((base-begin)/32)&1;
+        auto sk=stage ? sk1 : sk0;
+        auto sv=stage ? sv1 : sv0;
+        if (base+32<far_end) issue_global_tile(p,b,kvh,base+32,32,stage ? sk0 : sk1,stage ? sv0 : sv1);
+        float s[4][4] = {};
+        #pragma unroll
+        for (int d=0; d<128; d+=16) {
+            uint32_t a0,a1,a2,a3;
+            ldmatrix_x4(a0,a1,a2,a3,&sq[warp*16+(lane%16)][d+(lane/16)*8]);
+            #pragma unroll
+            for (int half=0; half<4; half+=2) {
+                uint32_t b0,b1,b2,b3;
+                ldmatrix_x4(b0,b1,b2,b3,&sk[half*8+(lane/16)*8+(lane%8)][d+((lane/8)%2)*8]);
+                mma_bf16_m16n8k16(s[half][0],s[half][1],s[half][2],s[half][3],a0,a1,a2,a3,b0,b1,s[half][0],s[half][1],s[half][2],s[half][3]);
+                mma_bf16_m16n8k16(s[half+1][0],s[half+1][1],s[half+1][2],s[half+1][3],a0,a1,a2,a3,b2,b3,s[half+1][0],s[half+1][1],s[half+1][2],s[half+1][3]);
+            }
+        }
+        #pragma unroll
+        for (int h=0;h<4;++h) for (int j=0;j<4;++j) s[h][j]*=scale;
+        float prob[2][8];
+        #pragma unroll
+        for (int row=0;row<2;++row) {
+            int ix=row*2;
+            float rm=-CUDART_INF_F;
+            for(int j=0;j<8;++j) rm=fmaxf(rm,s[j/2][ix+j%2]);
+            rm=fmaxf(rm,__shfl_xor_sync(FULL,rm,1)); rm=fmaxf(rm,__shfl_xor_sync(FULL,rm,2));
+            float ps=0;
+            float nm=fmaxf(m[row],rm);
+            float alpha=(base > begin) ? exp2f(m[row]-nm) : 0.0f;
+            l[row]*=alpha;
+            #pragma unroll
+            for (int dt=0;dt<16;++dt) { o[dt][ix]*=alpha; o[dt][ix+1]*=alpha; }
+            #pragma unroll
+            for (int j=0;j<8;++j) { prob[row][j]=exp2f(s[j/2][ix+j%2]-nm); ps+=prob[row][j]; }
+            ps+=__shfl_xor_sync(FULL,ps,1); ps+=__shfl_xor_sync(FULL,ps,2);
+            l[row]+=ps; m[row]=nm;
+        }
+        uint32_t a0=pack_probs(prob[0][0],prob[0][1]);
+        uint32_t a1=pack_probs(prob[1][0],prob[1][1]);
+        uint32_t a2=pack_probs(prob[0][2],prob[0][3]);
+        uint32_t a3=pack_probs(prob[1][2],prob[1][3]);
+        uint32_t a4=pack_probs(prob[0][4],prob[0][5]);
+        uint32_t a5=pack_probs(prob[1][4],prob[1][5]);
+        uint32_t a6=pack_probs(prob[0][6],prob[0][7]);
+        uint32_t a7=pack_probs(prob[1][6],prob[1][7]);
+        #pragma unroll
+        for (int dt=0;dt<16;++dt) {
+            uint32_t b0,b1,b2,b3;
+            ldmatrix_x4_trans(b0,b1,b2,b3,&sv[lane][dt*8]);
+            mma_bf16_m16n8k16(o[dt][0],o[dt][1],o[dt][2],o[dt][3],a0,a1,a2,a3,b0,b1,o[dt][0],o[dt][1],o[dt][2],o[dt][3]);
+            mma_bf16_m16n8k16(o[dt][0],o[dt][1],o[dt][2],o[dt][3],a4,a5,a6,a7,b2,b3,o[dt][0],o[dt][1],o[dt][2],o[dt][3]);
+        }
+        if (base+32<far_end) { cp_async_wait0(); __syncthreads(); }
+    }
+    if (far_end>begin && far_end<end) __syncthreads();
+    if (far_end < end) {
     int qis[2], depths[2], positions[2], firsts[2], lasts[2];
     uint32_t masks[2];
     #pragma unroll
@@ -483,26 +600,9 @@ __global__ void attention_prefill(AttentionParams p, int splits, float* tmp, boo
         firsts[row]=p.is_local ? max(0,draft ? p.start_pos[b]-1024 : positions[row]-1023) : 0;
         lasts[row]=draft ? p.start_pos[b]+7 : positions[row];
     }
-    int far_end=begin;
-    int far_limit=p.start_pos[b]+qstart-1024;
-    if (!draft && !tree && !p.is_local && p.global_layer_idx >= 0 && (begin & 31) == 0 && far_limit >= begin+31 && end >= begin+32) {
-        int max_far=min(end,far_limit+1);
-        far_end=begin+((max_far-begin)&~31);
-    }
-    if (far_end>begin) {
-        issue_global_tile(p,b,kvh,begin,32,sk0,sv0);
-        cp_async_wait0();
-        __syncthreads();
-    }
-    for (int base = begin; base < end; base += 32) {
-        bool far=base<far_end;
-        int stage=((base-begin)/32)&1;
-        auto sk=far && stage ? sk1 : sk0;
-        auto sv=far && stage ? sv1 : sv0;
-        if (far && base+32<far_end)
-            issue_global_tile(p,b,kvh,base+32,32,stage ? sk0 : sk1,stage ? sv0 : sv1);
-        int nk = min(32, end-base), dlo = p.start_pos[b] + (tree ? 0 : qstart) - (base+31);
-        if (!far) {
+    for (int base=far_end; base<end; base+=32) {
+        auto sk=sk0; auto sv=sv0;
+        int nk=min(32,end-base), dlo=p.start_pos[b]+(tree ? 0 : qstart)-(base+31);
         bool page_aligned = p.global_layer_idx >= 0 && (base & 31) == 0;
         const __nv_bfloat16* page_k = nullptr;
         if (page_aligned) {
@@ -534,7 +634,6 @@ __global__ void attention_prefill(AttentionParams p, int splits, float* tmp, boo
             relative_mma(sr, srp, &rel[0][0], 64);
             __syncthreads();
         }
-        }
         float s[4][4] = {};
         #pragma unroll
         for (int d=0; d<128; d+=16) {
@@ -548,11 +647,6 @@ __global__ void attention_prefill(AttentionParams p, int splits, float* tmp, boo
                 mma_bf16_m16n8k16(s[half+1][0],s[half+1][1],s[half+1][2],s[half+1][3],a0,a1,a2,a3,b2,b3,s[half+1][0],s[half+1][1],s[half+1][2],s[half+1][3]);
             }
         }
-        if (far) {
-            #pragma unroll
-            for (int half=0; half<4; ++half)
-                for (int j=0; j<4; ++j) s[half][j]*=scale;
-        } else {
         #pragma unroll
         for (int row=0; row<2; ++row) {
             int qr=rows[row], qi=qis[row], depth=depths[row], pos=positions[row];
@@ -578,7 +672,6 @@ __global__ void attention_prefill(AttentionParams p, int splits, float* tmp, boo
                     s[half][index]=score;
                 }
             }
-        }
         }
         float prob[2][8];
         #pragma unroll
@@ -619,8 +712,8 @@ __global__ void attention_prefill(AttentionParams p, int splits, float* tmp, boo
             mma_bf16_m16n8k16(o[dt][0],o[dt][1],o[dt][2],o[dt][3],a0,a1,a2,a3,b0,b1,o[dt][0],o[dt][1],o[dt][2],o[dt][3]);
             mma_bf16_m16n8k16(o[dt][0],o[dt][1],o[dt][2],o[dt][3],a4,a5,a6,a7,b2,b3,o[dt][0],o[dt][1],o[dt][2],o[dt][3]);
         }
-        if (far) cp_async_wait0();
         __syncthreads();
+    }
     }
     #pragma unroll
     for (int row=0;row<2;++row) {
@@ -650,11 +743,15 @@ __global__ void attention_prefill(AttentionParams p, int splits, float* tmp, boo
     }
 }
 
-__global__ void attention_merge(AttentionParams p, int splits, const float* tmp, bool draft) {
+__global__ void attention_merge(AttentionParams p, int splits, const float* tmp, bool draft, bool seq_adaptive) {
     int b=blockIdx.x, qi=blockIdx.y, h=blockIdx.z, lane=threadIdx.x;
-    int t=p.cu_seqlens_q[b]+qi; if(t>=p.cu_seqlens_q[b+1]) return;
+    int qlen=p.cu_seqlens_q[b+1]-p.cu_seqlens_q[b];
+    if(qi>=qlen) return;
+    int eff_splits = seq_adaptive ? seq_eff_splits(p, b, (qi / BQ) * BQ, qlen, splits, draft) : splits;
+    if (eff_splits <= 1) return;
+    int t=p.cu_seqlens_q[b]+qi;
     float m=-CUDART_INF_F, l=0; float4 o=make_float4(0,0,0,0);
-    for(int s=0;s<splits;s++) {
+    for(int s=0;s<eff_splits;s++) {
         int64_t base=((int64_t(t)*p.local_q_heads+h)*splits+s)*STRIDE;
         float sm=tmp[base+128], sl=tmp[base+129]; if(sl==0) continue;
         float nm=fmaxf(m,sm), a=expf(m-nm), z=expf(sm-nm);
@@ -697,15 +794,17 @@ void run(const AttentionParams& p,int splits,float* ws,cudaStream_t stream,bool 
             }
         }
         attention_prefill<<<dim3(q_blocks,p.batch*p.local_kv_heads,psplits),192,96*64*sizeof(float),stream>>>(p,psplits,ws,false);
-        if (psplits > 1) attention_merge<<<dim3(p.batch,p.max_q_len,p.local_q_heads),32,0,stream>>>(p,psplits,ws,false);
+        if (psplits > 1) attention_merge<<<dim3(p.batch,p.max_q_len,p.local_q_heads),32,0,stream>>>(p,psplits,ws,false,false);
         return;
     }
+    bool seq_adaptive = false;
     if (p.max_q_len == 1) {
         attention_partial<<<dim3(1,p.batch*p.local_kv_heads,splits),32,0,stream>>>(p,splits,ws,draft);
     } else {
+        seq_adaptive = true;
         attention_tensor<<<dim3((p.max_q_len+BQ-1)/BQ,p.batch*p.local_kv_heads,splits),64,0,stream>>>(p,splits,ws,draft);
     }
-    if (splits > 1) attention_merge<<<dim3(p.batch,p.max_q_len,p.local_q_heads),32,0,stream>>>(p,splits,ws,draft);
+    if (splits > 1) attention_merge<<<dim3(p.batch,p.max_q_len,p.local_q_heads),32,0,stream>>>(p,splits,ws,draft,seq_adaptive);
 }
 }
 size_t attention_workspace_bytes(int t,int heads,int splits) { return size_t(t)*heads*splits*STRIDE*sizeof(float); }

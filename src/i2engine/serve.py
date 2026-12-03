@@ -8,6 +8,7 @@ import subprocess
 import sys
 import itertools
 import json
+import math
 import os
 import secrets
 import tempfile
@@ -171,6 +172,8 @@ class ReplicaEndpoint:
     in_flight_reqs: int = 0
     in_flight_tokens: int = 0
     in_flight_prefill_tokens: float = 0.0
+    sticky_work: float = 0.0
+    sticky_ts: float = 0.0
 
     def __post_init__(self):
         if self.prefill_weight is None:
@@ -250,25 +253,36 @@ class ReplicaRouter:
                 break
         ranked = sorted(connected, key=lambda item: (-matches[item[0]], item[1].in_flight_reqs, item[0]))
         best_i, best = ranked[0]
-        if matches[best_i] < 64:
+        now = time.monotonic()
+        cold = matches[best_i] < 64
+        if cold:
             def score(item):
                 i, r = item
                 length = len(tokens)
                 uncached = max(32, length - matches[i])
-                est_work = uncached * (1.0 + length / 32768.0)
+                est_work = uncached * (1.0 + length / 65536.0)
                 capacity = int((r.client.ready or {}).get('gpu_kv_tokens') or 1000000)
-                value = (r.in_flight_prefill_tokens + est_work) / (10000.0 * r.prefill_weight) + r.in_flight_reqs * .45 / r.decode_weight
+                decayed = r.sticky_work * math.exp(-max(0.0, now - r.sticky_ts) / 180.0) if r.sticky_ts > 0.0 else 0.0
+                value = (
+                    (r.in_flight_prefill_tokens + est_work) / (10000.0 * r.prefill_weight)
+                    + (r.in_flight_reqs + 1) * 0.90 / r.decode_weight
+                    + 0.18 * decayed
+                )
                 cap = r.soft_prompt_cap if r.soft_prompt_cap is not None else int(capacity * .55)
                 if length > cap:
                     value += 1000.0 * length / max(1, cap)
                 if r.in_flight_tokens + length > capacity * .85:
-                    value += 5.0
+                    value += 10.0
                 return value, r.in_flight_reqs, i
             best_i, best = min(connected, key=score)
         uncached = max(32, len(tokens) - matches[best_i])
-        prefill_work = uncached * (1.0 + len(tokens) / 32768.0)
+        prefill_work = uncached * (1.0 + len(tokens) / 65536.0)
         if hashes:
             self._record_hash(hashes[-1], best_i)
+        if best.sticky_ts > 0.0:
+            best.sticky_work *= math.exp(-max(0.0, now - best.sticky_ts) / 180.0)
+        best.sticky_ts = now
+        best.sticky_work += prefill_work / (10000.0 * best.prefill_weight) + (0.90 / best.decode_weight if cold else 0.0)
         best.in_flight_reqs += 1
         best.in_flight_tokens += len(tokens)
         best.in_flight_prefill_tokens += prefill_work
@@ -434,7 +448,7 @@ def create_app(engine=None, formatter=None, *, engine_socket=None, model_dir=MOD
                 await response.prepare(request)
                 async def send(delta, reason=None):
                     chunk = {**common, 'object': 'chat.completion.chunk', 'choices': [{'index': 0, 'delta': delta, 'finish_reason': reason}]}
-                    await response.write(('data: ' + json.dumps(chunk, ensure_ascii=False) + '\n\n').encode())
+                    await response.write(('data: ' + json.dumps(chunk, ensure_ascii=False, separators=(',', ':')) + '\n\n').encode())
                 await send({'role': 'assistant'})
             parts = {'content': '', 'reasoning_content': '', 'tool_calls': []}
             async def emit(events):
@@ -484,11 +498,13 @@ def create_app(engine=None, formatter=None, *, engine_socket=None, model_dir=MOD
                     usage['total_tokens'] = usage['prompt_tokens'] + usage['completion_tokens']
                     break
             if streaming:
-                await send({}, reason)
+                finish_chunk = {**common, 'object': 'chat.completion.chunk', 'choices': [{'index': 0, 'delta': {}, 'finish_reason': reason}]}
+                tail_parts = ['data: ' + json.dumps(finish_chunk, ensure_ascii=False, separators=(',', ':')) + '\n\n']
                 if (body.get('stream_options') or {}).get('include_usage'):
-                    chunk = {**common, 'object': 'chat.completion.chunk', 'choices': [], 'usage': usage}
-                    await response.write(('data: ' + json.dumps(chunk) + '\n\n').encode())
-                await response.write(b'data: [DONE]\n\n')
+                    usage_chunk = {**common, 'object': 'chat.completion.chunk', 'choices': [], 'usage': usage}
+                    tail_parts.append('data: ' + json.dumps(usage_chunk, separators=(',', ':')) + '\n\n')
+                tail_parts.append('data: [DONE]\n\n')
+                await response.write(''.join(tail_parts).encode())
                 await response.write_eof()
                 return response
             message = {'role': 'assistant', 'content': parts['content'] or None}
@@ -547,11 +563,11 @@ def auto_replica_specs(a):
     smaller = sorted(((idx, mem) for idx, mem in gpus if 14000 <= mem < 40000),
                      key=lambda gpu: -gpu[1])
     specs = [dict(tp=1, devices=str(idx), max_batch=24, prefill_chunk=4096,
-                  gpu_mem_util=.94, gpu_reserve_gb=.6, cpu_kv_gb=8.0,
-                  cpu_tail_slots=44, speed_weight=1.0, prefill_weight=1.0, decode_weight=1.0) for idx in large]
-    specs += [dict(tp=2, devices=f'{smaller[i][0]},{smaller[i+1][0]}', max_batch=8,
+                  gpu_mem_util=.94, gpu_reserve_gb=.6, cpu_kv_gb=12.0,
+                  cpu_tail_slots=72, speed_weight=1.0, prefill_weight=1.0, decode_weight=1.0) for idx in large]
+    specs += [dict(tp=2, devices=f'{smaller[i][0]},{smaller[i+1][0]}', max_batch=10,
                    prefill_chunk=2048, gpu_mem_util=.95, gpu_reserve_gb=.35,
-                   cpu_kv_gb=4.0, cpu_tail_slots=24, speed_weight=.35, prefill_weight=.22, decode_weight=.45,
+                   cpu_kv_gb=8.0, cpu_tail_slots=112, speed_weight=.42, prefill_weight=.28, decode_weight=.62,
                    soft_prompt_cap=24000)
               for i in range(0, len(smaller) - 1, 2)]
     return specs

@@ -38,6 +38,7 @@ struct SamplingRow {
 };
 void launch_sampling_lse(const bf16*, const SamplingRow*, float*, int, int, int, int, float, float*, cudaStream_t);
 void launch_sampling_probe(const bf16*, const SamplingRow*, float*, int, int, int, int, float, cudaStream_t);
+void launch_sampling_gather_z(const bf16*, const SamplingRow*, const int*, float*, int, int, int, int, float, cudaStream_t);
 void launch_sampling_gather(const bf16*, const SamplingRow*, const int*, float*, int, int, int, int, float, cudaStream_t);
 void launch_sampling_gumbel(const bf16*, const SamplingRow*, float*, int32_t*, int, int, int, int, float, float*, int32_t*, cudaStream_t);
 }

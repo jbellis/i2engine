@@ -27,6 +27,21 @@ int attention_kv_bucket(int tokens) {
     return 4;
 }
 
+int global_decode_splits(int B, int kv_bucket, int local_kv_heads, int tp_size) {
+    const int max_s = kv_bucket >= 4 ? 64 : (kv_bucket == 3 ? 32 : (kv_bucket == 2 ? 16 : 8));
+    const int min_s = kv_bucket >= 4 ? (tp_size == 1 ? 24 : 16)
+                    : (kv_bucket == 3 ? (tp_size == 1 ? 12 : 8)
+                    : (kv_bucket == 2 ? (tp_size == 1 ? 6 : 4) : 2));
+    const int target_ctas = kv_bucket >= 2 ? (tp_size == 1 ? 512 : 256) : (tp_size == 1 ? 256 : 128);
+    const int base_ctas = std::max(1, B * local_kv_heads);
+    return std::clamp((target_ctas + base_ctas - 1) / base_ctas, min_s, max_s);
+}
+int local_decode_splits(int B, int local_kv_heads, int tp_size) {
+    const int target_ctas = tp_size == 1 ? 160 : 96;
+    const int base_ctas = std::max(1, B * local_kv_heads);
+    return std::clamp((target_ctas + base_ctas - 1) / base_ctas, 1, 8);
+}
+
 int attention_kv_bucket_end(int bucket) {
     constexpr int ends[] = {1024, 1536, 4609, 16385, 131073};
     return ends[bucket];
@@ -755,11 +770,13 @@ void Inkling2Worker::init(const std::string& model_dir, int dev, int tp_sz, int 
     buf_max_id = dev_alloc<int32_t>(max_logits);
     buf_global_id = dev_alloc<int32_t>(max_logits);
 
-    // Decode/verify can use up to 64 splits for long contexts.
     const int max_local_q_heads = std::max(local_q_heads, cfg.mtp_num_attention_heads / tp_size);
-    attn_ws_bytes = std::max(
-        attention_workspace_bytes(max_tokens, max_local_q_heads, 1),
-        attention_workspace_bytes(max_batch * kMaxTreeSize, max_local_q_heads, 64));
+    const int min_local_kv_heads = std::min(local_kv_heads, cfg.mtp_num_key_value_heads / tp_size);
+    int max_decode_tok_splits = max_batch * kMaxTreeSize * 8;
+    for (int b = 1; b <= max_batch; ++b)
+        max_decode_tok_splits = std::max(max_decode_tok_splits, b * kMaxTreeSize * global_decode_splits(b, 4, min_local_kv_heads, tp_size));
+    attn_ws_bytes = std::max(attention_workspace_bytes(max_tokens, max_local_q_heads, 1),
+                             attention_workspace_bytes(max_decode_tok_splits, max_local_q_heads, 1));
     buf_attn_ws = dev_alloc<float>(attn_ws_bytes / sizeof(float));
 
     // MoE workspace
@@ -1093,7 +1110,7 @@ void Inkling2Worker::run_controller_blend(
                               num_streams, dest_S, gamma_S, T, H, cfg.rms_norm_eps, stream);
 }
 
-void Inkling2Worker::enqueue_forward_target_body(int B, int T, int max_q_len, int num_logits, int kv_bucket, bool capture_aux, bool tree_mode, int32_t* d_token_ids_ptr, int32_t* d_seq_ids_ptr, int32_t* d_positions_ptr, int32_t* d_cu_seqlens_q_ptr, int32_t* d_req_seq_ids_ptr, int32_t* d_start_pos_ptr, int32_t* d_logit_indices_ptr, bool copy_d2h) {
+void Inkling2Worker::enqueue_forward_target_body(int B, int T, int max_q_len, int num_logits, int kv_bucket, bool capture_aux, bool tree_mode, int32_t* d_token_ids_ptr, int32_t* d_seq_ids_ptr, int32_t* d_positions_ptr, int32_t* d_cu_seqlens_q_ptr, int32_t* d_req_seq_ids_ptr, int32_t* d_start_pos_ptr, int32_t* d_logit_indices_ptr, bool copy_d2h, bool compute_argmax) {
     const int H = cfg.hidden_size;
     const int q_dim = local_q_heads * cfg.head_dim;
     const int r_dim = local_q_heads * cfg.d_rel;
@@ -1265,8 +1282,8 @@ void Inkling2Worker::enqueue_forward_target_body(int B, int T, int max_q_len, in
         if (L.is_local && !fused_kv) { ap.k_cur=buf_k_conv; ap.v_cur=buf_v_conv; }
         const int attn_splits = max_q_len > 16 && !tree_mode ?
             (!L.is_local && kv_bucket >= 2 ? (kv_bucket >= 4 ? 32 : (kv_bucket == 3 ? 16 : 8)) : 1) :
-            (kv_bucket >= 2 && !L.is_local ? (kv_bucket >= 4 ? 64 : (kv_bucket == 3 ? 32 : 16)) :
-             (kv_bucket && (L.is_local || kv_bucket == 1) ? 8 : (tree_mode ? (short_splits ? short_splits : (B <= 3 ? 8 : (B >= 7 ? 3 : 4))) : (max_q_len <= 8 ? 8 : 1))));
+            kv_bucket == 0 ? (tree_mode ? (short_splits ? short_splits : (B <= 3 ? 8 : (B >= 7 ? 3 : 4))) : (max_q_len <= 8 ? 8 : 1)) :
+            !L.is_local ? global_decode_splits(B, kv_bucket, local_kv_heads, tp_size) : local_decode_splits(B, local_kv_heads, tp_size);
         launch_inkling_attention(ap, attn_splits, buf_attn_ws, stream);
         if (L.is_local && !fused_kv) commit_local_kv_ring_kernel<<<dim3(B,16),256,0,stream>>>(buf_k_conv,buf_v_conv,k_cache[visit],v_cache[visit],d_cu_seqlens_q_ptr,d_req_seq_ids_ptr,d_start_pos_ptr,kv_dim);
         double pt4 = do_prof ? prof_stamp() : 0.0;
@@ -1395,6 +1412,7 @@ void Inkling2Worker::enqueue_forward_target_body(int B, int T, int max_q_len, in
         if (tree_mode && num_logits == T && !copy_d2h) lm_input = buf_inputs_bf16;
         else gather_rows_bf16_kernel<<<num_logits, 256, 0, stream>>>(buf_inputs_bf16, d_logit_indices_ptr, buf_final_hidden, num_logits, H);
         cublas.gemm_bf16_nt(num_logits, weights.local_vocab, H, lm_input, H, lm_head_w, H, buf_logits, weights.local_vocab);
+        if (compute_argmax) {
         launch_logit_softcap_argmax(buf_logits, buf_max_val, buf_max_id, nullptr,
                                     num_logits, weights.local_vocab, weights.vocab_offset,
                                     cfg.unpadded_vocab_size, cfg.final_logit_softcapping, stream);
@@ -1404,6 +1422,7 @@ void Inkling2Worker::enqueue_forward_target_body(int B, int T, int max_q_len, in
             result_dev = buf_global_id;
         }
         if (copy_d2h) CUDA_CHECK(cudaMemcpyAsync(h_out_ids, result_dev, num_logits * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        }
         if (do_prof) { CUDA_CHECK(cudaStreamSynchronize(stream)); prof.lm_head_ms += (now_ms() - ptl0); }
     }
 }
@@ -1629,7 +1648,8 @@ void Inkling2Worker::enqueue_dspark_propose_body(int B, int block_size, int tree
         ap.is_ring = M.is_local;
         ap.global_kv_pool=global_kv_pool; ap.block_table=d_block_table;
         ap.max_blocks_per_seq=max_blocks_per_seq; ap.global_layer_idx=i==1?8:-1;
-        int ds_splits = !M.is_local && kv_bucket >= 2 ? (kv_bucket >= 4 ? 64 : (kv_bucket == 3 ? 32 : 16)) : (kv_bucket == 0) ? (short_splits ? short_splits : (B <= 3 ? 8 : (B >= 7 ? 3 : 4))) : 8;
+        int ds_splits = kv_bucket == 0 ? (short_splits ? short_splits : (B <= 3 ? 8 : (B >= 7 ? 3 : 4))) :
+            !M.is_local ? global_decode_splits(B, kv_bucket, ap.local_kv_heads, tp_size) : std::min(4, local_decode_splits(B, ap.local_kv_heads, tp_size));
         launch_dspark_block_attention(ap, ds_splits, buf_attn_ws, stream);
 
         cublas.gemm_bf16_nt(T, H, q_dim, buf_ds_attn_out, q_dim, M.o_proj, q_dim, buf_ds_x, H);
@@ -2594,6 +2614,8 @@ void Inkling2Worker::serving_decode_step(const std::vector<DecodeSlot>& active, 
             throw std::invalid_argument("serving decode: invalid slot or sampling");
         anchors.push_back(slot.cur_token); sids.push_back(slot.slot); starts.push_back(slot.cur_pos);
     }
+    bool any_greedy = false;
+    for (const auto& slot : active) if (slot.sampling.temperature <= 0.0f) { any_greedy = true; break; }
     std::vector<int32_t> toks, parents, depths, preds;
     if (tree_size > 1) {
         std::copy(anchors.begin(), anchors.end(), h_serve_in);
@@ -2610,13 +2632,13 @@ void Inkling2Worker::serving_decode_step(const std::vector<DecodeSlot>& active, 
             enqueue_dspark_propose_body(B,8,tree_size,tree_tau,kv_bucket,m,m+stride,m+2*stride,m+3*stride,m+3*stride+ca,m+3*stride+ca+ba,m+3*stride+ca+2*ba,true);
             prep_serving_target_meta_kernel<<<1,128,0,stream>>>(m,d_kv_positions,stride,ca,ba,B,tree_size,d_serve_in+max_batch,d_serve_in+2*max_batch,d_tree_tokens,d_tree_depth);
             const int target_max_q=tree_size<=8?8:16;
-            enqueue_forward_target_body(B,B*tree_size,target_max_q,B*tree_size,kv_bucket,true,true,m,m+stride,m+2*stride,m+3*stride,m+3*stride+ca,m+3*stride+ca+ba,m+3*stride+ca+2*ba,false);
+            enqueue_forward_target_body(B,B*tree_size,target_max_q,B*tree_size,kv_bucket,true,true,m,m+stride,m+2*stride,m+3*stride,m+3*stride+ca,m+3*stride+ca+ba,m+3*stride+ca+2*ba,false,any_greedy);
             int32_t* pred_dev=tp_size>1?buf_global_id:buf_max_id;
-            CUDA_CHECK(cudaMemcpyAsync(h_out_ids+3*B*tree_size,pred_dev,size_t(B)*tree_size*sizeof(int32_t),cudaMemcpyDeviceToHost,stream));
+            if (any_greedy) CUDA_CHECK(cudaMemcpyAsync(h_out_ids+3*B*tree_size,pred_dev,size_t(B)*tree_size*sizeof(int32_t),cudaMemcpyDeviceToHost,stream));
         };
         if (!prof.enabled) {
-            ServingStepGraphKey key{B,tree_size,kv_bucket,markov_top_l,tree_tau};
-            auto it=std::find_if(serving_step_graphs.begin(),serving_step_graphs.end(),[&](const ServingStepGraphEntry& e) { return key.B==e.key.B && key.tree_size==e.key.tree_size && key.kv_bucket==e.key.kv_bucket && key.top_l==e.key.top_l && key.tau==e.key.tau; });
+            ServingStepGraphKey key{B,tree_size,kv_bucket,markov_top_l,tree_tau,any_greedy};
+            auto it=std::find_if(serving_step_graphs.begin(),serving_step_graphs.end(),[&](const ServingStepGraphEntry& e) { return key.B==e.key.B && key.tree_size==e.key.tree_size && key.kv_bucket==e.key.kv_bucket && key.top_l==e.key.top_l && key.tau==e.key.tau && key.compute_argmax==e.key.compute_argmax; });
             if (it==serving_step_graphs.end()) { serving_step_graphs.push_back({key}); it=serving_step_graphs.end()-1; }
             if (it->hits==0) { enqueue_step(); it->hits=1; }
             else {
@@ -2634,7 +2656,7 @@ void Inkling2Worker::serving_decode_step(const std::vector<DecodeSlot>& active, 
         CUDA_CHECK(cudaStreamSynchronize(stream));
         int n=B*tree_size;
         toks.assign(h_out_ids,h_out_ids+n); parents.assign(h_out_ids+n,h_out_ids+2*n);
-        depths.assign(h_out_ids+2*n,h_out_ids+3*n); preds.assign(h_out_ids+3*n,h_out_ids+4*n);
+        depths.assign(h_out_ids+2*n,h_out_ids+3*n); if (any_greedy) preds.assign(h_out_ids+3*n,h_out_ids+4*n);
     } else {
         toks=anchors; depths.assign(B,0);
         std::vector<int32_t> cu(B+1), logits(B);
@@ -2656,12 +2678,59 @@ void Inkling2Worker::serving_decode_step(const std::vector<DecodeSlot>& active, 
     std::unique_ptr<ServingSampler> sampler;
     std::vector<float> child_prob(B*tree_size*8,0);
     if(!sample_rows.empty()) {
-        sampler=std::make_unique<ServingSampler>(*this,std::move(sample_rows),std::move(sample_top)); sampler->prepare(need_lse);
-        std::vector<SamplingRow> gather_rows;std::vector<int32_t> gather_ids;std::vector<int> gather_index;
-        for(int row=0;row<B*tree_size;++row)if(row_map[row]>=0) for(int child:children[row]) {
-            gather_rows.push_back(sampler->rows[row_map[row]]); gather_ids.push_back(toks[(row/tree_size)*tree_size+child]);gather_index.push_back(row*8+child);
+        bool all_top_p_one = std::all_of(sample_top.begin(), sample_top.end(), [](float p) { return p >= 1.0f; });
+        sampler=std::make_unique<ServingSampler>(*this,std::move(sample_rows),std::move(sample_top));
+        std::vector<SamplingRow> compact, gather_rows;
+        std::vector<int32_t> gather_ids;
+        std::vector<int> indices, gather_index, gather_row_idx;
+        if (all_top_p_one) {
+            for (size_t i=0;i<sampler->rows.size();++i) {
+                auto& r=sampler->rows[i]; r.lse=0; r.tau=-INFINITY; r.cut=cfg.unpadded_vocab_size-1; r.mass=1;
+                if (need_lse[i]) { compact.push_back(r); indices.push_back(i); }
+            }
+        } else sampler->prepare(need_lse);
+        for(int row=0;row<B*tree_size;++row) if(row_map[row]>=0) for(int child:children[row]) {
+            gather_rows.push_back(sampler->rows[row_map[row]]); gather_ids.push_back(toks[(row/tree_size)*tree_size+child]);
+            gather_index.push_back(row*8+child); gather_row_idx.push_back(row_map[row]);
         }
-        auto probs=sampler->gather(gather_rows,gather_ids);for(size_t j=0;j<probs.size();++j)child_prob[gather_index[j]]=probs[j];
+        size_t count=compact.size(), ng=gather_rows.size();
+        bool fits = count+ng <= size_t(max_batch)*kMaxTreeSize*8 &&
+                    2*count+ng <= size_t(max_batch)*kMaxTreeSize*24 &&
+                    gather_ids.size() <= size_t(max_batch)*kMaxTreeSize*8;
+        if (all_top_p_one && fits) {
+            std::copy(compact.begin(),compact.end(),h_sampling_rows);
+            std::copy(gather_rows.begin(),gather_rows.end(),h_sampling_rows+count);
+            if (count+ng) CUDA_CHECK(cudaMemcpyAsync(d_sampling_rows,h_sampling_rows,(count+ng)*sizeof(SamplingRow),cudaMemcpyHostToDevice,stream));
+            if (ng) {
+                std::copy(gather_ids.begin(),gather_ids.end(),h_sampling_ids);
+                CUDA_CHECK(cudaMemcpyAsync(d_sampling_ids,h_sampling_ids,ng*sizeof(int32_t),cudaMemcpyHostToDevice,stream));
+            }
+            int V=weights.local_vocab, off=weights.vocab_offset, unpad=cfg.unpadded_vocab_size;
+            float cap=cfg.final_logit_softcapping;
+            if (count) launch_sampling_lse(buf_logits,d_sampling_rows,d_sampling_values,count,V,off,unpad,cap,d_sampling_split_vals,stream);
+            if (ng) launch_sampling_gather_z(buf_logits,d_sampling_rows+count,d_sampling_ids,d_sampling_values+2*count,ng,V,off,unpad,cap,stream);
+            size_t total=2*count+ng;
+            if (total) {
+                std::vector<float> a(total),peer(total);
+                CUDA_CHECK(cudaMemcpyAsync(h_sampling_values,d_sampling_values,total*sizeof(float),cudaMemcpyDeviceToHost,stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream)); std::copy_n(h_sampling_values,total,a.data());
+                if (tp_size==2) comm->exchange_f32_host(tp_rank,a.data(),peer.data(),total);
+                for (size_t j=0;j<count;++j) {
+                    float m=a[2*j],sum=a[2*j+1];
+                    if(tp_size==2){float pm=peer[2*j],ps=peer[2*j+1],g=std::max(m,pm);sum=(sum?sum*std::exp(m-g):0)+(ps?ps*std::exp(pm-g):0);m=g;}
+                    if(!std::isfinite(m)||!(sum>0)) throw std::runtime_error("sampling: target distribution has no finite logits");
+                    sampler->rows[indices[j]].lse=m+std::log(sum);
+                }
+                for(size_t k=0;k<ng;++k) { float z=tp_size==2 ? std::max(a[2*count+k],peer[2*count+k]) : a[2*count+k];
+                    child_prob[gather_index[k]]=std::isfinite(z) ? std::exp(z-sampler->rows[gather_row_idx[k]].lse) : 0.0f; }
+            }
+        } else {
+            if (all_top_p_one) {
+                sampler->prepare(need_lse);
+                for (size_t k=0;k<ng;++k) gather_rows[k]=sampler->rows[gather_row_idx[k]];
+            }
+            auto probs=sampler->gather(gather_rows,gather_ids);for(size_t j=0;j<probs.size();++j)child_prob[gather_index[j]]=probs[j];
+        }
     }
     std::vector<SamplingRow> final_rows;std::vector<int> final_slots, fallback;
     std::vector<int> final_nodes(B);
