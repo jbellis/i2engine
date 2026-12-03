@@ -61,6 +61,9 @@ struct MtpLayerPtrs {
     const bf16* dflare_norm = nullptr;
     const bf16* input_norm = nullptr;
     const bf16* post_attn_norm = nullptr;
+    bf16* qkv_proj = nullptr;
+    bf16* gate_up_proj = nullptr;
+    bf16* kv_proj_ctx = nullptr;
     const bf16* q_proj = nullptr;
     const bf16* k_proj = nullptr;
     const bf16* v_proj = nullptr;
@@ -219,15 +222,12 @@ struct Inkling2Worker {
     bf16* buf_ds_res = nullptr;        // [max_batch * 8, H]
     bf16* buf_ds_norm = nullptr;       // [max_batch * 8, H]
     bf16* buf_ds_q = nullptr;          // [max_batch * 8, 3072]
-    bf16* buf_ds_k = nullptr;          // [max_batch * 8, 1024]
-    bf16* buf_ds_v = nullptr;          // [max_batch * 8, 1024]
+    bf16* buf_ds_qkv = nullptr;
     bf16* buf_ds_attn_out = nullptr;   // [max_batch * 8, 3072]
-    bf16* buf_ds_gate = nullptr;       // [max_batch * 8, 9216]
-    bf16* buf_ds_up = nullptr;         // [max_batch * 8, 9216]
+    bf16* buf_ds_gate_up = nullptr;
     bf16* buf_ds_mlp_mid = nullptr;    // [max_batch * 8, 9216]
     bf16* buf_ds_ctx_mix = nullptr;    // [max_tokens, H]
-    bf16* buf_ds_ctx_k = nullptr;      // [max_tokens, 1024]
-    bf16* buf_ds_ctx_v = nullptr;      // [max_tokens, 1024]
+    bf16* buf_ds_ctx_kv = nullptr;
     bf16* buf_ds_f_rnn = nullptr;      // [max_batch, H]
     bf16* buf_ds_sample_h = nullptr;   // [max_batch * 7, H]
     bf16* buf_ds_ctx_in = nullptr;     // [7 * max_batch, 2 * H]
@@ -237,6 +237,8 @@ struct Inkling2Worker {
     bf16* buf_ds_latent = nullptr;     // [max_batch, 256]
     bf16* buf_ds_m_in = nullptr;       // [max_batch, 512]
     float* buf_ds_m_raw = nullptr;     // [max_batch, 768]
+    float* buf_ds_split_val = nullptr;
+    int32_t* buf_ds_split_id = nullptr;
     bf16* buf_ds_bias = nullptr;       // [max_batch, local_vocab]
 
     // Metadata device buffers (copied async from pinned host memory)
@@ -253,10 +255,10 @@ struct Inkling2Worker {
     int32_t* h_fast_meta = nullptr;
     struct TargetGraphKey { int B, T, max_q_len, num_logits; bool capture_aux; };
     struct DsparkGraphKey { int B, block_size; };
-    TargetGraphKey target_graph_key{};
-    DsparkGraphKey dspark_graph_key{};
-    int target_graph_hits = 0, dspark_graph_hits = 0;
-    cudaGraphExec_t target_graph_exec = nullptr, dspark_graph_exec = nullptr;
+    struct TargetGraphEntry { TargetGraphKey key; int hits = 0; cudaGraphExec_t exec = nullptr; };
+    struct DsparkGraphEntry { DsparkGraphKey key; int hits = 0; cudaGraphExec_t exec = nullptr; };
+    std::vector<TargetGraphEntry> target_graphs;
+    std::vector<DsparkGraphEntry> dspark_graphs;
 
 
     // Pinned host staging

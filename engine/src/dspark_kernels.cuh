@@ -149,10 +149,16 @@ void launch_dspark_markov_build_ctx_in(
 // Given base_logits[B, local_vocab] BF16 (for this step i), bias[B, local_vocab] BF16:
 // Computes local max of bf16(base + bias) over global_id < unpadded_vocab_size (treating NaN as -inf).
 // Outputs local_max_val[B] FP32 and local_max_id[B] int32 (global ID = vocab_offset + local_idx).
+void launch_dspark_qkv_packed(const __nv_bfloat16*, __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const int32_t*, const int32_t*, __nv_bfloat16*, __nv_bfloat16*, int, int, int, int, int, bool, float, float, cudaStream_t);
+void launch_dspark_ctx_packed(const __nv_bfloat16*, const __nv_bfloat16*, const int32_t*, const int32_t*, __nv_bfloat16*, __nv_bfloat16*, int, int, int, int, bool, float, float, cudaStream_t);
+void launch_dspark_silu_packed(const __nv_bfloat16*, __nv_bfloat16*, int, int, cudaStream_t);
+
 void launch_dspark_markov_add_argmax(
     const __nv_bfloat16* base_logits, // [B, local_vocab] (stride = base_stride)
     int base_stride,
     const __nv_bfloat16* bias,        // [B, local_vocab]
+    const __nv_bfloat16* fold_bias,
+    float* scratch_val, int32_t* scratch_id,
     float* local_max_val,
     int32_t* local_max_id,
     int B,

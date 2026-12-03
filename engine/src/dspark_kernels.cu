@@ -171,6 +171,58 @@ __global__ void dspark_qk_norm_rope_kernel(
     ptr[d + half] = __float2bfloat16_rn(n2 * c + n1 * s);
 }
 
+__global__ void dspark_qkv_packed_kernel(
+    const __nv_bfloat16* __restrict__ packed, __nv_bfloat16* __restrict__ Q,
+    const int32_t* seq_ids, __nv_bfloat16* kc, __nv_bfloat16* vc, int stride, bool ring,
+    const __nv_bfloat16* __restrict__ q_gamma,
+    const __nv_bfloat16* __restrict__ k_gamma,
+    const int32_t* __restrict__ positions,
+    int nq,
+    int nkv,
+    int head_dim,
+    float rope_theta,
+    float eps) {
+    const int t = blockIdx.x;
+    const int h = blockIdx.y;
+    const bool is_q = (h < nq);
+    const int local_h = is_q ? h : (h - nq);
+    const int row_width = (nq + 2*nkv)*head_dim;
+    const __nv_bfloat16* ptr = packed + static_cast<int64_t>(t)*row_width + (is_q ? local_h*head_dim : (nq+local_h)*head_dim);
+    int posi = positions[t];
+    int64_t dst = ((static_cast<int64_t>(seq_ids[t])*stride + (ring ? posi%stride : posi))*nkv+local_h)*head_dim;
+    __nv_bfloat16* output = is_q ? Q+(static_cast<int64_t>(t)*nq+local_h)*head_dim : kc+dst;
+    if (!is_q && threadIdx.x < head_dim/8) reinterpret_cast<int4*>(vc+dst)[threadIdx.x] = reinterpret_cast<const int4*>(packed+static_cast<int64_t>(t)*row_width+(nq+nkv+local_h)*head_dim)[threadIdx.x];
+    const __nv_bfloat16* gamma = is_q ? q_gamma : k_gamma;
+    const int half = head_dim >> 1; // 64
+    const int d = threadIdx.x;      // 0..63 (64 threads per block)
+
+    float x1 = __bfloat162float(ptr[d]);
+    float x2 = __bfloat162float(ptr[d + half]);
+    float ss = x1 * x1 + x2 * x2;
+    // Block has 64 threads = 2 warps
+    __shared__ float wsum[2];
+    int lane = d & 31;
+    int warp = d >> 5;
+    ss = warp_reduce_sum(ss);
+    if (lane == 0) wsum[warp] = ss;
+    __syncthreads();
+    float total_ss = wsum[0] + wsum[1];
+    float inv = rsqrtf(total_ss / static_cast<float>(head_dim) + eps);
+
+    // Match vLLM ops/dspark.py: norm rounded to bf16 before RoPE
+    float n1 = round_bf16_f32(x1 * inv * __bfloat162float(gamma[d]));
+    float n2 = round_bf16_f32(x2 * inv * __bfloat162float(gamma[d + half]));
+
+    float pos = static_cast<float>(positions[t]);
+    float freq = powf(rope_theta, -2.0f * static_cast<float>(d) / static_cast<float>(head_dim));
+    float angle = pos * freq;
+    float c, s;
+    __sincosf(angle, &s, &c);
+
+    output[d] = __float2bfloat16_rn(n1 * c - n2 * s);
+    output[d + half] = __float2bfloat16_rn(n2 * c + n1 * s);
+}
+
 __global__ void dspark_ctx_kv_store_kernel(
     const __nv_bfloat16* __restrict__ K_in,
     const __nv_bfloat16* __restrict__ V_in,
@@ -225,6 +277,58 @@ __global__ void dspark_ctx_kv_store_kernel(
     vdst[d + half] = vin[d + half];
 }
 
+__global__ void dspark_ctx_packed_kernel(
+    const __nv_bfloat16* __restrict__ packed,
+    const __nv_bfloat16* __restrict__ k_gamma,
+    const int32_t* __restrict__ seq_ids,
+    const int32_t* __restrict__ positions,
+    __nv_bfloat16* __restrict__ k_cache,
+    __nv_bfloat16* __restrict__ v_cache,
+    int nkv,
+    int head_dim,
+    int kv_stride,
+    bool is_ring,
+    float rope_theta,
+    float eps) {
+    const int t = blockIdx.x;
+    const int h = blockIdx.y;
+    const int seq = seq_ids[t];
+    const int pos = positions[t];
+    const int cache_pos = is_ring ? (pos % kv_stride) : pos;
+
+    const __nv_bfloat16* kin = packed + (static_cast<int64_t>(t) * 2 * nkv + h) * head_dim;
+    const __nv_bfloat16* vin = packed + (static_cast<int64_t>(t) * 2 * nkv + nkv + h) * head_dim;
+    int64_t dst_off = ((static_cast<int64_t>(seq) * kv_stride + cache_pos) * nkv + h) * head_dim;
+    __nv_bfloat16* kdst = k_cache + dst_off;
+    __nv_bfloat16* vdst = v_cache + dst_off;
+
+    const int half = head_dim >> 1;
+    const int d = threadIdx.x; // 0..63
+
+    float x1 = __bfloat162float(kin[d]);
+    float x2 = __bfloat162float(kin[d + half]);
+    float ss = x1 * x1 + x2 * x2;
+    __shared__ float wsum[2];
+    int lane = d & 31;
+    int warp = d >> 5;
+    ss = warp_reduce_sum(ss);
+    if (lane == 0) wsum[warp] = ss;
+    __syncthreads();
+    float inv = rsqrtf((wsum[0] + wsum[1]) / static_cast<float>(head_dim) + eps);
+
+    float n1 = round_bf16_f32(x1 * inv * __bfloat162float(k_gamma[d]));
+    float n2 = round_bf16_f32(x2 * inv * __bfloat162float(k_gamma[d + half]));
+
+    float freq = powf(rope_theta, -2.0f * static_cast<float>(d) / static_cast<float>(head_dim));
+    float angle = static_cast<float>(pos) * freq;
+    float c, s;
+    __sincosf(angle, &s, &c);
+
+    kdst[d] = __float2bfloat16_rn(n1 * c - n2 * s);
+    kdst[d + half] = __float2bfloat16_rn(n2 * c + n1 * s);
+    if (d < head_dim / 8) reinterpret_cast<int4*>(vdst)[d] = reinterpret_cast<const int4*>(vin)[d];
+}
+
 __global__ void dspark_self_kv_store_kernel(
     const __nv_bfloat16* __restrict__ K_in,
     const __nv_bfloat16* __restrict__ V_in,
@@ -253,6 +357,16 @@ __global__ void dspark_self_kv_store_kernel(
         kdst[d] = kin[d];
         vdst[d] = vin[d];
     }
+}
+
+__global__ void dspark_silu_packed_kernel(const __nv_bfloat16* packed, __nv_bfloat16* out, int inter) {
+ int t=blockIdx.x, v=blockIdx.y*blockDim.x+threadIdx.x, j=v*8;
+ if (j>=inter) return;
+ int4 g=*reinterpret_cast<const int4*>(packed+static_cast<size_t>(t)*2*inter+j);
+ int4 u=*reinterpret_cast<const int4*>(packed+static_cast<size_t>(t)*2*inter+inter+j), o;
+ auto gp=reinterpret_cast<const __nv_bfloat16*>(&g); auto up=reinterpret_cast<const __nv_bfloat16*>(&u); auto op=reinterpret_cast<__nv_bfloat16*>(&o);
+ for(int r=0;r<8;r++){float x=__bfloat162float(gp[r]); float y=__bfloat162float(up[r]); op[r]=__float2bfloat16_rn(x*(1.f/(1.f+expf(-x)))*y);}
+ *reinterpret_cast<int4*>(out+static_cast<size_t>(t)*inter+j)=o;
 }
 
 __global__ void dspark_silu_mul_kernel(
@@ -329,77 +443,42 @@ __global__ void dspark_markov_build_ctx_in_kernel(
     }
 }
 
-__global__ void dspark_markov_add_argmax_kernel(
-    const __nv_bfloat16* __restrict__ base_logits,
-    int base_stride,
-    const __nv_bfloat16* __restrict__ bias,
-    float* __restrict__ local_max_val,
-    int32_t* __restrict__ local_max_id,
-    int local_vocab,
-    int vocab_offset,
-    int unpadded_vocab_size,
-    float softcap) {
-    const int b = blockIdx.x;
-    const __nv_bfloat16* a = base_logits + static_cast<int64_t>(b) * base_stride;
-    const __nv_bfloat16* bp = bias + static_cast<int64_t>(b) * local_vocab;
-
-    int valid_n = unpadded_vocab_size - vocab_offset;
-    if (valid_n > local_vocab) valid_n = local_vocab;
-    if (valid_n < 0) valid_n = 0;
-
-    float best_v = -INFINITY;
-    int32_t best_id = vocab_offset;
-
-    for (int i = threadIdx.x; i < valid_n; i += blockDim.x) {
-        // Exact vLLM bf16(a + b), monotonic with softcap * tanh(x / softcap), NaN -> -inf
-        float sum = round_bf16_f32(__bfloat162float(a[i]) + __bfloat162float(bp[i]));
-        if (isnan(sum)) sum = -INFINITY;
-        if (sum > best_v || (sum == best_v && (vocab_offset + i) < best_id)) {
-            best_v = sum;
-            best_id = vocab_offset + i;
+__global__ void dspark_markov_split_kernel(const __nv_bfloat16* base, int stride,
+    const __nv_bfloat16* bias, const __nv_bfloat16* fold, float* vals, int32_t* ids,
+    int vocab, int offset, int unpadded) {
+    int row = blockIdx.x, split = blockIdx.y, tid = threadIdx.x;
+    const auto* a = base + static_cast<size_t>(row) * stride;
+    const auto* bp = bias + static_cast<size_t>(row) * vocab;
+    float best = -INFINITY; int id = offset;
+    int vectors = (vocab + 7) / 8;
+    for (int v = split * blockDim.x + tid; v < vectors; v += 16 * blockDim.x) {
+        int j = v * 8;
+        int4 av{}, bv{}, fv{};
+        bool packed = j + 7 < vocab && stride % 8 == 0 && vocab % 8 == 0;
+        if (packed) { av = *reinterpret_cast<const int4*>(a+j); bv = *reinterpret_cast<const int4*>(bp+j); fv = *reinterpret_cast<const int4*>(fold+j); }
+        const auto* ap = reinterpret_cast<const __nv_bfloat16*>(&av);
+        const auto* bpp = reinterpret_cast<const __nv_bfloat16*>(&bv);
+        const auto* fp = reinterpret_cast<const __nv_bfloat16*>(&fv);
+        for (int r = 0; r < 8 && j+r < vocab && offset+j+r < unpadded; ++r) {
+            float bias_value = round_bf16_f32(__bfloat162float(packed ? bpp[r] : bp[j+r]) + __bfloat162float(packed ? fp[r] : fold[j+r]));
+            float value = round_bf16_f32(__bfloat162float(packed ? ap[r] : a[j+r]) + bias_value);
+            if (isnan(value)) value = -INFINITY;
+            int candidate = offset+j+r;
+            if (value > best || (value == best && candidate < id)) { best = value; id = candidate; }
         }
     }
-
-    // Warp reduction
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
-        int32_t oi = __shfl_xor_sync(0xffffffffu, best_id, off);
-        if (ov > best_v || (ov == best_v && oi < best_id)) {
-            best_v = ov;
-            best_id = oi;
-        }
-    }
-
-    __shared__ float s_val[32];
-    __shared__ int32_t s_id[32];
-    int lane = threadIdx.x & 31;
-    int warp = threadIdx.x >> 5;
-    if (lane == 0) {
-        s_val[warp] = best_v;
-        s_id[warp] = best_id;
-    }
-    __syncthreads();
-    if (warp == 0) {
-        int nwarps = (blockDim.x + 31) >> 5;
-        float v = (lane < nwarps) ? s_val[lane] : -INFINITY;
-        int32_t id = (lane < nwarps) ? s_id[lane] : 0x7fffffff;
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            float ov = __shfl_xor_sync(0xffffffffu, v, off);
-            int32_t oi = __shfl_xor_sync(0xffffffffu, id, off);
-            if (ov > v || (ov == v && oi < id)) {
-                v = ov;
-                id = oi;
-            }
-        }
-        if (lane == 0) {
-            // Apply softcap only to winning scalar so cross-GPU compare sees exact softcapped scale
-            float capped = (softcap > 0.0f && isfinite(v)) ? (softcap * tanhf(v / softcap)) : v;
-            local_max_val[b] = capped;
-            local_max_id[b] = id;
-        }
-    }
+    __shared__ float sv[256]; __shared__ int si[256];
+    sv[tid] = best; si[tid] = id; __syncthreads();
+    for (int d=128; d; d>>=1) { if (tid<d && (sv[tid+d]>sv[tid] || (sv[tid+d]==sv[tid] && si[tid+d]<si[tid]))) { sv[tid]=sv[tid+d]; si[tid]=si[tid+d]; } __syncthreads(); }
+    if (!tid) { vals[row*16+split]=sv[0]; ids[row*16+split]=si[0]; }
+}
+__global__ void dspark_markov_finish_kernel(const float* vals, const int32_t* ids,
+    float* outval, int32_t* outid, float softcap) {
+    int row=blockIdx.x, lane=threadIdx.x;
+    float v=lane<16?vals[row*16+lane]:-INFINITY;
+    int id=lane<16?ids[row*16+lane]:0x7fffffff;
+    for (int d=16; d; d>>=1) { float ov=__shfl_xor_sync(0xffffffffu,v,d); int oi=__shfl_xor_sync(0xffffffffu,id,d); if (ov>v || (ov==v && oi<id)) {v=ov; id=oi;} }
+    if (!lane) { outval[row]=(softcap>0.f && isfinite(v))?softcap*tanhf(v/softcap):v; outid[row]=id; }
 }
 
 } // namespace
@@ -497,15 +576,25 @@ void launch_dspark_markov_build_ctx_in(
         head_hidden, f_rnn, ctx_in, sample_hidden, B, block_size, H);
 }
 
+void launch_dspark_qkv_packed(const __nv_bfloat16* p, __nv_bfloat16* q, const __nv_bfloat16* qg, const __nv_bfloat16* kg, const int32_t* seq, const int32_t* pos, __nv_bfloat16* kc, __nv_bfloat16* vc, int T, int nq, int nkv, int dim, int stride, bool ring, float theta, float eps, cudaStream_t stream) {
+ if(T>0) dspark_qkv_packed_kernel<<<dim3(T,nq+nkv),dim/2,0,stream>>>(p,q,seq,kc,vc,stride,ring,qg,kg,pos,nq,nkv,dim,theta,eps);
+}
+void launch_dspark_ctx_packed(const __nv_bfloat16* p, const __nv_bfloat16* kg, const int32_t* seq, const int32_t* pos, __nv_bfloat16* kc, __nv_bfloat16* vc, int T, int nkv, int dim, int stride, bool ring, float theta, float eps, cudaStream_t stream) {
+ if(T>0) dspark_ctx_packed_kernel<<<dim3(T,nkv),dim/2,0,stream>>>(p,kg,seq,pos,kc,vc,nkv,dim,stride,ring,theta,eps);
+}
+void launch_dspark_silu_packed(const __nv_bfloat16* p, __nv_bfloat16* out, int T, int inter, cudaStream_t stream) {
+ if(T>0) dspark_silu_packed_kernel<<<dim3(T,(inter/8+255)/256),256,0,stream>>>(p,out,inter);
+}
+
 void launch_dspark_markov_add_argmax(
     const __nv_bfloat16* base_logits, int base_stride, const __nv_bfloat16* bias,
+    const __nv_bfloat16* fold_bias, float* scratch_val, int32_t* scratch_id,
     float* local_max_val, int32_t* local_max_id,
     int B, int local_vocab, int vocab_offset, int unpadded_vocab_size, float softcap,
     cudaStream_t stream) {
     if (B <= 0) return;
-    dspark_markov_add_argmax_kernel<<<B, 512, 0, stream>>>(
-        base_logits, base_stride, bias, local_max_val, local_max_id,
-        local_vocab, vocab_offset, unpadded_vocab_size, softcap);
+    dspark_markov_split_kernel<<<dim3(B, 16), 256, 0, stream>>>(base_logits, base_stride, bias, fold_bias, scratch_val, scratch_id, local_vocab, vocab_offset, unpadded_vocab_size);
+    dspark_markov_finish_kernel<<<B, 32, 0, stream>>>(scratch_val, scratch_id, local_max_val, local_max_id, softcap);
 }
 
 } // namespace i2m
