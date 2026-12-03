@@ -111,7 +111,7 @@ STATE_KEY = web.AppKey('state', _AppState)
 
 
 class EngineSubprocessManager:
-    def __init__(self, model_dir=MODEL_DIR, tp=2, devices='1,3', max_batch=24, max_context=131072, prefill_chunk=2048, gpu_mem_util=0.88, cpu_kv_gb=32, cpu_tail_slots=128, tree_size=5, executable=DEFAULT_EXECUTABLE, timeout=180, gpu_reserve_gb=None, name=None, speed_weight=1.0):
+    def __init__(self, model_dir=MODEL_DIR, tp=2, devices='1,3', max_batch=24, max_context=131072, prefill_chunk=2048, gpu_mem_util=0.88, cpu_kv_gb=32, cpu_tail_slots=128, tree_size=5, executable=DEFAULT_EXECUTABLE, timeout=180, gpu_reserve_gb=None, name=None, speed_weight=1.0, prefill_weight=None, decode_weight=None, soft_prompt_cap=None):
         self.tempdir = tempfile.TemporaryDirectory(prefix='i2m-engine-')
         self.socket = str(Path(self.tempdir.name) / 'engine.sock')
         self.args = [str(executable), '--serve', '--socket', self.socket, '--model', str(model_dir), '--tp', str(tp), '--devices', str(devices), '--max-batch', str(max_batch), '--max-context', str(max_context), '--prefill-chunk', str(prefill_chunk), '--gpu-mem-util', str(gpu_mem_util), '--cpu-kv-gb', str(cpu_kv_gb), '--cpu-tail-slots', str(cpu_tail_slots), '--tree-size', str(tree_size)]
@@ -119,6 +119,9 @@ class EngineSubprocessManager:
             self.args += ['--gpu-reserve-gb', str(gpu_reserve_gb)]
         self.name = name
         self.speed_weight = speed_weight
+        self.prefill_weight = speed_weight if prefill_weight is None else prefill_weight
+        self.decode_weight = speed_weight if decode_weight is None else decode_weight
+        self.soft_prompt_cap = soft_prompt_cap
         self.timeout = timeout
         self.process = None
         self.client = None
@@ -162,9 +165,18 @@ class ReplicaEndpoint:
     name: str
     client: EngineClient
     speed_weight: float = 1.0
+    prefill_weight: float | None = None
+    decode_weight: float | None = None
+    soft_prompt_cap: int | None = None
     in_flight_reqs: int = 0
     in_flight_tokens: int = 0
-    in_flight_prefill_tokens: int = 0
+    in_flight_prefill_tokens: float = 0.0
+
+    def __post_init__(self):
+        if self.prefill_weight is None:
+            self.prefill_weight = self.speed_weight
+        if self.decode_weight is None:
+            self.decode_weight = self.speed_weight
 
 
 def block_hashes(tokens):
@@ -243,21 +255,24 @@ class ReplicaRouter:
                 i, r = item
                 length = len(tokens)
                 uncached = max(32, length - matches[i])
+                est_work = uncached * (1.0 + length / 32768.0)
                 capacity = int((r.client.ready or {}).get('gpu_kv_tokens') or 1000000)
-                value = (r.in_flight_prefill_tokens + uncached) / (10000.0 * r.speed_weight) + r.in_flight_reqs * .25 / r.speed_weight
-                if length > capacity * .55:
-                    value += 1000.0 * length / max(1, capacity)
+                value = (r.in_flight_prefill_tokens + est_work) / (10000.0 * r.prefill_weight) + r.in_flight_reqs * .45 / r.decode_weight
+                cap = r.soft_prompt_cap if r.soft_prompt_cap is not None else int(capacity * .55)
+                if length > cap:
+                    value += 1000.0 * length / max(1, cap)
                 if r.in_flight_tokens + length > capacity * .85:
                     value += 5.0
                 return value, r.in_flight_reqs, i
             best_i, best = min(connected, key=score)
         uncached = max(32, len(tokens) - matches[best_i])
+        prefill_work = uncached * (1.0 + len(tokens) / 32768.0)
         if hashes:
             self._record_hash(hashes[-1], best_i)
         best.in_flight_reqs += 1
         best.in_flight_tokens += len(tokens)
-        best.in_flight_prefill_tokens += uncached
-        return best, uncached
+        best.in_flight_prefill_tokens += prefill_work
+        return best, prefill_work
 
 
 class MultiReplicaManager:
@@ -274,7 +289,7 @@ class MultiReplicaManager:
         if error:
             await self.close()
             raise error
-        return ReplicaRouter([ReplicaEndpoint(m.name or f'replica-{i}', client, m.speed_weight)
+        return ReplicaRouter([ReplicaEndpoint(m.name or f'replica-{i}', client, m.speed_weight, m.prefill_weight, m.decode_weight, m.soft_prompt_cap)
                               for i, (m, client) in enumerate(zip(self.managers, results))])
 
     async def close(self):
@@ -533,10 +548,11 @@ def auto_replica_specs(a):
                      key=lambda gpu: -gpu[1])
     specs = [dict(tp=1, devices=str(idx), max_batch=24, prefill_chunk=2048,
                   gpu_mem_util=.94, gpu_reserve_gb=.6, cpu_kv_gb=14.0,
-                  cpu_tail_slots=56, speed_weight=1.0) for idx in large]
+                  cpu_tail_slots=56, speed_weight=1.0, prefill_weight=1.0, decode_weight=1.0) for idx in large]
     specs += [dict(tp=2, devices=f'{smaller[i][0]},{smaller[i+1][0]}', max_batch=8,
                    prefill_chunk=1024, gpu_mem_util=.95, gpu_reserve_gb=.35,
-                   cpu_kv_gb=6.0, cpu_tail_slots=24, speed_weight=.48)
+                   cpu_kv_gb=6.0, cpu_tail_slots=24, speed_weight=.35, prefill_weight=.22, decode_weight=.45,
+                   soft_prompt_cap=24000)
               for i in range(0, len(smaller) - 1, 2)]
     return specs
 
