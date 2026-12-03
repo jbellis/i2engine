@@ -211,7 +211,7 @@ int run_server(const ServerConfig& config) {
                 try { pool.run_all([&](int r, Inkling2Worker& w) { for(auto e:events[r]) if(e) cudaEventDestroy(e); if (bt[r]) cudaFreeHost(bt[r]); w.destroy(); }); } catch (...) {}
             }
         } guard{pool, bt, events};
-        pool.run_all([&](int r, Inkling2Worker& w) { w.init(config.model, config.devices[r], config.tp, r, config.tp == 2 ? &comm : nullptr, config.max_batch, config.max_context, max_tok, -1); });
+        pool.run_all([&](int r, Inkling2Worker& w) { w.init(config.model, config.devices[r], config.tp, r, config.tp == 2 ? &comm : nullptr, config.max_batch, config.max_context, max_tok, -1); w.cublas.enable_autotune = false; w.markov_top_l = 64; });
         size_t free_blocks[2]{};
         const size_t reserve_bytes = (config.gpu_reserve_gb >= 0.0f) ? static_cast<size_t>(double(config.gpu_reserve_gb) * 1024.0 * 1024.0 * 1024.0) : (3ULL << 30);
         pool.run_all([&](int r, Inkling2Worker& w) { free_blocks[r] = w.estimate_free_kv_blocks(config.gpu_mem_util, reserve_bytes); });
@@ -256,7 +256,7 @@ int run_server(const ServerConfig& config) {
         std::deque<Req> waiting, preempted;
         std::vector<Req> active;
         uint64_t generated=0, steps=0, preemptions=0; int64_t accepted_total=0;
-        int fifo_skips = 0;
+        int large_cold_skips = 0;
         bool shutdown=false;
         const int admit_watermark = std::max(64, (blocks * 92) / 100);
         auto projected_blocks = [&](const ActiveRequest& r) {
@@ -308,33 +308,29 @@ int run_server(const ServerConfig& config) {
             while (active.size()<static_cast<size_t>(config.max_batch) && (!preempted.empty() || !waiting.empty())) {
                 bool resume=!preempted.empty(); auto& q=resume?preempted:waiting;
                 size_t pick_idx = 0;
-                bool head_fits = false;
+                bool picked_warm = false, picked_head_cold = false;
                 if (!resume) {
                     auto fits = [&](const Req& cand) {
                         int cand_blocks = (static_cast<int>(cand->prompt_tokens.size()) + 256 + 31) / 32;
                         return active.empty() || active_projected + cand_blocks <= admit_watermark;
                     };
-                    head_fits = fits(q[0]);
-                    if (fifo_skips >= 4 && head_fits) {
-                        pick_idx = 0;
-                    } else {
-                        size_t best_warm = q.size();
-                        size_t first_fit = q.size();
-                        int best_delta = std::numeric_limits<int>::max();
-                        size_t scan = std::min<size_t>(q.size(), 96);
-                        for (size_t i = 0; i < scan; ++i) {
-                            if (!fits(q[i])) continue;
-                            if (first_fit == q.size()) first_fit = i;
-                            int m = kv.peek_match_length_hashed(q[i]->prompt_tokens,q[i]->prompt_hashes);
-                            if (m > 0) {
-                                int delta = static_cast<int>(q[i]->prompt_tokens.size()) - m;
-                                if (delta < best_delta) { best_delta = delta; best_warm = i; }
-                            }
+                    size_t best_warm = q.size(), first_cold = q.size(), first_cold_fit = q.size();
+                    int best_delta = std::numeric_limits<int>::max();
+                    size_t scan = std::min<size_t>(q.size(), 96);
+                    for (size_t i = 0; i < scan; ++i) {
+                        int m = kv.peek_match_length_hashed(q[i]->prompt_tokens,q[i]->prompt_hashes);
+                        if (m > 0) {
+                            int delta = static_cast<int>(q[i]->prompt_tokens.size()) - m;
+                            if (fits(q[i]) && delta < best_delta) { best_delta = delta; best_warm = i; }
+                        } else {
+                            if (first_cold == q.size()) first_cold = i;
+                            if (first_cold_fit == q.size() && fits(q[i])) first_cold_fit = i;
                         }
-                        if (best_warm < q.size()) pick_idx = best_warm;
-                        else if (first_fit < q.size()) pick_idx = first_fit;
-                        else break;
                     }
+                    if (best_warm < q.size()) { pick_idx = best_warm; picked_warm = true; }
+                    else if (first_cold < q.size() && first_cold_fit == first_cold) { pick_idx = first_cold; picked_head_cold = true; }
+                    else if (first_cold_fit < q.size() && large_cold_skips < 4) pick_idx = first_cold_fit;
+                    else break;
                 } else {
                     int cand_blocks = (q[0]->cur_pos + 256 + 31) / 32;
                     if (!active.empty() && active_projected + cand_blocks > admit_watermark) break;
@@ -346,9 +342,9 @@ int run_server(const ServerConfig& config) {
                 auto a=resume ? kv.acquire_slot_for_prompt(lookup,initial) : kv.acquire_slot_for_prompt_hashed(lookup,r->prompt_hashes,initial);
                 if (!a.ok) { if (active.empty()) { ipc.send_error(r->id,"insufficient KV capacity"); q.erase(q.begin()+pick_idx); } break; }
                 q.erase(q.begin()+pick_idx);
-                if (!resume) {
-                    if (pick_idx == 0) fifo_skips = 0;
-                    else if (head_fits) ++fifo_skips;
+                if (!resume && !picked_warm) {
+                    if (picked_head_cold) large_cold_skips = 0;
+                    else ++large_cold_skips;
                 }
                 r->slot=a.slot;
                 if (resume) {
@@ -360,7 +356,18 @@ int run_server(const ServerConfig& config) {
             }
             std::vector<Req> candidates;
             for (auto& r:active) if (!r->in_decode) candidates.push_back(r);
-            std::sort(candidates.begin(),candidates.end(),[](const Req& a,const Req& b) { return a->target_prefill_tokens.size()-a->prefill_pos < b->target_prefill_tokens.size()-b->prefill_pos; });
+            auto rem = [](const Req& r) { return static_cast<int>(r->target_prefill_tokens.size()) - r->prefill_pos; };
+            auto tier = [&](const Req& r) {
+                if (r->cached_tokens > 0 && rem(r) <= config.prefill_chunk) return 0;
+                if (r->prefill_pos > r->cached_tokens) return 1;
+                if (rem(r) <= config.prefill_chunk) return 2;
+                return 3;
+            };
+            std::sort(candidates.begin(),candidates.end(),[&](const Req& a,const Req& b) {
+                int ta=tier(a), tb=tier(b);
+                if (ta != tb) return ta < tb;
+                return ta == 3 ? (a->id < b->id) : (rem(a) < rem(b));
+            });
             std::vector<PrefillItem> items; std::vector<Req> packed; int budget=config.prefill_chunk;
             for (auto& r:candidates) {
                 if (!budget || r->slot<0) continue;
@@ -388,7 +395,14 @@ int run_server(const ServerConfig& config) {
                 }
             }
             bool pending=std::any_of(active.begin(),active.end(),[](const Req& r){return !r->in_decode;}) || !waiting.empty() || !preempted.empty();
-            for (int step=0;step<(pending?4:1) && !shutdown && !g_stop_requested.load();++step) {
+            int num_dec = 0;
+            for (auto& r : active) if (r->in_decode) ++num_dec;
+            int max_dec_steps = 1;
+            if (pending && num_dec > 0) {
+                if (num_dec >= std::max(6, config.max_batch / 2)) max_dec_steps = 6;
+                else if (num_dec >= 4) max_dec_steps = 3;
+            }
+            for (int step=0;step<max_dec_steps && !shutdown && !g_stop_requested.load();++step) {
                 if (step) { commands(false); if (shutdown) break; }
                 std::vector<Req> dec; for (auto& r:active) if (r->in_decode) dec.push_back(r);
                 if (dec.empty()) break;

@@ -316,6 +316,8 @@ struct Inkling2Worker {
     int32_t* d_logit_indices = nullptr;
     int32_t* d_prev_tokens = nullptr;
     int32_t* d_draft_out = nullptr;
+    int32_t* d_serve_in = nullptr;
+    int32_t* h_serve_in = nullptr;
     int32_t* d_fast_meta = nullptr;
     int32_t* h_fast_meta = nullptr;
     int32_t *d_tree_tokens=nullptr, *d_tree_parent=nullptr, *d_tree_depth=nullptr;
@@ -335,6 +337,9 @@ struct Inkling2Worker {
     int32_t *d_state_max_tokens=nullptr, *d_state_active_sids=nullptr;
     int64_t* d_state_accept_total=nullptr;
     int32_t* h_state_sync=nullptr;
+    struct ServingStepGraphKey { int B, tree_size, kv_bucket, top_l; float tau; };
+    struct ServingStepGraphEntry { ServingStepGraphKey key; int hits = 0; cudaGraphExec_t exec = nullptr; };
+    std::vector<ServingStepGraphEntry> serving_step_graphs;
     struct FullStepGraphKey { int B, tree_size, kv_bucket, top_l; float tau; };
     struct FullStepGraphEntry { FullStepGraphKey key; int hits = 0; cudaGraphExec_t exec = nullptr; };
     std::vector<FullStepGraphEntry> full_step_graphs;
@@ -392,7 +397,7 @@ struct Inkling2Worker {
         int max_q_len,
         const std::vector<int32_t>& logit_indices,
         std::vector<int32_t>& out_ids_host,
-        bool capture_aux, bool tree_mode = false);
+        bool capture_aux, bool tree_mode = false, bool sync = true);
 
     // Update DSpark context KV caches for newly committed tokens whose aux features live at
     // indices `aux_indices` inside `buf_aux_features` (or contiguous 0..T-1 when aux_indices empty).

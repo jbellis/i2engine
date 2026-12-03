@@ -24,12 +24,11 @@ int attention_kv_bucket(int tokens) {
     if (tokens < 1536) return 1;
     if (tokens <= 4608) return 2;
     if (tokens <= 16384) return 3;
-    if (tokens <= 65536) return 4;
-    return 5;
+    return 4;
 }
 
 int attention_kv_bucket_end(int bucket) {
-    constexpr int ends[] = {1024, 1536, 4609, 16385, 65537, 131073};
+    constexpr int ends[] = {1024, 1536, 4609, 16385, 131073};
     return ends[bucket];
 }
 
@@ -84,6 +83,26 @@ __global__ void gather_aux_rows_kernel(
     for (int i = threadIdx.x; i < vec; i += blockDim.x) {
         dp[i] = sp[i];
     }
+}
+
+__global__ void prep_serving_dspark_meta_kernel(int32_t* m, int stride, int ca, int ba, int B, const int32_t* anchors, const int32_t* sids, const int32_t* starts) {
+    int t = threadIdx.x;
+    for (int j=t; j<B*8; j+=blockDim.x) { int b=j/8; m[stride+j]=sids[b]; m[2*stride+j]=starts[b]+j%8; }
+    for (int b=t; b<B; b+=blockDim.x) { m[b]=anchors[b]; m[3*stride+b]=b*8; m[3*stride+ca+b]=sids[b]; m[3*stride+ca+ba+b]=starts[b]; m[3*stride+ca+2*ba+b]=b; }
+    if (t==0) m[3*stride+B]=B*8;
+}
+__global__ void prep_serving_target_meta_kernel(int32_t* m, int32_t* kv, int stride, int ca, int ba, int B, int K, const int32_t* sids, const int32_t* starts, const int32_t* tokens, const int32_t* depth) {
+    int t=threadIdx.x;
+    for (int j=t; j<B*K; j+=blockDim.x) { int b=j/K; m[j]=tokens[j]; m[stride+j]=sids[b]; m[2*stride+j]=starts[b]+depth[j]; kv[j]=starts[b]+j%K; m[3*stride+ca+2*ba+j]=j; }
+    for (int b=t; b<B; b+=blockDim.x) { m[3*stride+b]=b*K; m[3*stride+ca+b]=sids[b]; m[3*stride+ca+ba+b]=starts[b]; }
+    if (t==0) m[3*stride+B]=B*K;
+}
+__global__ void scatter_aux_rows_kernel(const bf16* __restrict__ src_aux, const int32_t* __restrict__ final_nodes, const int32_t* __restrict__ sids, bf16* __restrict__ dst_last_aux, int B, int tree_size, int H) {
+    int b=blockIdx.x; if (b>=B) return;
+    int src_row=b*tree_size+final_nodes[b], dst_slot=sids[b];
+    const int4* src=reinterpret_cast<const int4*>(src_aux+size_t(src_row)*4*H);
+    int4* dst=reinterpret_cast<int4*>(dst_last_aux+size_t(dst_slot)*4*H);
+    for (int i=threadIdx.x; i<(4*H)/8; i+=blockDim.x) dst[i]=src[i];
 }
 
 // Broadcast add FP32 bias[cols] into FP32 mat[rows, cols]
@@ -820,7 +839,10 @@ void Inkling2Worker::init(const std::string& model_dir, int dev, int tp_sz, int 
     CUDA_CHECK(cudaMallocHost(&h_fast_meta, fast_count * sizeof(int32_t)));
 
     CUDA_CHECK(cudaMallocHost(&h_meta, (4 * max_tokens + 4 * max_batch + 192) * sizeof(int32_t)));
-    CUDA_CHECK(cudaMallocHost(&h_out_ids, 3 * max_logits * sizeof(int32_t)));
+    CUDA_CHECK(cudaMallocHost(&h_out_ids, 4 * max_logits * sizeof(int32_t)));
+
+    d_serve_in = dev_alloc<int32_t>(4 * max_batch);
+    CUDA_CHECK(cudaMallocHost(&h_serve_in, 4 * max_batch * sizeof(int32_t)));
 
     const int nt = max_batch * kMaxTreeSize, nb = max_batch * 4, np = nb * 16;
     d_tree_tokens=dev_alloc<int32_t>(nt); d_tree_parent=dev_alloc<int32_t>(nt); d_tree_depth=dev_alloc<int32_t>(nt);
@@ -859,6 +881,10 @@ void Inkling2Worker::destroy() {
     if(h_sampling_values){CUDA_CHECK(cudaFreeHost(h_sampling_values));h_sampling_values=nullptr;}
     if(h_sampling_ids){CUDA_CHECK(cudaFreeHost(h_sampling_ids));h_sampling_ids=nullptr;}
     CUDA_CHECK(cudaSetDevice(device));
+    for (auto& entry : serving_step_graphs) if (entry.exec) CUDA_CHECK(cudaGraphExecDestroy(entry.exec));
+    serving_step_graphs.clear();
+    if (h_serve_in) { CUDA_CHECK(cudaFreeHost(h_serve_in)); h_serve_in = nullptr; }
+    d_serve_in = nullptr;
     for (auto& entry : target_graphs) if (entry.exec) CUDA_CHECK(cudaGraphExecDestroy(entry.exec));
     for (auto& entry : dspark_graphs) if (entry.exec) CUDA_CHECK(cudaGraphExecDestroy(entry.exec));
     for (auto& entry : full_step_graphs) if (entry.exec) CUDA_CHECK(cudaGraphExecDestroy(entry.exec));
@@ -1392,7 +1418,7 @@ void Inkling2Worker::forward_target(
     int max_q_len,
     const std::vector<int32_t>& logit_indices,
     std::vector<int32_t>& out_ids_host,
-    bool capture_aux, bool tree_mode) {
+    bool capture_aux, bool tree_mode, bool sync) {
 
     CUDA_CHECK(cudaSetDevice(device));
     if (tree_mode) max_q_len = max_q_len <= 8 ? 8 : 16;
@@ -1486,7 +1512,7 @@ void Inkling2Worker::forward_target(
             CUDA_CHECK(cudaGraphLaunch(it->exec, stream));
         }
     } else enqueue();
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (sync || num_logits > 0) CUDA_CHECK(cudaStreamSynchronize(stream));
     if (num_logits > 0) out_ids_host.assign(h_out_ids, h_out_ids + num_logits);
 
 }
@@ -2532,14 +2558,16 @@ void Inkling2Worker::serving_prefill_chunk(const std::vector<PrefillItem>& items
     if (tokens.size() > static_cast<size_t>(max_tokens) || items.size() > static_cast<size_t>(max_batch))
         throw std::invalid_argument("serving prefill: batch exceeds capacity");
     std::vector<int32_t> out;
-    forward_target(tokens, sids, positions, cu, req, starts, max_q, logits, out, true);
+    const bool fast_meta = static_cast<int>(tokens.size()) <= max_batch * kMaxTreeSize && static_cast<int>(items.size()) <= max_batch;
+    const bool need_sync = !logits.empty() || fast_meta;
+    forward_target(tokens, sids, positions, cu, req, starts, max_q, logits, out, true, false, need_sync);
     std::vector<SamplingRow> sample_rows; std::vector<float> sample_top; std::vector<int> sample_indices;
     for(size_t j=0;j<logits.size();++j) { const auto& item=items[logit_items[j]];
         if(item.sampling.temperature>0) {sample_rows.push_back(make_sampling_row(j,item.sampling,item.start_pos+item.num_tokens-1));sample_top.push_back(item.sampling.top_p);sample_indices.push_back(j);}
     }
     if(!sample_rows.empty()) {ServingSampler sampler(*this,std::move(sample_rows),std::move(sample_top));sampler.prepare(std::vector<uint8_t>(sampler.rows.size(),0));auto selected=sampler.sample(sampler.rows);for(size_t j=0;j<selected.size();++j){if(selected[j]<0)throw std::runtime_error("sampling: empty residual");out[sample_indices[j]]=selected[j];}}
-    if(tokens.size()>static_cast<size_t>(max_batch*kMaxTreeSize)) enqueue_dspark_store_context_device(tokens.size(),d_seq_ids,d_positions,nullptr);
-    else dspark_store_context(sids, positions, {});
+    const int stride = max_batch * kMaxTreeSize;
+    enqueue_dspark_store_context_device(static_cast<int>(tokens.size()), fast_meta ? d_fast_meta + stride : d_seq_ids, fast_meta ? d_fast_meta + 2*stride : d_positions, nullptr);
     const size_t bytes = size_t(4) * cfg.hidden_size * sizeof(bf16);
     for (size_t j = 0; j < logits.size(); ++j) {
         const int i = logit_items[j];
@@ -2548,7 +2576,7 @@ void Inkling2Worker::serving_prefill_chunk(const std::vector<PrefillItem>& items
                                   bytes, cudaMemcpyDeviceToDevice, stream));
         first_tokens_out[i] = out[j];
     }
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (need_sync) CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 
 void Inkling2Worker::serving_decode_step(const std::vector<DecodeSlot>& active, int tree_size,
@@ -2566,26 +2594,53 @@ void Inkling2Worker::serving_decode_step(const std::vector<DecodeSlot>& active, 
             throw std::invalid_argument("serving decode: invalid slot or sampling");
         anchors.push_back(slot.cur_token); sids.push_back(slot.slot); starts.push_back(slot.cur_pos);
     }
-    const size_t aux_bytes = size_t(4) * cfg.hidden_size * sizeof(bf16);
-    std::vector<int32_t> toks, parents, depths, cu(B+1), positions, seqs, logits, preds;
+    std::vector<int32_t> toks, parents, depths, preds;
     if (tree_size > 1) {
-        std::vector<int32_t> aux_indices(B);
-        std::iota(aux_indices.begin(), aux_indices.end(), 0);
-        for (int i=0; i<B; ++i)
-            CUDA_CHECK(cudaMemcpyAsync(buf_aux_features + size_t(i)*4*cfg.hidden_size,
-                                      buf_last_aux + size_t(sids[i])*4*cfg.hidden_size,
-                                      aux_bytes, cudaMemcpyDeviceToDevice, stream));
-        dspark_propose(anchors, sids, starts, aux_indices, toks, tree_size, tree_tau, &parents, &depths);
-    } else { toks = anchors; depths.assign(B, 0); }
-    for (int i=0; i<B; ++i) {
-        cu[i] = i*tree_size;
-        for (int j=0; j<tree_size; ++j) {
-            seqs.push_back(sids[i]); positions.push_back(starts[i] + depths[i*tree_size+j]);
-            logits.push_back(i*tree_size+j);
-        }
+        std::copy(anchors.begin(), anchors.end(), h_serve_in);
+        std::copy(sids.begin(), sids.end(), h_serve_in + max_batch);
+        std::copy(starts.begin(), starts.end(), h_serve_in + 2*max_batch);
+        CUDA_CHECK(cudaMemcpyAsync(d_serve_in,h_serve_in,size_t(3)*max_batch*sizeof(int32_t),cudaMemcpyHostToDevice,stream));
+        int max_kv=8; for (int pos : starts) max_kv=std::max(max_kv,pos+8);
+        int kv_bucket=attention_kv_bucket(max_kv);
+        auto enqueue_step = [&]() {
+            const int stride=max_batch*kMaxTreeSize, ca=(max_batch+4)&~3, ba=(max_batch+3)&~3;
+            int32_t* m=d_fast_meta;
+            gather_aux_rows_kernel<<<B,256,0,stream>>>(buf_last_aux,d_serve_in+max_batch,buf_aux_features,B,cfg.hidden_size);
+            prep_serving_dspark_meta_kernel<<<1,128,0,stream>>>(m,stride,ca,ba,B,d_serve_in,d_serve_in+max_batch,d_serve_in+2*max_batch);
+            enqueue_dspark_propose_body(B,8,tree_size,tree_tau,kv_bucket,m,m+stride,m+2*stride,m+3*stride,m+3*stride+ca,m+3*stride+ca+ba,m+3*stride+ca+2*ba,true);
+            prep_serving_target_meta_kernel<<<1,128,0,stream>>>(m,d_kv_positions,stride,ca,ba,B,tree_size,d_serve_in+max_batch,d_serve_in+2*max_batch,d_tree_tokens,d_tree_depth);
+            const int target_max_q=tree_size<=8?8:16;
+            enqueue_forward_target_body(B,B*tree_size,target_max_q,B*tree_size,kv_bucket,true,true,m,m+stride,m+2*stride,m+3*stride,m+3*stride+ca,m+3*stride+ca+ba,m+3*stride+ca+2*ba,false);
+            int32_t* pred_dev=tp_size>1?buf_global_id:buf_max_id;
+            CUDA_CHECK(cudaMemcpyAsync(h_out_ids+3*B*tree_size,pred_dev,size_t(B)*tree_size*sizeof(int32_t),cudaMemcpyDeviceToHost,stream));
+        };
+        if (!prof.enabled) {
+            ServingStepGraphKey key{B,tree_size,kv_bucket,markov_top_l,tree_tau};
+            auto it=std::find_if(serving_step_graphs.begin(),serving_step_graphs.end(),[&](const ServingStepGraphEntry& e) { return key.B==e.key.B && key.tree_size==e.key.tree_size && key.kv_bucket==e.key.kv_bucket && key.top_l==e.key.top_l && key.tau==e.key.tau; });
+            if (it==serving_step_graphs.end()) { serving_step_graphs.push_back({key}); it=serving_step_graphs.end()-1; }
+            if (it->hits==0) { enqueue_step(); it->hits=1; }
+            else {
+                if (it->hits==1) {
+                    cudaGraph_t graph=nullptr;
+                    CUDA_CHECK(cudaStreamBeginCapture(stream,cudaStreamCaptureModeThreadLocal));
+                    enqueue_step();
+                    CUDA_CHECK(cudaStreamEndCapture(stream,&graph));
+                    CUDA_CHECK(cudaGraphInstantiate(&it->exec,graph,0));
+                    CUDA_CHECK(cudaGraphDestroy(graph)); it->hits=2;
+                }
+                CUDA_CHECK(cudaGraphLaunch(it->exec,stream));
+            }
+        } else enqueue_step();
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        int n=B*tree_size;
+        toks.assign(h_out_ids,h_out_ids+n); parents.assign(h_out_ids+n,h_out_ids+2*n);
+        depths.assign(h_out_ids+2*n,h_out_ids+3*n); preds.assign(h_out_ids+3*n,h_out_ids+4*n);
+    } else {
+        toks=anchors; depths.assign(B,0);
+        std::vector<int32_t> cu(B+1), logits(B);
+        for (int i=0;i<B;++i) { cu[i]=i; logits[i]=i; } cu[B]=B;
+        forward_target(toks,sids,starts,cu,sids,starts,1,logits,preds,true,false);
     }
-    cu[B] = B*tree_size;
-    forward_target(toks, seqs, positions, cu, sids, starts, tree_size, logits, preds, true, tree_size > 1);
     std::vector<int32_t> path(B*8, 0), lens(B), ctx_sids, ctx_pos, ctx_idx;
     std::vector<std::vector<int>> children(B*tree_size);
     if(tree_size>1) for(int i=0;i<B;++i) for(int node=0;node<tree_size;++node) for(int j=node+1;j<tree_size;++j) {
@@ -2632,19 +2687,24 @@ void Inkling2Worker::serving_decode_step(const std::vector<DecodeSlot>& active, 
         final_nodes[i]=node;lens[i]=count;if(accept_len_sum)*accept_len_sum+=count;
         for(int j=0;j<count;++j){ctx_sids.push_back(sids[i]);ctx_pos.push_back(starts[i]+j);ctx_idx.push_back(i*tree_size+path[i*8+j]);}
     }
-    if(sampler) {auto selected=sampler->sample(final_rows);for(size_t j=0;j<selected.size();++j){int tok=selected[j]>=0?selected[j]:fallback[j];if(tok<0)throw std::runtime_error("sampling: empty residual");accepted_tokens_out[final_slots[j]].push_back(tok);}}
-    for(int i=0;i<B;++i)CUDA_CHECK(cudaMemcpyAsync(buf_last_aux + size_t(sids[i])*4*cfg.hidden_size,
-        buf_aux_features + size_t(i*tree_size+final_nodes[i])*4*cfg.hidden_size,aux_bytes,cudaMemcpyDeviceToDevice,stream));
+    std::copy(final_nodes.begin(),final_nodes.end(),h_serve_in+3*max_batch);
+    CUDA_CHECK(cudaMemcpyAsync(d_serve_in+3*max_batch,h_serve_in+3*max_batch,B*sizeof(int32_t),cudaMemcpyHostToDevice,stream));
+    size_t off=0;
+    auto upload = [&](const std::vector<int32_t>& v, int32_t* dst) {
+        std::copy(v.begin(),v.end(),h_meta+off);
+        if (!v.empty()) CUDA_CHECK(cudaMemcpyAsync(dst,h_meta+off,v.size()*sizeof(int32_t),cudaMemcpyHostToDevice,stream));
+        off+=v.size();
+    };
+    upload(path,d_accept_path); upload(lens,d_accept_len); upload(sids,d_accept_sids); upload(starts,d_accept_pos0);
+    upload(ctx_sids,d_seq_ids); upload(ctx_pos,d_positions); upload(ctx_idx,d_logit_indices);
+    scatter_aux_rows_kernel<<<B,256,0,stream>>>(buf_aux_features,d_serve_in+3*max_batch,d_accept_sids,buf_last_aux,B,tree_size,cfg.hidden_size);
     if (tree_size > 1) {
-        CUDA_CHECK(cudaMemcpyAsync(d_accept_path, path.data(), path.size()*sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(d_accept_len, lens.data(), B*sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(d_accept_sids, sids.data(), B*sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(d_accept_pos0, starts.data(), B*sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         compact_tree_caches_kernel<<<dim3(kMaxVisits,B),256,0,stream>>>(d_visit_caches,d_accept_path,d_accept_len,d_accept_sids,d_accept_pos0,kLocalKvStride,local_kv_heads*cfg.head_dim,cfg.hidden_size);
         compact_paged_and_draft<<<dim3(11,B),256,0,stream>>>(global_kv_pool,d_block_table,max_blocks_per_seq,dspark_k_cache[0],dspark_v_cache[0],dspark_k_cache[2],dspark_v_cache[2],d_accept_path,d_accept_len,d_accept_sids,d_accept_pos0,local_kv_heads*cfg.head_dim);
     }
-    dspark_store_context(ctx_sids, ctx_pos, ctx_idx);
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (!ctx_sids.empty()) enqueue_dspark_store_context_device(static_cast<int>(ctx_sids.size()),d_seq_ids,d_positions,d_logit_indices);
+    if (sampler && !final_rows.empty()) {auto selected=sampler->sample(final_rows);for(size_t j=0;j<selected.size();++j){int tok=selected[j]>=0?selected[j]:fallback[j];if(tok<0)throw std::runtime_error("sampling: empty residual");accepted_tokens_out[final_slots[j]].push_back(tok);}}
+    else CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 
 GenMetrics Inkling2Worker::generate_batch(

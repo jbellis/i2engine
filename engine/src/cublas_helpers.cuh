@@ -75,6 +75,7 @@ struct CublasCtx {
     cublasLtHandle_t lt_handle = nullptr;
     cudaStream_t stream = nullptr;
     void* workspace = nullptr;
+    bool enable_autotune = true;
     size_t workspace_size = 32 * 1024 * 1024; // 32 MB
     cudaEvent_t ev0 = nullptr;
     cudaEvent_t ev1 = nullptr;
@@ -177,7 +178,7 @@ struct CublasCtx {
         plan.valid = true;
 
         // Autotune hot A=8 decode/tree M shapes (including K=5 M=40) + explicit split-K variants
-        const bool hot_m = allow_tune && (M == 176 || M == 128 || M == 64 || M == 56 || M == 48 || M == 40 || M == 32 || M == 24 || M == 16 || M == 8);
+        const bool hot_m = enable_autotune && allow_tune && (M == 176 || M == 128 || M == 64 || M == 56 || M == 48 || M == 40 || M == 32 || M == 24 || M == 16 || M == 8);
         if (cap == cudaStreamCaptureStatusNone && beta == 0.0f && hot_m) {
             std::vector<cublasLtMatmulAlgo_t> candidates;
             candidates.reserve(returned + 12);
