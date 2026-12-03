@@ -93,6 +93,17 @@ void put(WeightMap& dst, const std::string& name, const void* host, size_t bytes
 
 void copy_tensor(WeightMap& dst, const TensorInfo& t, int axis, int tp, int rank, bool scale,
                  PinnedStager& stager, cudaStream_t stream) {
+    if (ends(t.name, ".rel_logits_proj.proj")) {
+        if (t.dtype != "BF16" || t.shape != std::vector<int64_t>{16, 1024} ||
+            t.nbytes != 16 * 1024 * sizeof(uint16_t) || axis != -1 || scale)
+            throw std::runtime_error("invalid relative projection " + t.name);
+        std::vector<uint16_t> transposed(16 * 1024);
+        for (int j = 0; j < 16; ++j)
+            for (int d = 0; d < 1024; ++d)
+                std::memcpy(&transposed[d * 16 + j], t.ptr + (j * 1024 + d) * 2, 2);
+        put(dst, t.name, transposed.data(), t.nbytes, {1024, 16}, t.dtype, stream);
+        return;
+    }
     auto shape = t.shape;
     size_t elem = dtype_size(t.dtype);
     size_t outer = 1, inner = 1, dim = 1;
