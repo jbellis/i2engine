@@ -1,0 +1,25 @@
+#pragma once
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <cstddef>
+#include <cstdint>
+namespace i2m {
+struct MoeWeights {
+    const uint8_t *w13, *s13, *w2, *s2;
+    const float *g13, *g2; // NVFP4 only
+    bool nvfp4;
+};
+// Buffers are preallocated by caller; capacity P = 8 * max_tokens.
+struct MoeWorkspace {
+    int *expert_offsets; // E_local+1
+    int *sorted_token_ids, *sorted_expert_ids; // P each
+    float *sorted_weights; // P
+    int *active_experts, *num_active; // E_local, 1
+    __nv_bfloat16 *activated; // P * 1152
+    float *accum; // max_tokens * 2304
+};
+// topk_ids and topk_weights: [T,8], expert ids are global. out: [T,2304].
+void launch_moe(const __nv_bfloat16* x, const int* topk_ids, const float* topk_weights,
+                __nv_bfloat16* out, int tokens, int expert_start, int local_experts,
+                const MoeWeights& weights, const MoeWorkspace& workspace, cudaStream_t stream);
+}

@@ -1,0 +1,128 @@
+#pragma once
+
+#include "cuda_utils.cuh"
+
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+namespace i2m {
+
+// Ultra-low-latency 2-GPU AllReduce supporting both direct CUDA P2P (posted PCIe writes)
+// and zero-copy mapped host-pinned fallback. Fully CUDA-Graph compatible using a
+// double-buffered monotonic sequence counter stored in device/mapped memory.
+struct DualGpuComm {
+    static constexpr int kMaxChunks = 64;
+    static constexpr int kSlots = 2;
+
+    int devices[2] = {0, 1};
+    bool p2p_enabled = false;
+    size_t max_bytes = 0;
+
+    // For each rank r in {0, 1}:
+    // recv_buf[r][slot]: where peer writes its contribution for rank r to read locally.
+    //   - If p2p_enabled: allocated on device r (peer writes via PCIe posted write, rank r reads locally).
+    //   - Else: allocated via cudaHostAllocMapped (peer writes to host RAM, rank r reads from host RAM).
+    __nv_bfloat16* recv_buf[2][kSlots] = {};
+    uint32_t* recv_flags[2][kSlots] = {};     // [kMaxChunks] monotonic sequence flags
+    uint32_t* dev_seq_counter[2] = {};        // [1] monotonic seq counter incremented on-device (graph-safe!)
+
+    // Small scalar/reduction mailbox (e.g. vocab-parallel argmax: up to 1024 tokens x 8 bytes)
+    uint64_t* scalar_buf[2][kSlots] = {};
+
+    void init(int dev0, int dev1, size_t max_tensor_bytes) {
+        devices[0] = dev0;
+        devices[1] = dev1;
+        max_bytes = align_up(max_tensor_bytes, 256);
+
+        int can01 = 0, can10 = 0;
+        CUDA_CHECK(cudaDeviceCanAccessPeer(&can01, dev0, dev1));
+        CUDA_CHECK(cudaDeviceCanAccessPeer(&can10, dev1, dev0));
+        p2p_enabled = (can01 != 0 && can10 != 0);
+
+        if (p2p_enabled) {
+            CUDA_CHECK(cudaSetDevice(dev0));
+            cudaError_t e0 = cudaDeviceEnablePeerAccess(dev1, 0);
+            if (e0 != cudaSuccess && e0 != cudaErrorPeerAccessAlreadyEnabled) {
+                cudaGetLastError();
+                p2p_enabled = false;
+            }
+            CUDA_CHECK(cudaSetDevice(dev1));
+            cudaError_t e1 = cudaDeviceEnablePeerAccess(dev0, 0);
+            if (e1 != cudaSuccess && e1 != cudaErrorPeerAccessAlreadyEnabled) {
+                cudaGetLastError();
+                p2p_enabled = false;
+            }
+        }
+
+        for (int r = 0; r < 2; ++r) {
+            CUDA_CHECK(cudaSetDevice(devices[r]));
+            CUDA_CHECK(cudaMalloc(&dev_seq_counter[r], kMaxChunks * sizeof(uint32_t)));
+            CUDA_CHECK(cudaMemset(dev_seq_counter[r], 0, kMaxChunks * sizeof(uint32_t)));
+            for (int s = 0; s < kSlots; ++s) {
+                if (p2p_enabled) {
+                    CUDA_CHECK(cudaMalloc(&recv_buf[r][s], max_bytes));
+                    CUDA_CHECK(cudaMalloc(&recv_flags[r][s], kMaxChunks * sizeof(uint32_t)));
+                    CUDA_CHECK(cudaMemset(recv_flags[r][s], 0, kMaxChunks * sizeof(uint32_t)));
+                    CUDA_CHECK(cudaMalloc(&scalar_buf[r][s], 4096 * sizeof(uint64_t)));
+                } else {
+                    void* h_buf = nullptr;
+                    void* h_flg = nullptr;
+                    void* h_sca = nullptr;
+                    CUDA_CHECK(cudaHostAlloc(&h_buf, max_bytes, cudaHostAllocMapped));
+                    CUDA_CHECK(cudaHostAlloc(&h_flg, kMaxChunks * sizeof(uint32_t), cudaHostAllocMapped));
+                    CUDA_CHECK(cudaHostAlloc(&h_sca, 4096 * sizeof(uint64_t), cudaHostAllocMapped));
+                    std::memset(h_flg, 0, kMaxChunks * sizeof(uint32_t));
+                    recv_buf[r][s] = reinterpret_cast<__nv_bfloat16*>(h_buf);
+                    recv_flags[r][s] = reinterpret_cast<uint32_t*>(h_flg);
+                    scalar_buf[r][s] = reinterpret_cast<uint64_t*>(h_sca);
+                }
+            }
+        }
+    }
+
+    void destroy() {
+        for (int r = 0; r < 2; ++r) {
+            cudaSetDevice(devices[r]);
+            if (dev_seq_counter[r]) { cudaFree(dev_seq_counter[r]); dev_seq_counter[r] = nullptr; }
+            for (int s = 0; s < kSlots; ++s) {
+                if (p2p_enabled) {
+                    if (recv_buf[r][s]) cudaFree(recv_buf[r][s]);
+                    if (recv_flags[r][s]) cudaFree(recv_flags[r][s]);
+                    if (scalar_buf[r][s]) cudaFree(scalar_buf[r][s]);
+                } else {
+                    if (recv_buf[r][s]) cudaFreeHost(recv_buf[r][s]);
+                    if (recv_flags[r][s]) cudaFreeHost(recv_flags[r][s]);
+                    if (scalar_buf[r][s]) cudaFreeHost(scalar_buf[r][s]);
+                }
+                recv_buf[r][s] = nullptr;
+                recv_flags[r][s] = nullptr;
+                scalar_buf[r][s] = nullptr;
+            }
+        }
+    }
+};
+
+// Launches on rank `rank` (0 or 1). Both ranks must invoke this on their respective streams.
+// Performs out[i] = local_in[i] + peer_in[i] (or in-place when out == local_in).
+void launch_allreduce_bf16_2gpu(
+    const DualGpuComm& comm,
+    int rank,
+    const __nv_bfloat16* local_in,
+    __nv_bfloat16* out,
+    int num_elems,
+    cudaStream_t stream);
+
+// Exchanges per-token (max_val_f32, argmax_id_i32) packed into uint64 across 2 GPUs
+// and writes the global argmax token_id per token to `global_ids[num_tokens]`.
+void launch_argmax_reduce_2gpu(
+    const DualGpuComm& comm,
+    int rank,
+    const float* local_max_val,
+    const int32_t* local_max_id,
+    int32_t* global_max_id,
+    int num_tokens,
+    cudaStream_t stream);
+
+} // namespace i2m
