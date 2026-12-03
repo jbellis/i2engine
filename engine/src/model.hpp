@@ -245,6 +245,16 @@ struct Inkling2Worker {
     int32_t* d_start_pos = nullptr;
     int32_t* d_logit_indices = nullptr;
     int32_t* d_prev_tokens = nullptr;
+    int32_t* d_draft_out = nullptr;
+    int32_t* d_fast_meta = nullptr;
+    int32_t* h_fast_meta = nullptr;
+    struct TargetGraphKey { int B, T, max_q_len, num_logits; bool capture_aux; };
+    struct DsparkGraphKey { int B, block_size; };
+    TargetGraphKey target_graph_key{};
+    DsparkGraphKey dspark_graph_key{};
+    int target_graph_hits = 0, dspark_graph_hits = 0;
+    cudaGraphExec_t target_graph_exec = nullptr, dspark_graph_exec = nullptr;
+
 
     // Pinned host staging
     int32_t* h_meta = nullptr;
