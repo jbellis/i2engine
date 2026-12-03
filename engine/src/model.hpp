@@ -115,6 +115,9 @@ struct ProfileBreakdown {
 struct Inkling2Worker {
     static constexpr int kMaxVisits = 48;
     static constexpr int kMaxTreeSize = 16;
+    static constexpr int kKvBlockSize = 32;
+    static constexpr int kNumGlobalKvLayers = 9;
+    static constexpr int kLocalKvStride = 1056;
     static constexpr int kSconvRing = 12;
     static constexpr int kSconvStride = kSconvRing + kMaxTreeSize;
 
@@ -147,6 +150,13 @@ struct Inkling2Worker {
     int max_batch = 8;
     int max_seq_len = 6144;
     int max_tokens = 8192;
+    int visit_global_idx[kMaxVisits] = {};
+    int visit_local_idx[kMaxVisits] = {};
+    int32_t* d_seq_max_pos = nullptr;
+    bf16* global_kv_pool = nullptr;
+    int num_gpu_blocks = 0;
+    int max_blocks_per_seq = 0;
+    int32_t* d_block_table = nullptr;
 
     LayerPtrs layers[24]{};
     MtpLayerPtrs mtp_layers[3]{};
@@ -305,9 +315,22 @@ struct Inkling2Worker {
     int32_t* h_out_ids = nullptr;
 
     void init(const std::string& model_dir, int dev, int tp_sz, int tp_rk,
-              DualGpuComm* comm_ptr, int max_b, int max_seq, int max_tok);
+              DualGpuComm* comm_ptr, int max_b, int max_seq, int max_tok, int num_kv_blocks = 0);
     void destroy();
     void reset_caches();
+    void reset_slot_state(int slot);
+    size_t kv_block_bytes() const;
+    size_t tail_snapshot_bytes() const;
+    void snapshot_slot_tail_d2h(int slot, void* dst_host);
+    void restore_slot_tail_h2d(int slot, const void* src_host);
+    void copy_slot_tail_d2d(int dst_slot, int src_slot);
+    size_t estimate_free_kv_blocks(float gpu_mem_util = 0.88f, size_t extra_reserve_bytes = 3ULL << 30) const;
+    void allocate_kv_pool(int num_blocks);
+    void set_slot_block_table(int slot, const int32_t* host_blocks, int num_blocks);
+    void copy_kv_block_d2h(int block_id, void* dst_host);
+    void copy_kv_block_h2d(int block_id, const void* src_host);
+    void copy_kv_block_d2d(int dst_block_id, int src_block_id);
+    void copy_kv_block_partial_d2d(int dst_block_id, int src_block_id, int num_tokens);
 
     void enqueue_forward_target_body(int B, int T, int max_q_len, int num_logits, int kv_bucket, bool capture_aux, bool tree_mode, int32_t* d_token_ids_ptr, int32_t* d_seq_ids_ptr, int32_t* d_positions_ptr, int32_t* d_cu_seqlens_q_ptr, int32_t* d_req_seq_ids_ptr, int32_t* d_start_pos_ptr, int32_t* d_logit_indices_ptr, bool copy_d2h);
     void enqueue_dspark_propose_body(int B, int block_size, int tree_size, float tree_tau, int kv_bucket, int32_t* d_token_ids_ptr, int32_t* d_seq_ids_ptr, int32_t* d_positions_ptr, int32_t* d_cu_seqlens_q_ptr, int32_t* d_req_seq_ids_ptr, int32_t* d_start_pos_ptr, int32_t* d_logit_indices_ptr, bool copy_d2h);

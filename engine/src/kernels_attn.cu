@@ -9,6 +9,18 @@ namespace {
 constexpr int BQ = 8, BK = 16, STRIDE = 132;
 constexpr unsigned FULL = 0xffffffffu;
 
+__device__ __forceinline__ const __nv_bfloat16* kv_address(const AttentionParams& p, int b, int pos, int head, int col, bool value) {
+    const int dim = p.local_kv_heads * 128;
+    if (p.global_layer_idx >= 0) {
+        int block = p.block_table[size_t(p.seq_ids[b]) * p.max_blocks_per_seq + pos / 32];
+        return p.global_kv_pool + ((size_t(block) * 18 + p.global_layer_idx * 2 + int(value)) * 32 + pos % 32) * dim + head * 128 + col;
+    }
+    if (p.k_cur && pos >= p.start_pos[b])
+        return (value ? p.v_cur : p.k_cur) + size_t(p.cu_seqlens_q[b] + pos - p.start_pos[b]) * dim + head * 128 + col;
+    int index = p.is_ring ? pos % p.kv_stride : pos;
+    return (value ? p.v_cache : p.k_cache) + (size_t(p.seq_ids[b]) * p.kv_stride + index) * dim + head * 128 + col;
+}
+
 __device__ __forceinline__ float4 unpack(uint2 x) {
     return make_float4(__bfloat162float(__ushort_as_bfloat16(x.x & 0xffff)),
                        __bfloat162float(__ushort_as_bfloat16(x.x >> 16)),
@@ -75,10 +87,9 @@ __global__ void attention_partial(AttentionParams p, int splits, float* tmp, boo
     for (int base = begin; base < end; base += BK) {
         int nk = min(BK, end - base);
         for (int i = threadIdx.x; i < nk * 16; i += blockDim.x) {
-            int k = base + i / 16, ci = p.is_ring ? k % p.kv_stride : k;
-            int64_t off = ((int64_t(p.seq_ids[b])*p.kv_stride+ci)*p.local_kv_heads+kvh)*128+(i%16)*8;
-            reinterpret_cast<uint4*>(ks)[i] = *reinterpret_cast<const uint4*>(p.k_cache+off);
-            reinterpret_cast<uint4*>(vs)[i] = *reinterpret_cast<const uint4*>(p.v_cache+off);
+            int k = base + i / 16;
+            reinterpret_cast<uint4*>(ks)[i] = *reinterpret_cast<const uint4*>(kv_address(p,b,k,kvh,(i%16)*8,false));
+            reinterpret_cast<uint4*>(vs)[i] = *reinterpret_cast<const uint4*>(kv_address(p,b,k,kvh,(i%16)*8,true));
         }
         __syncthreads();
         for (int kk = 0; kk < nk; ++kk) {
@@ -193,10 +204,9 @@ __global__ void attention_tensor(AttentionParams p, int splits, float* tmp, bool
             int kr = i/16, col = i%16;
             uint4 k = make_uint4(0,0,0,0), v = k;
             if (kr < nk) {
-                int pos = base+kr, ci = p.is_ring ? pos % p.kv_stride : pos;
-                int64_t off = ((int64_t(p.seq_ids[b])*p.kv_stride+ci)*p.local_kv_heads+kvh)*128+col*8;
-                k = *reinterpret_cast<const uint4*>(p.k_cache+off);
-                v = *reinterpret_cast<const uint4*>(p.v_cache+off);
+                int pos = base+kr;
+                k = *reinterpret_cast<const uint4*>(kv_address(p,b,pos,kvh,col*8,false));
+                v = *reinterpret_cast<const uint4*>(kv_address(p,b,pos,kvh,col*8,true));
             }
             *reinterpret_cast<uint4*>(&sk[kr][col*8]) = k;
             *reinterpret_cast<uint4*>(&sv[kr][col*8]) = v;
@@ -372,10 +382,9 @@ __global__ void attention_prefill(AttentionParams p, int splits, float* tmp, boo
             int kr = i/16, col = i%16;
             uint4 k = make_uint4(0,0,0,0), v = k;
             if (kr < nk) {
-                int pos = base+kr, ci = p.is_ring ? pos % p.kv_stride : pos;
-                int64_t off = ((int64_t(p.seq_ids[b])*p.kv_stride+ci)*p.local_kv_heads+kvh)*128+col*8;
-                k = *reinterpret_cast<const uint4*>(p.k_cache+off);
-                v = *reinterpret_cast<const uint4*>(p.v_cache+off);
+                int pos = base+kr;
+                k = *reinterpret_cast<const uint4*>(kv_address(p,b,pos,kvh,col*8,false));
+                v = *reinterpret_cast<const uint4*>(kv_address(p,b,pos,kvh,col*8,true));
             }
             *reinterpret_cast<uint4*>(&sk[kr][col*8]) = k;
             *reinterpret_cast<uint4*>(&sv[kr][col*8]) = v;

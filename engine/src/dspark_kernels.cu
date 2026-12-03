@@ -182,7 +182,7 @@ __global__ void dspark_qkv_packed_kernel(
     int nkv,
     int head_dim,
     float rope_theta,
-    float eps) {
+    float eps, __nv_bfloat16* pool, const int32_t* table, int blocks, int layer) {
     const int t = blockIdx.x;
     const int h = blockIdx.y;
     const bool is_q = (h < nq);
@@ -191,8 +191,16 @@ __global__ void dspark_qkv_packed_kernel(
     const __nv_bfloat16* ptr = packed + static_cast<int64_t>(t)*row_width + (is_q ? local_h*head_dim : (nq+local_h)*head_dim);
     int posi = positions[t];
     int64_t dst = ((static_cast<int64_t>(seq_ids[t])*stride + (ring ? posi%stride : posi))*nkv+local_h)*head_dim;
-    __nv_bfloat16* output = is_q ? Q+(static_cast<int64_t>(t)*nq+local_h)*head_dim : kc+dst;
-    if (!is_q && threadIdx.x < head_dim/8) reinterpret_cast<int4*>(vc+dst)[threadIdx.x] = reinterpret_cast<const int4*>(packed+static_cast<int64_t>(t)*row_width+(nq+nkv+local_h)*head_dim)[threadIdx.x];
+    __nv_bfloat16* kd = nullptr; __nv_bfloat16* vd = nullptr;
+    if (!is_q) {
+        if (layer >= 0) {
+            int blk = table[size_t(seq_ids[t])*blocks + posi/32];
+            size_t off = ((size_t(blk)*18 + layer*2)*32 + posi%32)*nkv*head_dim + local_h*head_dim;
+            kd = pool + off; vd = kd + size_t(32)*nkv*head_dim;
+        } else { kd = kc+dst; vd = vc+dst; }
+    }
+    __nv_bfloat16* output = is_q ? Q+(static_cast<int64_t>(t)*nq+local_h)*head_dim : kd;
+    if (!is_q && threadIdx.x < head_dim/8) reinterpret_cast<int4*>(vd)[threadIdx.x] = reinterpret_cast<const int4*>(packed+static_cast<int64_t>(t)*row_width+(nq+nkv+local_h)*head_dim)[threadIdx.x];
     const __nv_bfloat16* gamma = is_q ? q_gamma : k_gamma;
     const int half = head_dim >> 1; // 64
     const int d = threadIdx.x;      // 0..63 (64 threads per block)
@@ -290,19 +298,24 @@ __global__ void dspark_ctx_packed_kernel(
     int kv_stride,
     bool is_ring,
     float rope_theta,
-    float eps) {
+    float eps, __nv_bfloat16* pool, const int32_t* table, int blocks, int layer, const int32_t* seq_end_pos) {
     const int t = blockIdx.x;
     const int h = blockIdx.y;
     const int seq = seq_ids[t];
     if (seq < 0) return;
     const int pos = positions[t];
+    if (is_ring && seq_end_pos && pos + kv_stride <= seq_end_pos[seq]) return;
     const int cache_pos = is_ring ? (pos % kv_stride) : pos;
 
     const __nv_bfloat16* kin = packed + (static_cast<int64_t>(t) * 2 * nkv + h) * head_dim;
     const __nv_bfloat16* vin = packed + (static_cast<int64_t>(t) * 2 * nkv + nkv + h) * head_dim;
     int64_t dst_off = ((static_cast<int64_t>(seq) * kv_stride + cache_pos) * nkv + h) * head_dim;
-    __nv_bfloat16* kdst = k_cache + dst_off;
-    __nv_bfloat16* vdst = v_cache + dst_off;
+    __nv_bfloat16* kdst; __nv_bfloat16* vdst;
+    if (layer >= 0) {
+        int blk = table[size_t(seq)*blocks + pos/32];
+        size_t off = ((size_t(blk)*18 + layer*2)*32 + pos%32)*nkv*head_dim + h*head_dim;
+        kdst = pool + off; vdst = kdst + size_t(32)*nkv*head_dim;
+    } else { kdst = k_cache + dst_off; vdst = v_cache + dst_off; }
 
     const int half = head_dim >> 1;
     const int d = threadIdx.x; // 0..63
@@ -578,11 +591,11 @@ void launch_dspark_markov_build_ctx_in(
         head_hidden, f_rnn, ctx_in, sample_hidden, B, block_size, H);
 }
 
-void launch_dspark_qkv_packed(const __nv_bfloat16* p, __nv_bfloat16* q, const __nv_bfloat16* qg, const __nv_bfloat16* kg, const int32_t* seq, const int32_t* pos, __nv_bfloat16* kc, __nv_bfloat16* vc, int T, int nq, int nkv, int dim, int stride, bool ring, float theta, float eps, cudaStream_t stream) {
- if(T>0) dspark_qkv_packed_kernel<<<dim3(T,nq+nkv),dim/2,0,stream>>>(p,q,seq,kc,vc,stride,ring,qg,kg,pos,nq,nkv,dim,theta,eps);
+void launch_dspark_qkv_packed(const __nv_bfloat16* p, __nv_bfloat16* q, const __nv_bfloat16* qg, const __nv_bfloat16* kg, const int32_t* seq, const int32_t* pos, __nv_bfloat16* kc, __nv_bfloat16* vc, int T, int nq, int nkv, int dim, int stride, bool ring, float theta, float eps, __nv_bfloat16* pool, const int32_t* table, int blocks, int layer, cudaStream_t stream) {
+ if(T>0) dspark_qkv_packed_kernel<<<dim3(T,nq+nkv),dim/2,0,stream>>>(p,q,seq,kc,vc,stride,ring,qg,kg,pos,nq,nkv,dim,theta,eps,pool,table,blocks,layer);
 }
-void launch_dspark_ctx_packed(const __nv_bfloat16* p, const __nv_bfloat16* kg, const int32_t* seq, const int32_t* pos, __nv_bfloat16* kc, __nv_bfloat16* vc, int T, int nkv, int dim, int stride, bool ring, float theta, float eps, cudaStream_t stream) {
- if(T>0) dspark_ctx_packed_kernel<<<dim3(T,nkv),dim/2,0,stream>>>(p,kg,seq,pos,kc,vc,nkv,dim,stride,ring,theta,eps);
+void launch_dspark_ctx_packed(const __nv_bfloat16* p, const __nv_bfloat16* kg, const int32_t* seq, const int32_t* pos, __nv_bfloat16* kc, __nv_bfloat16* vc, int T, int nkv, int dim, int stride, bool ring, float theta, float eps, __nv_bfloat16* pool, const int32_t* table, int blocks, int layer, const int32_t* seq_end_pos, cudaStream_t stream) {
+ if(T>0) dspark_ctx_packed_kernel<<<dim3(T,nkv),dim/2,0,stream>>>(p,kg,seq,pos,kc,vc,nkv,dim,stride,ring,theta,eps,pool,table,blocks,layer,seq_end_pos);
 }
 void launch_dspark_silu_packed(const __nv_bfloat16* p, __nv_bfloat16* out, int T, int inter, cudaStream_t stream) {
  if(T>0) dspark_silu_packed_kernel<<<dim3(T,(inter/8+255)/256),256,0,stream>>>(p,out,inter);

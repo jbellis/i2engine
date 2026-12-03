@@ -12,6 +12,10 @@ struct AttentionParams {
     const int *cu_seqlens_q, *seq_ids, *start_pos;
     int batch, max_q_len, local_q_heads, local_kv_heads, kv_stride;
     bool is_local, is_ring;
+    const __nv_bfloat16* global_kv_pool = nullptr;
+    const int32_t* block_table = nullptr;
+    int max_blocks_per_seq = 0, global_layer_idx = -1;
+    const __nv_bfloat16 *k_cur = nullptr, *v_cur = nullptr;
     const uint32_t* tree_mask = nullptr;
     const int32_t* tree_depth = nullptr;
 };
