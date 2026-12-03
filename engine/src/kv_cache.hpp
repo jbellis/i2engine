@@ -1,0 +1,55 @@
+#pragma once
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <vector>
+
+namespace i2m {
+struct KvTransferOps {
+ std::function<void(int,void*)> block_d2h;
+ std::function<void(int,const void*)> block_h2d;
+ std::function<void(int,int)> block_d2d;
+ std::function<void(int,int,int)> block_partial_d2d;
+ std::function<void(int,const void*,int)> block_partial_h2d;
+ std::function<void(int,void*)> tail_d2h;
+ std::function<void(int,const void*)> tail_h2d;
+ std::function<void(int,int)> tail_d2d;
+ std::function<void(int)> reset_slot;
+ std::function<void(int,const int32_t*,int)> set_block_table;
+};
+struct KvCacheConfig {
+ int tp_size=2, max_batch=24, max_context=131072, block_size=32, num_gpu_blocks=0;
+ size_t kv_block_bytes=0, tail_snapshot_bytes=0, max_cpu_blocks=0, max_cpu_tail_slots=0;
+};
+struct KvCacheStats {
+ int active_slots=0,idle_cached_slots=0,free_slots=0;
+ int gpu_blocks_active=0,gpu_blocks_cached=0,gpu_blocks_free=0,gpu_blocks_total=0;
+ size_t cpu_blocks_cached=0,cpu_blocks_max=0,cpu_tails_cached=0,cpu_tails_max=0,block_metadata_entries=0;
+ uint64_t prefix_hits=0,prefix_misses=0,cpu_block_restores=0,cpu_tail_restores=0,gpu_evictions=0,cpu_evictions=0,total_matched_tokens=0,total_prompt_tokens=0;
+};
+struct BlockKey {
+ uint64_t parent_hash=0;
+ std::array<int32_t,32> tokens{};
+ bool operator==(const BlockKey&) const = default;
+};
+struct BlockKeyHash { size_t operator()(const BlockKey&) const noexcept; };
+struct AcquireResult { bool ok=false; int slot=-1; int matched_tokens=0; std::vector<int32_t> gpu_blocks; };
+class KvPrefixCacheManager {
+public:
+ KvPrefixCacheManager(KvCacheConfig config, KvTransferOps ops);
+ ~KvPrefixCacheManager();
+ KvPrefixCacheManager(const KvPrefixCacheManager&)=delete;
+ KvPrefixCacheManager& operator=(const KvPrefixCacheManager&)=delete;
+ AcquireResult acquire_slot_for_prompt(const std::vector<int32_t>& prompt_tokens,int initial_alloc_tokens);
+ bool ensure_slot_capacity(int slot,int required_num_tokens);
+ void commit_full_blocks(int slot,const std::vector<int32_t>& tokens,int committed_len);
+ void save_prefill_checkpoint(int slot,const std::vector<int32_t>& prompt_tokens);
+ void release_slot(int slot,const std::vector<int32_t>& full_tokens,int committed_len,bool save_checkpoint);
+ bool preempt_slot_to_cpu(int slot,const std::vector<int32_t>& full_tokens,int committed_len);
+ KvCacheStats stats() const;
+private:
+ struct Impl; std::unique_ptr<Impl> p_;
+};
+}

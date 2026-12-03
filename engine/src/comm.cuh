@@ -2,10 +2,14 @@
 
 #include "cuda_utils.cuh"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <condition_variable>
+#include <mutex>
+#include <vector>
 
 namespace i2m {
 
@@ -31,6 +35,31 @@ struct DualGpuComm {
 
     // Small scalar/reduction mailbox (e.g. vocab-parallel argmax: up to 1024 tokens x 8 bytes)
     uint64_t* scalar_buf[2][kSlots] = {};
+
+    // Host collectives are called in the same order by the two TP workers.
+    std::mutex host_mutex;
+    std::condition_variable host_cv;
+    int host_arrived = 0;
+    unsigned host_generation = 0;
+    std::vector<float> host_values[2];
+
+    void exchange_f32_host(int rank, const float* send, float* recv, int n) {
+        std::unique_lock<std::mutex> lock(host_mutex);
+        host_values[rank].assign(send, send + n);
+        auto barrier = [&] {
+            unsigned generation = host_generation;
+            if (++host_arrived == 2) {
+                host_arrived = 0;
+                ++host_generation;
+                host_cv.notify_all();
+            } else {
+                host_cv.wait(lock, [&] { return host_generation != generation; });
+            }
+        };
+        barrier();
+        std::copy(host_values[1-rank].begin(), host_values[1-rank].end(), recv);
+        barrier();
+    }
 
     void init(int dev0, int dev1, size_t max_tensor_bytes) {
         devices[0] = dev0;

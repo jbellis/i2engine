@@ -17,6 +17,32 @@
 
 namespace i2m {
 
+struct SamplingParams {
+    float temperature = 0.0f;
+    float top_p = 1.0f;
+    uint64_t seed = 0;
+};
+
+struct PrefillItem {
+    int slot = 0;
+    int start_pos = 0;
+    const int32_t* tokens = nullptr;
+    int num_tokens = 0;
+    bool compute_logit = false;
+    SamplingParams sampling{};
+};
+
+// After prefill of L tokens, pass the first generated token at cur_pos=L.
+// A decode commits a inputs and returns a tokens; emit them, then use the
+// last returned token at cur_pos+a. On EOS, truncate the emitted output;
+// extra speculative inputs may already have been committed to the cache.
+struct DecodeSlot {
+    int slot = 0;
+    int32_t cur_token = 0;
+    int cur_pos = 0;
+    SamplingParams sampling{};
+};
+
 struct LayerPtrs {
     bool is_local = true;
     bool is_nvfp4 = true;
@@ -247,6 +273,11 @@ struct Inkling2Worker {
     // DSpark buffers
     bf16* buf_aux_features = nullptr;  // [max_tokens, 4, H]
     bf16* buf_last_aux = nullptr;      // [max_batch, 4, H]
+    bf16* buf_ds_propose_aux = nullptr; // [max_batch, 4, H], proposal scratch
+    SamplingRow* d_sampling_rows = nullptr;
+    float* d_sampling_values = nullptr;
+    int32_t* d_sampling_ids = nullptr;
+    int32_t* d_sampling_global = nullptr;
     bf16* buf_ds_x = nullptr;          // [max_batch * 8, H]
     bf16* buf_ds_res = nullptr;        // [max_batch * 8, H]
     bf16* buf_ds_norm = nullptr;       // [max_batch * 8, H]
@@ -331,6 +362,11 @@ struct Inkling2Worker {
     void copy_kv_block_h2d(int block_id, const void* src_host);
     void copy_kv_block_d2d(int dst_block_id, int src_block_id);
     void copy_kv_block_partial_d2d(int dst_block_id, int src_block_id, int num_tokens);
+
+    void serving_prefill_chunk(const std::vector<PrefillItem>& items, std::vector<int32_t>& first_tokens_out);
+    void serving_decode_step(const std::vector<DecodeSlot>& active, int tree_size, float tree_tau,
+                             std::vector<std::vector<int32_t>>& accepted_tokens_out,
+                             int64_t* accept_len_sum = nullptr);
 
     void enqueue_forward_target_body(int B, int T, int max_q_len, int num_logits, int kv_bucket, bool capture_aux, bool tree_mode, int32_t* d_token_ids_ptr, int32_t* d_seq_ids_ptr, int32_t* d_positions_ptr, int32_t* d_cu_seqlens_q_ptr, int32_t* d_req_seq_ids_ptr, int32_t* d_start_pos_ptr, int32_t* d_logit_indices_ptr, bool copy_d2h);
     void enqueue_dspark_propose_body(int B, int block_size, int tree_size, float tree_tau, int kv_bucket, int32_t* d_token_ids_ptr, int32_t* d_seq_ids_ptr, int32_t* d_positions_ptr, int32_t* d_cu_seqlens_q_ptr, int32_t* d_req_seq_ids_ptr, int32_t* d_start_pos_ptr, int32_t* d_logit_indices_ptr, bool copy_d2h);

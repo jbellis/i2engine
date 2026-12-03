@@ -26,3 +26,18 @@ void launch_k_clip_v_norm_store_kv(const bf16*,const bf16*,const int32_t*,const 
 void launch_router_topk(const float*,const float*,int32_t*,float*,int T,float route_scale,cudaStream_t);
 void launch_logit_softcap_argmax(const bf16*,float*,int32_t*,float*,int T,int local_vocab,int vocab_offset,int unpadded_vocab_size,float softcap,cudaStream_t);
 }
+
+namespace i2m {
+struct SamplingRow {
+    int row;
+    float temp, lse, tau, mass;
+    int cut;
+    uint64_t seed, pos;
+    int excluded[8];
+    int num_excluded;
+};
+void launch_sampling_lse(const bf16*, const SamplingRow*, float*, int, int, int, int, float, cudaStream_t);
+void launch_sampling_probe(const bf16*, const SamplingRow*, float*, int, int, int, int, float, cudaStream_t);
+void launch_sampling_gather(const bf16*, const SamplingRow*, const int*, float*, int, int, int, int, float, cudaStream_t);
+void launch_sampling_gumbel(const bf16*, const SamplingRow*, float*, int32_t*, int, int, int, int, float, cudaStream_t);
+}

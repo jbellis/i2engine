@@ -225,3 +225,47 @@ __global__ void argmax_fast(const bf16* x,float* vmax,int32_t* id,int V,int offs
 }
 void launch_logit_softcap_argmax(const bf16* x,float* v,int32_t* id,float* o,int T,int V,int offset,int unpad,float cap,cudaStream_t s){if(T){if(!o && V%8==0)argmax_fast<<<T,512,0,s>>>(x,v,id,V,offset,unpad,cap);else argmax<<<T,256,0,s>>>(x,v,id,o,V,offset,unpad,cap);}}
 }
+
+#include "sampling_math.hpp"
+namespace i2m {
+__device__ float sample_z(const bf16* logits, const SamplingRow& r, int v, int V, int off, int unpad, float cap) {
+    if (off+v >= unpad || r.temp <= 0) return -INFINITY;
+    float z=__bfloat162float(logits[size_t(r.row)*V+v]);
+    z=(cap>0 ? cap*tanhf(z/cap) : z)/r.temp;
+    return isnan(z) ? -INFINITY : z;
+}
+__global__ void sampling_lse(const bf16* x,const SamplingRow* rows,float* out,int V,int off,int unpad,float cap) {
+    int row=blockIdx.x, t=threadIdx.x; SamplingRow r=rows[row];
+    __shared__ float tmp[256]; float m=-INFINITY;
+    for(int v=t;v<V;v+=256) m=fmaxf(m,sample_z(x,r,v,V,off,unpad,cap));
+    tmp[t]=m; __syncthreads();
+    for(int d=128;d;d>>=1) { if(t<d) tmp[t]=fmaxf(tmp[t],tmp[t+d]); __syncthreads(); }
+    m=tmp[0]; float s=0;
+    if(isfinite(m)) for(int v=t;v<V;v+=256) {float z=sample_z(x,r,v,V,off,unpad,cap); s+=expf(z-m);}
+    tmp[t]=s; __syncthreads();
+    for(int d=128;d;d>>=1) {if(t<d) tmp[t]+=tmp[t+d]; __syncthreads();}
+    if(!t){out[2*row]=m; out[2*row+1]=tmp[0];}
+}
+__global__ void sampling_probe(const bf16* x,const SamplingRow* rows,float* out,int V,int off,int unpad,float cap) {
+    int row=blockIdx.x,t=threadIdx.x; SamplingRow r=rows[row];
+    __shared__ float a[256],b[256],c[256]; float gt=0,eq=0,le=0;
+    for(int v=t;v<V;v+=256) {float z=sample_z(x,r,v,V,off,unpad,cap); if(!isfinite(z))continue; float p=expf(z-r.lse); if(z>r.tau)gt+=p; else if(z==r.tau){eq+=p;if(off+v<=r.cut)le+=p;}}
+    a[t]=gt;b[t]=eq;c[t]=le;__syncthreads();
+    for(int d=128;d;d>>=1){if(t<d){a[t]+=a[t+d];b[t]+=b[t+d];c[t]+=c[t+d];}__syncthreads();}
+    if(!t){out[3*row]=a[0];out[3*row+1]=b[0];out[3*row+2]=c[0];}
+}
+__global__ void sampling_gather(const bf16* x,const SamplingRow* rows,const int* ids,float* out,int V,int off,int unpad,float cap,int n) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x; if(i>=n)return; SamplingRow r=rows[i];int v=ids[i]-off;float p=0;
+    if(v>=0&&v<V){float z=sample_z(x,r,v,V,off,unpad,cap);if(isfinite(z)&&(z>r.tau||(z==r.tau&&ids[i]<=r.cut)))p=expf(z-r.lse)/r.mass;}
+    out[i]=p;
+}
+__global__ void sampling_gumbel(const bf16* x,const SamplingRow* rows,float* val,int32_t* id,int V,int off,int unpad,float cap) {
+    int row=blockIdx.x,t=threadIdx.x;SamplingRow r=rows[row];__shared__ float a[256];__shared__ int b[256];float best=-INFINITY;int bi=-1;
+    for(int v=t;v<V;v+=256){int global=off+v;float z=sample_z(x,r,v,V,off,unpad,cap);if(!isfinite(z)||!(z>r.tau||(z==r.tau&&global<=r.cut)))continue;bool skip=false;for(int j=0;j<r.num_excluded;++j)if(global==r.excluded[j])skip=true;if(skip)continue;double u=rng_u01(r.seed,r.pos,uint64_t(global)+1);float score=z+float(-log(-log(u)));if(bi<0||score>best||(score==best&&global<bi)){best=score;bi=global;}}
+    a[t]=best;b[t]=bi;__syncthreads();for(int d=128;d;d>>=1){if(t<d&&(b[t+d]>=0&&(b[t]<0||a[t+d]>a[t]||(a[t+d]==a[t]&&b[t+d]<b[t])))){a[t]=a[t+d];b[t]=b[t+d];}__syncthreads();}if(!t){val[row]=a[0];id[row]=b[0];}
+}
+void launch_sampling_lse(const bf16*x,const SamplingRow*r,float*o,int n,int V,int off,int unpad,float cap,cudaStream_t s){if(n)sampling_lse<<<n,256,0,s>>>(x,r,o,V,off,unpad,cap);}
+void launch_sampling_probe(const bf16*x,const SamplingRow*r,float*o,int n,int V,int off,int unpad,float cap,cudaStream_t s){if(n)sampling_probe<<<n,256,0,s>>>(x,r,o,V,off,unpad,cap);}
+void launch_sampling_gather(const bf16*x,const SamplingRow*r,const int*ids,float*o,int n,int V,int off,int unpad,float cap,cudaStream_t s){if(n)sampling_gather<<<(n+127)/128,128,0,s>>>(x,r,ids,o,V,off,unpad,cap,n);}
+void launch_sampling_gumbel(const bf16*x,const SamplingRow*r,float*v,int32_t*id,int n,int V,int off,int unpad,float cap,cudaStream_t s){if(n)sampling_gumbel<<<n,256,0,s>>>(x,r,v,id,V,off,unpad,cap);}
+}
