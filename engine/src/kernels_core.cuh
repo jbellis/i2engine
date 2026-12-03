@@ -9,6 +9,7 @@ void launch_rmsnorm(const bf16*,const bf16*,bf16*,int,int,float,cudaStream_t);
 // stack contains num_completed contiguous [T,H] sources. A final source is
 // included iff partial or addend is non-null; it is their FP32 sum.
 void launch_attn_res_mix(const bf16* stack,int num_completed,const bf16* partial,const bf16* addend,const float* queries,const bf16* norm_gammas,bf16* out_bf16,float* out_f32,float eps,bool normalize_values,int num_queries,int T,int H,cudaStream_t);
+void launch_attn_res_bank_mix4(const bf16*,const float*,float*,int T,int H,cudaStream_t);
 // dest_S is 1 (broadcast) or S; gamma_S is 1 or S.
 void launch_loop_pair_rmsnorm(const float*,const float*,bf16*,int S,int dest_S,int T,int H,float,cudaStream_t);
 void launch_loop_blend_rmsnorm(const float*,const float*,const float*,const bf16*,bf16*,int S,int dest_S,int gamma_S,int T,int H,float,cudaStream_t);

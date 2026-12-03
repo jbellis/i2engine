@@ -122,11 +122,30 @@ __global__ void attention_partial(AttentionParams p, int splits, float* tmp, boo
         }
     }
 }
+// Compute a 32 x N relative-bias tile. Each warp owns 16 query rows.
+__device__ __forceinline__ void relative_mma(const __nv_bfloat16 (*r)[16],
+        const __nv_bfloat16 (*rp)[16], float* out, int cols) {
+    int warp=threadIdx.x/32, lane=threadIdx.x%32, gid=lane/4, tg=lane%4;
+    int row0=warp*16+gid, row1=row0+8;
+    uint32_t a0=*reinterpret_cast<const uint32_t*>(&r[row0][tg*2]);
+    uint32_t a1=*reinterpret_cast<const uint32_t*>(&r[row1][tg*2]);
+    uint32_t a2=*reinterpret_cast<const uint32_t*>(&r[row0][tg*2+8]);
+    uint32_t a3=*reinterpret_cast<const uint32_t*>(&r[row1][tg*2+8]);
+    for (int col=0; col<cols; col+=8) {
+        uint32_t b0=*reinterpret_cast<const uint32_t*>(&rp[col+gid][tg*2]);
+        uint32_t b1=*reinterpret_cast<const uint32_t*>(&rp[col+gid][tg*2+8]);
+        float x0=0,x1=0,x2=0,x3=0;
+        mma_bf16_m16n8k16(x0,x1,x2,x3,a0,a1,a2,a3,b0,b1,x0,x1,x2,x3);
+        out[row0*cols+col+tg*2]=x0; out[row0*cols+col+tg*2+1]=x1;
+        out[row1*cols+col+tg*2]=x2; out[row1*cols+col+tg*2+1]=x3;
+    }
+}
 // Two warps cover eight tokens and their three grouped query heads.
 __global__ void attention_tensor(AttentionParams p, int splits, float* tmp, bool draft) {
     __shared__ __align__(16) __nv_bfloat16 sq[32][136], sk[16][136], sv[16][136];
-    __shared__ __align__(16) __nv_bfloat16 sr[32][16], srp[23][16];
+    __shared__ __align__(16) __nv_bfloat16 sr[32][16], srp[24][16];
     __shared__ __align__(16) __nv_bfloat16 srp_tree[8][16];
+    __shared__ float rel[32][24], rel_tree[32][8];
     int b = blockIdx.y / p.local_kv_heads, kvh = blockIdx.y % p.local_kv_heads;
     int qstart = blockIdx.x * BQ, qlen = p.cu_seqlens_q[b+1] - p.cu_seqlens_q[b];
     if (qstart >= qlen) return;
@@ -161,6 +180,8 @@ __global__ void attention_tensor(AttentionParams p, int splits, float* tmp, bool
             *reinterpret_cast<const uint4*>(p.rel_proj + (i / 2) * 16 + (i % 2) * 8);
     }
     __syncthreads();
+    if (tree) relative_mma(sr, srp_tree, &rel_tree[0][0], 8);
+    __syncthreads();
     float o[16][4] = {};
     float m[2] = {-CUDART_INF_F, -CUDART_INF_F}, l[2] = {0,0};
     int rows[2] = {warp*16+gid, warp*16+gid+8};
@@ -180,12 +201,14 @@ __global__ void attention_tensor(AttentionParams p, int splits, float* tmp, bool
             *reinterpret_cast<uint4*>(&sk[kr][col*8]) = k;
             *reinterpret_cast<uint4*>(&sv[kr][col*8]) = v;
         }
-        if (!draft && dlo < 1024 && dlo+22 >= 0) for (int i = tid; i < 23*2; i += 64) {
+        if (!draft && dlo < 1024 && dlo+22 >= 0) for (int i = tid; i < 24*2; i += 64) {
             int dr = i/2, dist = dlo+dr;
             uint4 v = make_uint4(0,0,0,0);
-            if (dist >= 0 && dist < 1024) v = *reinterpret_cast<const uint4*>(p.rel_proj+dist*16+(i%2)*8);
+            if (dr < 23 && dist >= 0 && dist < 1024) v = *reinterpret_cast<const uint4*>(p.rel_proj+dist*16+(i%2)*8);
             *reinterpret_cast<uint4*>(&srp[dr][(i%2)*8]) = v;
         }
+        __syncthreads();
+        if (!draft && dlo < 1024 && dlo+22 >= 0) relative_mma(sr, srp, &rel[0][0], 24);
         __syncthreads();
         float s[2][4] = {};
         #pragma unroll
@@ -222,9 +245,7 @@ __global__ void attention_tensor(AttentionParams p, int splits, float* tmp, bool
                         score=s[half][index]*scale;
                         int dist=tree && kj >= 0 ? depth - p.tree_depth[p.cu_seqlens_q[b] + kj] : pos-key;
                         if (!draft && dist>=0 && dist<1024) {
-                            float bias=0;
-                            #pragma unroll
-                            for (int d=0;d<16;++d) bias = fmaf(__bfloat162float(sr[qr][d]), __bfloat162float(tree && kj >= 0 ? srp_tree[dist][d] : srp[dist-dlo][d]), bias);
+                            float bias = tree && kj >= 0 ? rel_tree[qr][dist] : rel[qr][dist-dlo];
                             score += bias*log2e;
                         }
                     }

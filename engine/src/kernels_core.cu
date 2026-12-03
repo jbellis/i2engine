@@ -32,7 +32,49 @@ __global__ void mix_vec(const bf16* st,int n,const bf16* p,const bf16* a,const f
  float cache[16]={};float ss=0;int vi=0;for(int v=tid;v<H/8;v+=256,vi++){int j=v*8;float* o=cache+8*vi;for(int k=0;k<count;k++){int4 v1{},v2{};if(k<n)v1=*reinterpret_cast<const int4*>(st+(size_t(k)*T+t)*H+j);else{if(p)v1=*reinterpret_cast<const int4*>(p+size_t(t)*H+j);if(a)v2=*reinterpret_cast<const int4*>(a+size_t(t)*H+j);}const bf16* x=reinterpret_cast<const bf16*>(&v1);const bf16* y=reinterpret_cast<const bf16*>(&v2);for(int r=0;r<8;r++)o[r]+=ws[k]*(f(x[r])+(k<n?0.f:f(y[r])));}for(int r=0;r<8;r++)ss+=o[r]*o[r];if(of){*reinterpret_cast<float4*>(of+(size_t(qi)*T+t)*H+j)=make_float4(o[0],o[1],o[2],o[3]);*reinterpret_cast<float4*>(of+(size_t(qi)*T+t)*H+j+4)=make_float4(o[4],o[5],o[6],o[7]);}}
  if(g){float z=rsqrtf(sumblock(ss)/H+eps);vi=0;for(int v=tid;v<H/8;v+=256,vi++){int j=v*8;int4 gp=*reinterpret_cast<const int4*>(g+size_t(qi)*H+j),op;const bf16* gg=reinterpret_cast<const bf16*>(&gp);bf16* oo=reinterpret_cast<bf16*>(&op);for(int r=0;r<8;r++)oo[r]=b(cache[vi*8+r]*z*f(gg[r]));*reinterpret_cast<int4*>(ob+(size_t(qi)*T+t)*H+j)=op;}}
 }
-void launch_attn_res_mix(const bf16* st,int n,const bf16* p,const bf16* a,const float* q,const bf16* g,bf16* ob,float* of,float e,bool nv,int nq,int T,int H,cudaStream_t s){if(T>0&&nq>0){int count=n+(p||a?1:0);if(H%8==0 && H<=4096)mix_vec<<<dim3(T,nq),256,count>16?2*count*sizeof(float):0,s>>>(st,n,p,a,q,g,ob,of,e,nv,T,H);else mix<<<dim3(T,nq),256,count>16?2*count*sizeof(float):0,s>>>(st,n,p,a,q,g,ob,of,e,nv,T,H);}}
+__global__ void bank_mix4(const bf16* bank,const float* q,float* out,int T) {
+ constexpr int H=2304;int t=blockIdx.x,tid=threadIdx.x,j=tid*8,lane=tid%32,warp=tid/32;
+ __shared__ float sums[9][10]; int4 a=*reinterpret_cast<const int4*>(bank+size_t(t)*H+j),b0=*reinterpret_cast<const int4*>(bank+size_t(T+t)*H+j);
+ const bf16* ap=reinterpret_cast<const bf16*>(&a);const bf16* bp=reinterpret_cast<const bf16*>(&b0);float x[8],y[8],v[10]={};
+ for(int r=0;r<8;r++){x[r]=f(ap[r]);y[r]=f(bp[r]);v[0]+=x[r]*x[r];v[1]+=y[r]*y[r];}
+ for(int k=0;k<4;k++){float4 q0=*reinterpret_cast<const float4*>(q+size_t(k)*H+j),q1=*reinterpret_cast<const float4*>(q+size_t(k)*H+j+4);float z[8]={q0.x,q0.y,q0.z,q0.w,q1.x,q1.y,q1.z,q1.w};for(int r=0;r<8;r++){v[2+k*2]+=x[r]*z[r];v[3+k*2]+=y[r]*z[r];}}
+ for(int i=0;i<10;i++){for(int d=16;d;d>>=1)v[i]+=__shfl_xor_sync(0xffffffffu,v[i],d);if(!lane)sums[warp][i]=v[i];}__syncthreads();
+ for(int i=0;i<10;i++){v[i]=lane<9?sums[lane][i]:0.f;for(int d=16;d;d>>=1)v[i]+=__shfl_xor_sync(0xffffffffu,v[i],d);}
+ float zx=rsqrtf(v[0]/H+1e-6f),zy=rsqrtf(v[1]/H+1e-6f);
+ for(int k=0;k<4;k++){float u=v[2+k*2]*zx,w=v[3+k*2]*zy,m=fmaxf(u,w),a0=expf(u-m),a1=expf(w-m),den=a0+a1;a0=(a0/den)*zx;a1=(a1/den)*zy;float z[8];for(int r=0;r<8;r++)z[r]=a0*x[r]+a1*y[r];float* o=out+(size_t(k)*T+t)*H+j;*reinterpret_cast<float4*>(o)=make_float4(z[0],z[1],z[2],z[3]);*reinterpret_cast<float4*>(o+4)=make_float4(z[4],z[5],z[6],z[7]);}
+}
+void launch_attn_res_bank_mix4(const bf16* bank,const float* q,float* out,int T,int H,cudaStream_t s){if(T>0){if(H==2304)bank_mix4<<<T,288,0,s>>>(bank,q,out,T);else launch_attn_res_mix(bank,1,bank+size_t(T)*H,nullptr,q,nullptr,nullptr,out,0,true,4,T,H,s);}}
+// One vector per thread, keeping each source resident through mixing.
+template<int count>
+__global__ void mix_cached(const bf16* st,int n,const bf16* p,const bf16* a,const float* q,const bf16* g,bf16* ob,float* of,float eps,bool nv,int T) {
+ constexpr int H=2304; int t=blockIdx.x,qi=blockIdx.y,tid=threadIdx.x,lane=tid%32,warp=tid/32,j=tid*8;
+
+ __shared__ float sums[9][10]; float src[5][8],ss[5]={},dot[5]={};
+ float4 q0=*reinterpret_cast<const float4*>(q+size_t(qi)*H+j),q1=*reinterpret_cast<const float4*>(q+size_t(qi)*H+j+4);
+ float qq[8]={q0.x,q0.y,q0.z,q0.w,q1.x,q1.y,q1.z,q1.w};
+ #pragma unroll
+ for(int k=0;k<count;k++) {int4 v1{},v2{}; if(k<n)v1=*reinterpret_cast<const int4*>(st+(size_t(k)*T+t)*H+j);else {if(p)v1=*reinterpret_cast<const int4*>(p+size_t(t)*H+j);if(a)v2=*reinterpret_cast<const int4*>(a+size_t(t)*H+j);} const bf16* x=reinterpret_cast<const bf16*>(&v1);const bf16* y=reinterpret_cast<const bf16*>(&v2);
+  for(int r=0;r<8;r++){float z=f(x[r])+(k<n?0.f:f(y[r]));src[k][r]=z;ss[k]+=z*z;dot[k]+=z*qq[r];}
+  for(int d=16;d;d>>=1){ss[k]+=__shfl_xor_sync(0xffffffffu,ss[k],d);dot[k]+=__shfl_xor_sync(0xffffffffu,dot[k],d);} if(!lane){sums[warp][2*k]=ss[k];sums[warp][2*k+1]=dot[k];}
+ }
+ __syncthreads(); float w[5],z[5],mx=-INFINITY,den=0;
+ #pragma unroll
+ for(int k=0;k<count;k++){float x=lane<9?sums[lane][2*k]:0.f,y=lane<9?sums[lane][2*k+1]:0.f;for(int d=16;d;d>>=1){x+=__shfl_xor_sync(0xffffffffu,x,d);y+=__shfl_xor_sync(0xffffffffu,y,d);}float inv=rsqrtf(x/H+1e-6f);z[k]=nv?inv:1.f;w[k]=y*inv;mx=fmaxf(mx,w[k]);}
+ #pragma unroll
+ for(int k=0;k<count;k++){w[k]=expf(w[k]-mx);den+=w[k];}
+ #pragma unroll
+ for(int k=0;k<count;k++)w[k]=(w[k]/den)*z[k];
+ float out[8]={},os=0;
+ #pragma unroll
+ for(int k=0;k<count;k++)for(int r=0;r<8;r++)out[r]+=w[k]*src[k][r];
+ if(of){*reinterpret_cast<float4*>(of+(size_t(qi)*T+t)*H+j)=make_float4(out[0],out[1],out[2],out[3]);*reinterpret_cast<float4*>(of+(size_t(qi)*T+t)*H+j+4)=make_float4(out[4],out[5],out[6],out[7]);}
+ if(g){for(int r=0;r<8;r++)os+=out[r]*out[r];for(int d=16;d;d>>=1)os+=__shfl_xor_sync(0xffffffffu,os,d);if(!lane)sums[warp][0]=os;__syncthreads();os=lane<9?sums[lane][0]:0;for(int d=16;d;d>>=1)os+=__shfl_xor_sync(0xffffffffu,os,d);float scale=rsqrtf(os/H+eps);int4 gp=*reinterpret_cast<const int4*>(g+size_t(qi)*H+j),op;const bf16* gg=reinterpret_cast<const bf16*>(&gp);bf16* oo=reinterpret_cast<bf16*>(&op);for(int r=0;r<8;r++)oo[r]=b(out[r]*scale*f(gg[r]));*reinterpret_cast<int4*>(ob+(size_t(qi)*T+t)*H+j)=op;}
+}
+void launch_attn_res_mix(const bf16* st,int n,const bf16* p,const bf16* a,const float* q,const bf16* g,bf16* ob,float* of,float e,bool nv,int nq,int T,int H,cudaStream_t s){if(T>0&&nq>0){int count=n+(p||a?1:0);if(H==2304 && count>=1 && count<=5){
+#define MIX_CACHED_CASE(N) case N: mix_cached<N><<<dim3(T,nq),288,0,s>>>(st,n,p,a,q,g,ob,of,e,nv,T); break;
+ switch(count){MIX_CACHED_CASE(1) MIX_CACHED_CASE(2) MIX_CACHED_CASE(3) MIX_CACHED_CASE(4) MIX_CACHED_CASE(5)}
+#undef MIX_CACHED_CASE
+ }else if(H%8==0 && H<=4096)mix_vec<<<dim3(T,nq),256,count>16?2*count*sizeof(float):0,s>>>(st,n,p,a,q,g,ob,of,e,nv,T,H);else mix<<<dim3(T,nq),256,count>16?2*count*sizeof(float):0,s>>>(st,n,p,a,q,g,ob,of,e,nv,T,H);}}
 __global__ void pair(const float* d,const float* m,bf16* out,int ds,int T,int H,float eps){int row=blockIdx.x,s=row/T,t=row%T;auto x=d+(size_t(ds==1?0:s)*T+t)*H;auto y=m+size_t(row)*H;float a=0,c=0;for(int v=threadIdx.x;v<(H+3)/4;v+=256){int j=v*4;float4 dx,dy;if(H%4==0&&j+3<H){dx=*reinterpret_cast<const float4*>(x+j);dy=*reinterpret_cast<const float4*>(y+j);a+=dx.x*dx.x+dx.y*dx.y+dx.z*dx.z+dx.w*dx.w;c+=dy.x*dy.x+dy.y*dy.y+dy.z*dy.z+dy.w*dy.w;}else for(int r=0;r<4&&j+r<H;r++){a+=x[j+r]*x[j+r];c+=y[j+r]*y[j+r];}}sumblock2(a,c);float za=rsqrtf(a/H+eps),zc=rsqrtf(c/H+eps);if(H%8==0){for(int v=threadIdx.x;v<H/8;v+=256){int j=v*8;int4 ox,oy;bf16* px=reinterpret_cast<bf16*>(&ox);bf16* py=reinterpret_cast<bf16*>(&oy);float4 x0=*reinterpret_cast<const float4*>(x+j),x1=*reinterpret_cast<const float4*>(x+j+4),y0=*reinterpret_cast<const float4*>(y+j),y1=*reinterpret_cast<const float4*>(y+j+4);float xx[8]={x0.x,x0.y,x0.z,x0.w,x1.x,x1.y,x1.z,x1.w},yy[8]={y0.x,y0.y,y0.z,y0.w,y1.x,y1.y,y1.z,y1.w};for(int r=0;r<8;r++){px[r]=b(xx[r]*za);py[r]=b(yy[r]*zc);}*reinterpret_cast<int4*>(out+size_t(row)*2*H+j)=ox;*reinterpret_cast<int4*>(out+size_t(row)*2*H+H+j)=oy;}}else for(int j=threadIdx.x;j<H;j+=256){out[size_t(row)*2*H+j]=b(x[j]*za);out[size_t(row)*2*H+H+j]=b(y[j]*zc);}}
 void launch_loop_pair_rmsnorm(const float* d,const float* m,bf16* o,int S,int ds,int T,int H,float e,cudaStream_t s){if(S*T>0)pair<<<S*T,256,0,s>>>(d,m,o,ds,T,H,e);}
 __device__ float blendval(float d,float m,float g,float h){return __fadd_rn(__fmul_rn(1-tanhf(h),d),__fmul_rn(tanhf(g),m));}

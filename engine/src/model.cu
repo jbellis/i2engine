@@ -167,6 +167,23 @@ __global__ void sconv_prefill_kernel(
     }
 }
 
+// Decode/tree path: convolve and normalize one head before storing it.
+__global__ void sconv_kv_store_fused_kernel(const bf16* k,const bf16* v,const bf16* kw,const bf16* vw,bf16* kh,bf16* vh,const int32_t* cu,const int32_t* ids,const int32_t* starts,const int32_t* positions,const int16_t* lag,bf16* kc,bf16* vc,int heads,int hs,int cs,int xs,bool dyn,bool verify) {
+ int b=blockIdx.x,h2=blockIdx.y,isv=h2>=heads,head=h2%heads,j=threadIdx.x,C=heads*128,c=head*128+j,begin=cu[b],len=cu[b+1]-begin,seq=ids[b],pos0=starts[b];
+ const bf16* x=isv?v:k;const bf16* w=isv?vw:kw;bf16* hist=isv?vh:kh;bf16* cache=isv?vc:kc;float sw[4],h[3]={};
+ for(int l=0;l<4;l++)sw[l]=__bfloat162float(w[dyn?l*C+c:c*4+3-l]);
+ for(int l=1;l<=3;l++)if(pos0>=l)h[l-1]=__bfloat162float(hist[(size_t(seq)*hs+(pos0-l)%Inkling2Worker::kSconvRing)*C+c]);
+ __shared__ float sm[4];
+ for(int qi=0;qi<len;qi++) {int t=begin+qi,pos=pos0+qi;bf16 xb=x[size_t(t)*xs+c];float x0=__bfloat162float(xb),ww[4],hh[3];
+  for(int l=0;l<4;l++)ww[l]=sw[l]+(dyn?__bfloat162float(x[size_t(t)*xs+C+head*4+l]):0.f);
+  for(int l=0;l<3;l++){int li=lag?lag[t*3+l]:-1;hh[l]=lag?(li>=0?__bfloat162float(x[size_t(begin+li)*xs+c]):h[-1-li]):h[l];}
+  float z;if(verify){z=0.f;z+=ww[0]*x0;for(int l=0;l<3;l++)if(lag?(lag[t*3+l]>=0||pos0+lag[t*3+l]>=0):pos>=l+1)z+=ww[l+1]*hh[l];z=(z+x0)*(dyn?1.f/3.f:0.4472135955f);}else z=(ww[0]*x0+ww[1]*hh[0]+ww[2]*hh[1]+ww[3]*hh[2]+x0)*(dyn?1.f/3.f:0.4472135955f);
+  float val=__bfloat162float(__float2bfloat16_rn(z));hist[(size_t(seq)*hs+(lag?Inkling2Worker::kSconvRing+qi:pos%Inkling2Worker::kSconvRing))*C+c]=xb;if(!lag){h[2]=h[1];h[1]=h[0];h[0]=x0;}
+  float ss=val*val;for(int d=16;d;d>>=1)ss+=__shfl_xor_sync(0xffffffffu,ss,d);if((j&31)==0)sm[j/32]=ss;__syncthreads();ss=(j&31)<4?sm[j&31]:0.f;for(int d=16;d;d>>=1)ss+=__shfl_xor_sync(0xffffffffu,ss,d);__syncthreads();
+  int kp=positions?positions[t]:pos;size_t dst=((size_t(seq)*cs+kp)*heads+head)*128+j;cache[dst]=__float2bfloat16_rn(val*(isv?rsqrtf(ss/128.f+1e-6f):fminf(1.f,22.627416997969522f/(sqrtf(ss)+1e-6f))));
+ }
+}
+
 // One thread owns two channels and the whole sequence, keeping causal state in registers.
 __global__ void sconv_vec_kernel(const bf16* x,const bf16* w,const bf16* dyn,bf16* hist,
     const int32_t* cu,const int32_t* ids,const int32_t* starts,bf16* out,
@@ -353,6 +370,15 @@ void Inkling2Worker::setup_layer_ptrs() {
             L.v_sconv_w = weights.at(a + "v_sconv.static_w").as<bf16>();
             L.k_sconv_proj = weights.at(a + "k_sconv.weight_proj").as<bf16>();
             L.v_sconv_proj = weights.at(a + "v_sconv.weight_proj").as<bf16>();
+            const int kv = local_kv_heads * cfg.head_dim, extra = local_kv_heads * 4;
+            bf16* sk = nullptr; bf16* sv = nullptr;
+            CUDA_CHECK(cudaMalloc(&sk, size_t(kv+extra)*H*sizeof(bf16))); owned_allocs.push_back(sk);
+            CUDA_CHECK(cudaMalloc(&sv, size_t(kv+extra)*H*sizeof(bf16))); owned_allocs.push_back(sv);
+            CUDA_CHECK(cudaMemcpyAsync(sk,L.wk_dv,size_t(kv)*H*sizeof(bf16),cudaMemcpyDeviceToDevice,stream));
+            CUDA_CHECK(cudaMemcpyAsync(sk+size_t(kv)*H,L.k_sconv_proj,size_t(extra)*H*sizeof(bf16),cudaMemcpyDeviceToDevice,stream));
+            CUDA_CHECK(cudaMemcpyAsync(sv,L.wv_dv,size_t(kv)*H*sizeof(bf16),cudaMemcpyDeviceToDevice,stream));
+            CUDA_CHECK(cudaMemcpyAsync(sv+size_t(kv)*H,L.v_sconv_proj,size_t(extra)*H*sizeof(bf16),cudaMemcpyDeviceToDevice,stream));
+            L.wk_dyn_weight=sk; L.wv_dyn_weight=sv;
             // Stack q_input_norm, k_input_norm, v_input_norm into [3, H]
             L.attn_norm = stack_bf16_tensors(
                 {weights.at(base + ".q_input_norm.weight").as<bf16>(),
@@ -549,8 +575,8 @@ void Inkling2Worker::init(const std::string& model_dir, int dev, int tp_sz, int 
     buf_r = dev_alloc<bf16>(static_cast<size_t>(max_tokens) * r_dim);
     buf_gate = dev_alloc<bf16>(static_cast<size_t>(max_tokens) * q_dim);
     buf_sink = dev_alloc<bf16>(static_cast<size_t>(max_tokens) * local_q_heads);
-    buf_k_raw = dev_alloc<bf16>(static_cast<size_t>(max_tokens) * kv_dim);
-    buf_v_raw = dev_alloc<bf16>(static_cast<size_t>(max_tokens) * kv_dim);
+    buf_k_raw = dev_alloc<bf16>(static_cast<size_t>(max_tokens) * (kv_dim + local_kv_heads * 4));
+    buf_v_raw = dev_alloc<bf16>(static_cast<size_t>(max_tokens) * (kv_dim + local_kv_heads * 4));
     buf_k_conv = dev_alloc<bf16>(static_cast<size_t>(max_tokens) * kv_dim);
     buf_v_conv = dev_alloc<bf16>(static_cast<size_t>(max_tokens) * kv_dim);
     buf_dyn_k = dev_alloc<bf16>(static_cast<size_t>(max_tokens) * local_kv_heads * 4);
@@ -886,10 +912,7 @@ void Inkling2Worker::forward_target(
         if (looped) {
             // 1. Read 4 message streams (attn, k, v, mlp) from bank[0..1]
             const float* mq = message_queries + static_cast<size_t>(i - cfg.core_start) * 4 * H;
-            launch_attn_res_mix(buf_bank, 1, buf_bank + block_stride, nullptr,
-                                mq, nullptr,
-                                nullptr, buf_messages_f32,
-                                0.0f, true, 4, T, H, stream);
+            launch_attn_res_bank_mix4(buf_bank, mq, buf_messages_f32, T, H, stream);
             // 2. Blend streams 0, 1, 2 into attn_inputs (always 3 separate BF16 tensors even for local layers!)
             const int s_attn[3] = {0, 1, 2};
             const int dest_S = L.is_local ? 1 : 3;
@@ -926,14 +949,21 @@ void Inkling2Worker::forward_target(
                             T, local_q_heads, !L.is_local, stream,
                             fused_qkv ? buf_k_raw : nullptr, fused_qkv ? buf_v_raw : nullptr,
                             fused_qkv ? local_kv_heads : 0);
-        if (!fused_qkv) {
+        const bool fused_kv = max_q_len <= 16 || tree_mode;
+        if (!L.is_local && fused_kv) {
+            int width=kv_dim+local_kv_heads*4;
+            cublas.gemm_bf16_nt(T,width,H,x_k,H,L.wk_dyn_weight,H,buf_k_raw,width);
+            cublas.gemm_bf16_nt(T,width,H,x_v,H,L.wv_dyn_weight,H,buf_v_raw,width);
+        } else if (!fused_qkv) {
             cublas.gemm_bf16_nt(T, kv_dim, H, x_k, H, L.wk_dv, H, buf_k_raw, kv_dim);
             cublas.gemm_bf16_nt(T, kv_dim, H, x_v, H, L.wv_dv, H, buf_v_raw, kv_dim);
         }
         double pt2 = do_prof ? prof_stamp() : 0.0;
         if (do_prof) prof.attn_proj_ms += (pt2 - pt1);
 
-        if (L.is_local) {
+        if (fused_kv) {
+            sconv_kv_store_fused_kernel<<<dim3(B,local_kv_heads*2),128,0,stream>>>(buf_k_raw,buf_v_raw,L.k_sconv_w,L.v_sconv_w,k_sconv_hist[visit],v_sconv_hist[visit],d_cu_seqlens_q_ptr,d_req_seq_ids_ptr,d_start_pos_ptr,tree_mode?d_kv_positions:nullptr,tree_mode?d_tree_lag:nullptr,k_cache[visit],v_cache[visit],local_kv_heads,kSconvStride,max_seq_len,kv_dim+(L.is_local?0:local_kv_heads*4),!L.is_local,max_q_len<=8||tree_mode);
+        } else if (L.is_local) {
             run_sconv_static_auto(buf_k_raw, L.k_sconv_w, k_sconv_hist[visit],
                                   d_seq_ids_ptr, d_positions_ptr, d_cu_seqlens_q_ptr, d_req_seq_ids_ptr, d_start_pos_ptr,
                                   buf_k_conv, B, T, max_q_len, kv_dim, kSconvStride, nullptr, nullptr, tree_mode ? d_tree_lag : nullptr, stream);
@@ -952,7 +982,7 @@ void Inkling2Worker::forward_target(
         }
 
         // Write K (clipped) and V (unweighted RMSNorm) to KV cache (linear max_seq_len)
-        launch_k_clip_v_norm_store_kv(buf_k_conv, buf_v_conv, d_seq_ids_ptr, tree_mode ? d_kv_positions : d_positions_ptr,
+        if (!fused_kv) launch_k_clip_v_norm_store_kv(buf_k_conv, buf_v_conv, d_seq_ids_ptr, tree_mode ? d_kv_positions : d_positions_ptr,
                                       k_cache[visit], v_cache[visit],
                                       T, local_kv_heads, max_seq_len, 0, stream);
         double pt3 = do_prof ? prof_stamp() : 0.0;

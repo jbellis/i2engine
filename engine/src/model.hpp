@@ -25,6 +25,8 @@ struct LayerPtrs {
     const bf16* q_side_weight = nullptr; // [2*q_dim + r_dim + local_q_heads, H]
     const bf16* qkv_side_weight = nullptr;
     const bf16* wk_dv = nullptr;         // [kv_dim, H]
+    const bf16* wk_dyn_weight = nullptr;
+    const bf16* wv_dyn_weight = nullptr;
     const bf16* wv_dv = nullptr;         // [kv_dim, H]
     const bf16* wo_ud = nullptr;         // [H, q_dim]
 
