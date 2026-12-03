@@ -175,11 +175,28 @@ class ReplicaEndpoint:
     sticky_work: float = 0.0
     sticky_ts: float = 0.0
 
+    prior_prefill_weight: float = 1.0
+    prior_decode_weight: float = 1.0
+    in_flight_prefill_reqs: int = 0
+    in_flight_decode_reqs: int = 0
+    prefill_busy_ts: float = 0.0
+    ema_prefill_work: float = 0.0
+    ema_prefill_busy_s: float = 0.0
+    prefill_samples: int = 0
+    decode_busy_ts: float = 0.0
+    ema_decode_tokens: float = 0.0
+    ema_decode_busy_s: float = 0.0
+    decode_samples: int = 0
+    obs_prefill_rate: float = 0.0
+    obs_decode_rate: float = 0.0
+
     def __post_init__(self):
         if self.prefill_weight is None:
             self.prefill_weight = self.speed_weight
         if self.decode_weight is None:
             self.decode_weight = self.speed_weight
+        self.prior_prefill_weight = self.prefill_weight
+        self.prior_decode_weight = self.decode_weight
 
 
 def block_hashes(tokens):
@@ -225,6 +242,80 @@ class ReplicaRouter:
             last = h
         if last is not None:
             self._record_hash(last, idx)
+
+    def _advance(self, endpoint, phase, now):
+        ts_name = phase + '_busy_ts'
+        last = getattr(endpoint, ts_name)
+        work_name = 'ema_prefill_work' if phase == 'prefill' else 'ema_decode_tokens'
+        busy_name = 'ema_' + phase + '_busy_s'
+        if last:
+            dt = max(0.0, now - last)
+            decay = math.exp(-dt / 120.0)
+            setattr(endpoint, work_name, getattr(endpoint, work_name) * decay)
+            busy = getattr(endpoint, busy_name) * decay
+            if getattr(endpoint, 'in_flight_' + phase + '_reqs'):
+                busy += 120.0 * (1.0 - decay)
+            setattr(endpoint, busy_name, busy)
+        setattr(endpoint, ts_name, now)
+
+    def on_prefill_start(self, endpoint):
+        self._advance(endpoint, 'prefill', time.monotonic())
+        endpoint.in_flight_prefill_reqs += 1
+
+    def on_prefill_done(self, endpoint, uncached_work, uncached_tokens, rate=0.0):
+        now = time.monotonic()
+        self._advance(endpoint, 'prefill', now)
+        endpoint.in_flight_prefill_reqs = max(0, endpoint.in_flight_prefill_reqs - 1)
+        endpoint.ema_prefill_work += max(0.0, uncached_work)
+        if rate > 0.0:
+            endpoint.obs_prefill_rate = float(rate)
+        if uncached_tokens >= 64:
+            endpoint.prefill_samples += 1
+        self._advance(endpoint, 'decode', now)
+        endpoint.in_flight_decode_reqs += 1
+        self._recompute_weights(now)
+
+    def on_decode_done(self, endpoint, completion_tokens, rate=0.0):
+        now = time.monotonic()
+        self._advance(endpoint, 'decode', now)
+        endpoint.in_flight_decode_reqs = max(0, endpoint.in_flight_decode_reqs - 1)
+        if completion_tokens > 0:
+            endpoint.ema_decode_tokens += completion_tokens
+        if rate > 0.0:
+            endpoint.obs_decode_rate = float(rate)
+        if completion_tokens >= 4:
+            endpoint.decode_samples += 1
+        self._recompute_weights(now)
+
+    def _obs_rate(self, endpoint, phase, work):
+        direct = getattr(endpoint, 'obs_' + phase + '_rate')
+        if direct > 0.0:
+            return direct
+        busy = getattr(endpoint, 'ema_' + phase + '_busy_s')
+        return getattr(endpoint, work) / busy if busy >= 2.0 else 0.0
+
+    def _recompute_weights(self, now):
+        for phase, work in (('prefill', 'ema_prefill_work'), ('decode', 'ema_decode_tokens')):
+            ready = [(r, self._obs_rate(r, phase, work)) for r in self.endpoints if getattr(r, phase + '_samples') >= 4]
+            ready = [(r, rate) for r, rate in ready if rate > 0.0]
+            if len(ready) < 2:
+                continue
+            rate_by_ep = {id(r): rate for r, rate in ready}
+            max_rate = max(rate_by_ep.values())
+            max_ready_prior = max(getattr(r, 'prior_' + phase + '_weight') for r, _ in ready)
+            weights = []
+            for r in self.endpoints:
+                prior = getattr(r, 'prior_' + phase + '_weight')
+                value = prior
+                if id(r) in rate_by_ep:
+                    ratio = (rate_by_ep[id(r)] / max_rate) * max_ready_prior
+                    ratio = max(.15, min(1.0, max(.4 * prior, min(2.5 * prior, ratio))))
+                    alpha = min(.7, getattr(r, phase + '_samples') / 16.0)
+                    value = (1 - alpha) * prior + alpha * ratio
+                weights.append(value)
+            scale = max(weights)
+            for r, value in zip(self.endpoints, weights):
+                setattr(r, phase + '_weight', max(.15, value / scale))
 
     def select(self, tokens, hashes, max_tokens=512):
         connected = [(i, r) for i, r in enumerate(self.endpoints)
@@ -286,6 +377,7 @@ class ReplicaRouter:
         best.in_flight_reqs += 1
         best.in_flight_tokens += len(tokens)
         best.in_flight_prefill_tokens += prefill_work
+        self.on_prefill_start(best)
         return best, prefill_work
 
 
@@ -372,7 +464,7 @@ def create_app(engine=None, formatter=None, *, engine_socket=None, model_dir=MOD
                 stats = {k: sum(v.get(k, 0) for _, v in pairs) for k in fields if any(k in v for _, v in pairs)}
                 total = sum(v.get('gen_tokens_total', 0) for _, v in pairs)
                 stats['mean_accept_len'] = sum(v.get('mean_accept_len', 0) * v.get('gen_tokens_total', 0) for _, v in pairs) / total if total else 0
-                stats['replicas'] = [{'name': r.name, 'weight': r.speed_weight, 'in_flight_reqs': r.in_flight_reqs, **v} for r, v in pairs]
+                stats['replicas'] = [{'name': r.name, 'weight': r.speed_weight, 'in_flight_reqs': r.in_flight_reqs, **v, 'prefill_weight': round(r.prefill_weight, 3), 'decode_weight': round(r.decode_weight, 3), 'obs_prefill_tok_s': round(r.obs_prefill_rate or (r.ema_prefill_work / r.ema_prefill_busy_s if r.ema_prefill_busy_s else 0.0), 1), 'obs_decode_tok_s': round(r.obs_decode_rate or (r.ema_decode_tokens / r.ema_decode_busy_s if r.ema_decode_busy_s else 0.0), 1)} for r, v in pairs]
             else:
                 stats = await state.engine.stats()
             return web.json_response({**stats, 'active_requests': state.active})
@@ -433,6 +525,8 @@ def create_app(engine=None, formatter=None, *, engine_socket=None, model_dir=MOD
         done = False
         endpoint = None
         prefill_pending = False
+        decode_pending = False
+        emitted_ids = []
         state.active += 1
         try:
             if state.router:
@@ -479,11 +573,19 @@ def create_app(engine=None, formatter=None, *, engine_socket=None, model_dir=MOD
                 elif msg['type'] == 'prefill_done':
                     if prefill_pending:
                         endpoint.in_flight_prefill_tokens -= uncached
+                        actual_prompt = msg.get('prompt_tokens', len(prompt))
+                        actual_uncached = max(1, actual_prompt - msg.get('cached_tokens', 0))
+                        actual_work = actual_uncached * (1.0 + actual_prompt / 524288.0)
+                        state.router.on_prefill_done(endpoint, actual_work, actual_uncached, float(msg.get('prefill_tok_s') or 0.0))
                         prefill_pending = False
+                        decode_pending = True
                 elif msg['type'] == 'error':
                     raise ConnectionError(msg.get('message', 'Engine error'))
                 elif msg['type'] == 'done':
                     done = True
+                    if decode_pending:
+                        state.router.on_decode_done(endpoint, msg.get('completion_tokens', 0), float(msg.get('decode_tok_s') or 0.0))
+                        decode_pending = False
                     if state.router and endpoint and emitted_ids:
                         state.router.record_completion(endpoint, prompt, hashes, emitted_ids)
                     reason = 'stop' if parser.stopped else msg.get('finish_reason', 'stop')
@@ -530,6 +632,10 @@ def create_app(engine=None, formatter=None, *, engine_socket=None, model_dir=MOD
             if endpoint:
                 if prefill_pending:
                     endpoint.in_flight_prefill_tokens -= uncached
+                    state.router._advance(endpoint, 'prefill', time.monotonic())
+                    endpoint.in_flight_prefill_reqs = max(0, endpoint.in_flight_prefill_reqs - 1)
+                if decode_pending:
+                    state.router.on_decode_done(endpoint, len(emitted_ids))
                 endpoint.in_flight_reqs -= 1
                 endpoint.in_flight_tokens -= len(prompt)
             state.active -= 1
@@ -544,33 +650,98 @@ def create_app(engine=None, formatter=None, *, engine_socket=None, model_dir=MOD
 
 
 
-def auto_replica_specs(a):
+@dataclass(frozen=True)
+class GpuInfo:
+    index: int
+    mem_mib: int
+    compute_cap: float
+    mem_clock_mhz: float = 0.0
+    name: str = ''
+
+
+def _available_host_ram_gib():
     try:
-        env = {**os.environ, 'CUDA_DEVICE_ORDER': 'PCI_BUS_ID'}
-        output = subprocess.run(['nvidia-smi', '--query-gpu=index,memory.total,compute_cap',
-                                 '--format=csv,noheader,nounits'], capture_output=True,
-                                text=True, check=True, timeout=5, env=env).stdout
-        gpus = []
-        for line in output.splitlines():
-            index, memory, capability = (v.strip() for v in line.split(','))
-            float(capability)
-            gpus.append((int(index), int(memory)))
-        if len(gpus) < 2 or len({idx for idx, _ in gpus}) != len(gpus):
-            return []
-    except (OSError, subprocess.SubprocessError, ValueError):
+        with open('/proc/meminfo') as f:
+            return next(int(line.split()[1]) / 1048576 for line in f if line.startswith('MemAvailable:'))
+    except (OSError, ValueError, StopIteration, IndexError):
+        return 64.0
+
+
+def plan_replicas(gpus, avail_ram_gib=None, explicit_groups=None):
+    gpus = list(gpus)
+    by_index = {g.index: g for g in gpus}
+    if explicit_groups is not None:
+        groups = [[by_index[int(i)] for i in group] for group in explicit_groups]
+    elif len(gpus) == 1:
+        groups = [[gpus[0]]] if gpus[0].mem_mib >= 26000 else []
+    else:
+        large = sorted((g for g in gpus if g.mem_mib >= 28000), key=lambda g: g.index)
+        small = sorted((g for g in gpus if 13500 <= g.mem_mib < 28000), key=lambda g: (-round(g.compute_cap, 1), -g.mem_mib, g.index))
+        groups = [large + small] if len(large) == len(small) == 1 and large[0].mem_mib < 40000 else [[g] for g in large] + [small[i:i+2] for i in range(0, len(small)-1, 2)]
+    specs, estimates, priors = [], [], []
+    def factors(g):
+        c = g.compute_cap
+        pw = 1.0 if c >= 12 else 1.35 if c >= 10 else 1.15 if c >= 9 else .60 if c >= 8.9 else .48 if c >= 8.6 else .85 if c >= 8 else .40
+        dw = 1.0 if c >= 12 else 1.40 if c >= 10 else 1.25 if c >= 9 else .55 if c >= 8.9 else .50 if c >= 8.6 else 1.0 if c >= 8 else .40
+        if g.mem_clock_mhz > 0 and c not in (8.0, 9.0, 10.0) and g.mem_mib < 70000:
+            ref_clk = 14000.0 if c >= 12 else 9500.0 if c >= 8.9 else 7500.0
+            scale = .7 + .3 * max(.5, min(1.6, g.mem_clock_mhz / ref_clk))
+            pw *= scale
+            dw *= scale
+        return pw, dw
+    for group in groups:
+        tp = len(group)
+        vram = min(g.mem_mib for g in group) / 1024
+        util, reserve = (.95, .35) if vram < 20 else (.94, .60)
+        head = max(.8, vram * util - reserve - (22.4 if tp == 1 else 12.0))
+        slot = .180 if tp == 1 else .093
+        raw = int(head * .30 / slot)
+        batch = max(4, min(32 if head >= 40 else 24, (raw + 1) // 2 * 2))
+        estimates.append(int(max(.5, head - batch * slot) * tp * 1024 / 1.125 * 32))
+        scores = [factors(g) for g in group]
+        pw, dw = min(x[0] for x in scores), min(x[1] for x in scores)
+        if tp == 2:
+            pw *= 1.15 if round(group[0].compute_cap, 1) == round(group[1].compute_cap, 1) and vram >= 20 else .95
+            dw *= 1.75 if vram >= 20 else 1.70
+        priors.append((pw, dw))
+        specs.append(dict(tp=tp, devices=','.join(str(g.index) for g in group), max_batch=batch, prefill_chunk=4096 if head >= 5 else 2048, gpu_mem_util=util, gpu_reserve_gb=reserve))
+    if not specs:
         return []
-    large = [idx for idx, mem in gpus if mem >= 40000]
-    smaller = sorted(((idx, mem) for idx, mem in gpus if 14000 <= mem < 40000),
-                     key=lambda gpu: -gpu[1])
-    specs = [dict(tp=1, devices=str(idx), max_batch=24, prefill_chunk=4096,
-                  gpu_mem_util=.94, gpu_reserve_gb=.6, cpu_kv_gb=12.0,
-                  cpu_tail_slots=72, speed_weight=1.0, prefill_weight=1.0, decode_weight=1.0) for idx in large]
-    specs += [dict(tp=2, devices=f'{smaller[i][0]},{smaller[i+1][0]}', max_batch=10,
-                   prefill_chunk=2048, gpu_mem_util=.95, gpu_reserve_gb=.35,
-                   cpu_kv_gb=8.0, cpu_tail_slots=112, speed_weight=.46, prefill_weight=.45, decode_weight=.85,
-                   soft_prompt_cap=24000)
-              for i in range(0, len(smaller) - 1, 2)]
+    for spec, estimate, (pw, dw) in zip(specs, estimates, priors):
+        cap = max(8192, min(65536, int(estimate * .22 // 1024) * 1024)) if estimate < max(estimates) * .5 and estimate < 260000 else None
+        spec['soft_prompt_cap'] = cap
+        spec['prefill_weight'] = round(max(.15, pw / max(p[0] for p in priors)), 3)
+        spec['decode_weight'] = round(max(.15, dw / max(p[1] for p in priors)), 3)
+        spec['speed_weight'] = round((spec['prefill_weight'] + spec['decode_weight']) / 2, 3)
+        spec['cpu_kv_gb'], spec['cpu_tail_slots'] = (8.0, 112) if cap else (12.0, 112 if len(specs) == 1 else 72)
+    ram = 64.0 if avail_ram_gib is None else avail_ram_gib
+    tail_gib = .185 if len(specs) == 1 else .10
+    budget = max(4.0, min(ram * .85, ram - 6.0))
+    footprint = sum(s['cpu_kv_gb'] + s['cpu_tail_slots'] * tail_gib for s in specs)
+    scale = min(1.0, budget / footprint)
+    for spec in specs:
+        spec['cpu_kv_gb'] = max(1.0, round(spec['cpu_kv_gb'] * scale, 2))
+        spec['cpu_tail_slots'] = max(8, int(spec['cpu_tail_slots'] * scale))
     return specs
+
+
+def auto_replica_specs(a, explicit_groups=None):
+    env = {**os.environ, 'CUDA_DEVICE_ORDER': 'PCI_BUS_ID'}
+    for fields in ('index,memory.total,compute_cap,clocks.max.memory,name', 'index,memory.total,compute_cap'):
+        try:
+            output = subprocess.run(['nvidia-smi', '--query-gpu=' + fields, '--format=csv,noheader,nounits'], capture_output=True, text=True, check=True, timeout=5, env=env).stdout
+            gpus = []
+            for line in output.splitlines():
+                parts = [v.strip() for v in line.split(',', 4)]
+                if len(parts) != (5 if 'name' in fields else 3):
+                    raise ValueError('invalid GPU data')
+                gpus.append(GpuInfo(int(parts[0]), int(parts[1]), float(parts[2]), float(parts[3]) if len(parts) == 5 else 0.0, parts[4] if len(parts) == 5 else ''))
+            if not gpus or len({g.index for g in gpus}) != len(gpus):
+                raise ValueError('missing or duplicate GPUs')
+            return plan_replicas(gpus, _available_host_ram_gib(), explicit_groups)
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError):
+            continue
+    return []
 
 def main():
     p = argparse.ArgumentParser()
@@ -604,6 +775,13 @@ def main():
                 p.error('invalid or repeated replica devices')
             used.update(ids)
             specs.append(dict(tp=len(ids), devices=devices))
+        enriched = auto_replica_specs(a, [s['devices'].split(',') for s in specs])
+        if enriched:
+            specs = enriched
+    explicit_flags = {name.replace('-', '_') for name in names if any(arg == '--' + name or arg.startswith('--' + name + '=') for arg in sys.argv[1:])}
+    for spec in specs:
+        for key in explicit_flags - {'tp', 'devices'}:
+            spec[key] = defaults[key]
     if a.engine_socket:
         manager = None
     elif specs:

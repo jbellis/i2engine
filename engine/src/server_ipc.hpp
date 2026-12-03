@@ -85,10 +85,10 @@ public:
     void wait_for_commands(std::vector<IpcCommand>& out, int timeout_ms);
 
     // Thread-safe outgoing NDJSON senders (enqueue to I/O thread & wake poll).
-    void send_prefill_done(uint64_t id, int prompt_tokens, int cached_tokens);
+    void send_prefill_done(uint64_t id, int prompt_tokens, int cached_tokens, double prefill_tok_s = 0.0);
     void send_tokens(uint64_t id, const std::vector<int32_t>& tokens);
     void send_done(uint64_t id, const std::string& finish_reason,
-                   int prompt_tokens, int cached_tokens, int completion_tokens);
+                   int prompt_tokens, int cached_tokens, int completion_tokens, double decode_tok_s = 0.0);
     void send_error(uint64_t id, const std::string& message);
     void send_stats(const IpcStatsPayload& stats);
 

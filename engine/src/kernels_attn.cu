@@ -1,5 +1,6 @@
 #include "kernels_attn.cuh"
 #include "fp4_fp8_ptx.cuh"
+#include <algorithm>
 #include <cmath>
 #include <math_constants.h>
 #include <cstdint>
@@ -949,8 +950,9 @@ void run(const AttentionParams& p,int splits,float* ws,cudaStream_t stream,bool 
         } else if (p.batch == 1) {
             max_ws_splits = 1024 / p.max_q_len;
         }
-        if (!p.is_local && splits > 1 && base_grid < 220 && max_ws_splits > 1) {
-            int target_splits = (220 + base_grid - 1) / base_grid;
+        int target_grid = p.sm_count > 0 ? std::clamp(p.sm_count * 2, 96, 384) : 220;
+        if (!p.is_local && splits > 1 && base_grid < target_grid && max_ws_splits > 1) {
+            int target_splits = (target_grid + base_grid - 1) / base_grid;
             psplits = max(1, min(splits, min(max_ws_splits, target_splits)));
         }
         static std::atomic<uint64_t> configured{0};

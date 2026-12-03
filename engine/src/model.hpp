@@ -167,6 +167,7 @@ struct Inkling2Worker {
     ProfileBreakdown prof;
 
     int device = 0;
+    int sm_count = 0;
     int tp_size = 1;
     int tp_rank = 0;
     int local_q_heads = 24;

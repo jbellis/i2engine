@@ -1,4 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES "80;86;89;90;100;120a")
+endif()
 project(i2m_fast LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -14,7 +17,6 @@ endif()
 
 find_package(CUDAToolkit REQUIRED)
 
-set(CMAKE_CUDA_ARCHITECTURES "86;89;120a")
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3 -march=native -Wall -Wextra -Wno-unused-parameter")
 set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -O3 --use_fast_math -lineinfo -Xcompiler=-O3,-march=native,-Wall,-Wno-unused-parameter")
 
@@ -46,7 +48,6 @@ target_link_libraries(i2m_engine PRIVATE
 )
 
 add_executable(i2m_hw_probe src/hw_probe.cu src/comm.cu)
-set_target_properties(i2m_hw_probe PROPERTIES CUDA_ARCHITECTURES "86;89;120a")
 target_include_directories(i2m_hw_probe PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${CUDAToolkit_INCLUDE_DIRS}"

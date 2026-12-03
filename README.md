@@ -10,7 +10,11 @@ cmake --build engine/build -j
 uv sync
 ```
 
+By default, CMake targets Ampere/Ada/Hopper/Blackwell (`80;86;89;90;100;120a`). To speed up builds or target older CUDA toolkits, override with `-DCMAKE_CUDA_ARCHITECTURES="89;120a"` (use `120a` for Blackwell sm_120).
+
 ## Serve (OpenAI-Compatible HTTP/SSE)
+
+By default, `.venv/bin/i2engine-serve` detects GPUs and plans heterogeneous replicas, with hardware-based starting weights that adapt to observed throughput. Use `--replicas "0|1,2"` to select replica device groups explicitly; hardware-based settings still apply, and explicit tuning flags override them. For a manually configured single engine, for example:
 
 ```bash
 .venv/bin/i2engine-serve \

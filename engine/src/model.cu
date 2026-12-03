@@ -27,17 +27,18 @@ int attention_kv_bucket(int tokens) {
     return 4;
 }
 
-int global_decode_splits(int B, int kv_bucket, int local_kv_heads, int tp_size) {
+int global_decode_splits(int B, int kv_bucket, int local_kv_heads, int sm_count) {
+    const int sm = sm_count > 0 ? sm_count : 96;
     const int max_s = kv_bucket >= 4 ? 64 : (kv_bucket == 3 ? 32 : (kv_bucket == 2 ? 16 : 8));
-    const int min_s = kv_bucket >= 4 ? (tp_size == 1 ? 24 : 16)
-                    : (kv_bucket == 3 ? (tp_size == 1 ? 12 : 8)
-                    : (kv_bucket == 2 ? (tp_size == 1 ? 6 : 4) : 2));
-    const int target_ctas = kv_bucket >= 2 ? (tp_size == 1 ? 512 : 256) : (tp_size == 1 ? 256 : 128);
+    const int min_b4 = std::clamp(10 + sm / 8, 12, 32);
+    const int min_s = std::clamp(kv_bucket >= 4 ? min_b4 : (kv_bucket == 3 ? min_b4 / 2 : (kv_bucket == 2 ? std::max(4, min_b4 / 4) : 2)), 1, max_s);
+    const int target_ctas = kv_bucket >= 2 ? std::clamp(sm * 5, 192, 768) : std::clamp(sm * 2, 128, 384);
     const int base_ctas = std::max(1, B * local_kv_heads);
     return std::clamp((target_ctas + base_ctas - 1) / base_ctas, min_s, max_s);
 }
-int local_decode_splits(int B, int local_kv_heads, int tp_size) {
-    const int target_ctas = tp_size == 1 ? 160 : 96;
+int local_decode_splits(int B, int local_kv_heads, int sm_count) {
+    const int sm = sm_count > 0 ? sm_count : 96;
+    const int target_ctas = std::clamp((sm * 3) / 2, 64, 256);
     const int base_ctas = std::max(1, B * local_kv_heads);
     return std::clamp((target_ctas + base_ctas - 1) / base_ctas, 1, 8);
 }
@@ -678,6 +679,8 @@ void Inkling2Worker::init(const std::string& model_dir, int dev, int tp_sz, int 
     expert_start = tp_rank * local_experts;
 
     CUDA_CHECK(cudaSetDevice(device));
+    CUDA_CHECK(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device));
+    if (sm_count <= 0) sm_count = 96;
     CUDA_CHECK(cudaStreamCreate(&stream));
     cublas.init(device, stream);
 
@@ -783,7 +786,7 @@ void Inkling2Worker::init(const std::string& model_dir, int dev, int tp_sz, int 
     const int min_local_kv_heads = std::min(local_kv_heads, cfg.mtp_num_key_value_heads / tp_size);
     int max_decode_tok_splits = max_batch * kMaxTreeSize * 8;
     for (int b = 1; b <= max_batch; ++b)
-        max_decode_tok_splits = std::max(max_decode_tok_splits, b * kMaxTreeSize * global_decode_splits(b, 4, min_local_kv_heads, tp_size));
+        max_decode_tok_splits = std::max(max_decode_tok_splits, b * kMaxTreeSize * global_decode_splits(b, 4, min_local_kv_heads, sm_count));
     attn_ws_bytes = std::max(attention_workspace_bytes(max_tokens, max_local_q_heads, 1),
                              attention_workspace_bytes(max_decode_tok_splits, max_local_q_heads, 1));
     buf_attn_ws = dev_alloc<float>(attn_ws_bytes / sizeof(float));
@@ -1265,6 +1268,7 @@ void Inkling2Worker::enqueue_forward_target_body(int B, int T, int max_q_len, in
 
         // Relative-bias GQA attention + sink + sigmoid gate
         AttentionParams ap{};
+        ap.sm_count = sm_count;
         ap.tree_mask = tree_mode ? d_tree_mask : nullptr;
         ap.tree_depth = tree_mode ? d_tree_depth : nullptr;
         ap.q = buf_q;
@@ -1292,9 +1296,9 @@ void Inkling2Worker::enqueue_forward_target_body(int B, int T, int max_q_len, in
         const int attn_splits = max_q_len > 16 && !tree_mode ?
             (!L.is_local && kv_bucket >= 2 ? (kv_bucket >= 4 ? 32 : (kv_bucket == 3 ? 16 : 8)) : 1) :
             kv_bucket == 0 ? (tree_mode ? (short_splits ? short_splits : (B <= 3 ? 8 : (B >= 7 ? 3 : 4))) : (max_q_len <= 8 ? 8 : 1)) :
-            !L.is_local ? global_decode_splits(B, kv_bucket, local_kv_heads, tp_size) : local_decode_splits(B, local_kv_heads, tp_size);
+            !L.is_local ? global_decode_splits(B, kv_bucket, local_kv_heads, sm_count) : local_decode_splits(B, local_kv_heads, sm_count);
         launch_inkling_attention(ap, attn_splits, buf_attn_ws, stream);
-        if (L.is_local && !fused_kv) commit_local_kv_ring_kernel<<<dim3(B,std::max(16,128/std::max(1,B))),256,0,stream>>>(buf_k_conv,buf_v_conv,k_cache[visit],v_cache[visit],d_cu_seqlens_q_ptr,d_req_seq_ids_ptr,d_start_pos_ptr,kv_dim);
+        if (L.is_local && !fused_kv) commit_local_kv_ring_kernel<<<dim3(B,std::max(16,(std::max(sm_count,64)+std::max(1,B)-1)/std::max(1,B))),256,0,stream>>>(buf_k_conv,buf_v_conv,k_cache[visit],v_cache[visit],d_cu_seqlens_q_ptr,d_req_seq_ids_ptr,d_start_pos_ptr,kv_dim);
         double pt4 = do_prof ? prof_stamp() : 0.0;
         if (do_prof) prof.attn_core_ms += (pt4 - pt3);
 
@@ -1636,6 +1640,7 @@ void Inkling2Worker::enqueue_dspark_propose_body(int B, int block_size, int tree
                                  cfg.mtp_rope_theta, cfg.rms_norm_eps, global_kv_pool,d_block_table,max_blocks_per_seq,i==1?8:-1,stream);
 
         AttentionParams ap{};
+        ap.sm_count = sm_count;
         ap.q = buf_ds_q;
         ap.r = nullptr;
         ap.rel_proj = nullptr;
@@ -1658,7 +1663,7 @@ void Inkling2Worker::enqueue_dspark_propose_body(int B, int block_size, int tree
         ap.global_kv_pool=global_kv_pool; ap.block_table=d_block_table;
         ap.max_blocks_per_seq=max_blocks_per_seq; ap.global_layer_idx=i==1?8:-1;
         int ds_splits = kv_bucket == 0 ? (short_splits ? short_splits : (B <= 3 ? 8 : (B >= 7 ? 3 : 4))) :
-            !M.is_local ? global_decode_splits(B, kv_bucket, ap.local_kv_heads, tp_size) : std::min(4, local_decode_splits(B, ap.local_kv_heads, tp_size));
+            !M.is_local ? global_decode_splits(B, kv_bucket, ap.local_kv_heads, sm_count) : std::min(4, local_decode_splits(B, ap.local_kv_heads, sm_count));
         launch_dspark_block_attention(ap, ds_splits, buf_attn_ws, stream);
 
         cublas.gemm_bf16_nt(T, H, q_dim, buf_ds_attn_out, q_dim, M.o_proj, q_dim, buf_ds_x, H);

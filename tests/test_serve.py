@@ -226,3 +226,84 @@ def test_replica_health_metrics(tmp_path):
             server.close()
             await server.wait_closed()
     asyncio.run(run())
+
+
+def test_hardware_replica_plans():
+    from i2engine.serve import GpuInfo, plan_replicas
+    gpu = lambda i, gib, cc, clk=0.0: GpuInfo(i, int(gib * 1024), cc, clk)
+    s5090 = plan_replicas([gpu(0, 32, 12, 14001)], 64)
+    assert len(s5090) == 1 and s5090[0]['tp'] == 1 and s5090[0]['max_batch'] == 12
+    assert plan_replicas([gpu(0, 24, 8.9)], 64) == []
+    rig = [gpu(0, 20, 8.9, 9001), gpu(1, 47.79, 12, 14001), gpu(2, 15.99, 8.6, 7001), gpu(3, 47.79, 12, 14001)]
+    specs = plan_replicas(rig, 80)
+    assert [(s['devices'], s['tp'], s['max_batch'], s['prefill_chunk']) for s in specs] == [
+        ('1', 1, 24, 4096), ('3', 1, 24, 4096), ('0,2', 2, 10, 2048),
+    ]
+    assert specs[0]['soft_prompt_cap'] is None and specs[2]['soft_prompt_cap'] == 23552
+    assert 0.40 <= specs[2]['prefill_weight'] <= 0.50 and 0.75 <= specs[2]['decode_weight'] <= 0.90
+    assert [(s['cpu_kv_gb'], s['cpu_tail_slots']) for s in specs] == [(12.0, 72), (12.0, 72), (8.0, 112)]
+    h100 = plan_replicas([gpu(0, 80, 9), gpu(1, 24, 8.9, 10501), gpu(2, 24, 8.9, 10501)], 128)
+    assert [(s['devices'], s['tp'], s['max_batch'], s['soft_prompt_cap']) for s in h100] == [
+        ('0', 1, 32, None), ('1,2', 2, 24, None),
+    ]
+    h100_5090 = plan_replicas([gpu(0, 80, 9), gpu(1, 32, 12, 14001)], 128)
+    assert h100_5090[0]['soft_prompt_cap'] is None and 24576 <= h100_5090[1]['soft_prompt_cap'] <= 32768
+    assert [s['tp'] for s in plan_replicas([gpu(0, 32, 12), gpu(1, 24, 8.9)])] == [2]
+    assert [s['devices'] for s in plan_replicas([gpu(0, 48, 12), gpu(1, 16, 8.6)])] == ['0']
+    mixed4 = plan_replicas([gpu(0, 24, 8.6), gpu(1, 24, 8.9), gpu(2, 24, 8.6), gpu(3, 24, 8.9)])
+    assert [s['devices'] for s in mixed4] == ['1,3', '0,2']
+    explicit = plan_replicas(rig, 80, explicit_groups=[['1', '3'], ['0', '2']])
+    assert [(s['devices'], s['tp'], s['max_batch']) for s in explicit] == [('1,3', 2, 24), ('0,2', 2, 10)]
+    constrained = plan_replicas(rig, 24)
+    assert all(a['cpu_kv_gb'] < b['cpu_kv_gb'] and a['cpu_tail_slots'] < b['cpu_tail_slots'] for a, b in zip(constrained, specs))
+    assert sum(s['cpu_kv_gb'] + s['cpu_tail_slots'] * 0.10 for s in constrained) <= 18.5
+
+
+def test_adaptive_busy_time_weights(monkeypatch):
+    from i2engine.serve import ReplicaEndpoint, ReplicaRouter
+    from types import SimpleNamespace
+    import i2engine.serve as serve
+    clock = [100.0]
+    monkeypatch.setattr(serve.time, 'monotonic', lambda: clock[0])
+    client = SimpleNamespace(connected=True, ready={'max_context': 100000, 'gpu_kv_tokens': 100000})
+    a, b = ReplicaEndpoint('a', client), ReplicaEndpoint('b', client)
+    router = ReplicaRouter([a, b])
+    for _ in range(16):
+        for r, duration in ((a, 1), (b, 2)):
+            router.on_prefill_start(r)
+            clock[0] += duration
+            router.on_prefill_done(r, 1000, 1000)
+            clock[0] += duration
+            router.on_decode_done(r, 100)
+    assert .5 < b.prefill_weight < .8 and .5 < b.decode_weight < .8
+    assert a.prefill_weight == a.decode_weight == 1
+    # Slower replicas becoming ready before a faster replica must not jump to weight 1.0.
+    fast = ReplicaEndpoint('fast', client, prefill_weight=1.0, decode_weight=1.0)
+    slow1 = ReplicaEndpoint('slow1', client, prefill_weight=0.45, decode_weight=0.45)
+    slow2 = ReplicaEndpoint('slow2', client, prefill_weight=0.45, decode_weight=0.45)
+    r3 = ReplicaRouter([fast, slow1, slow2])
+    for _ in range(6):
+        for r in (slow1, slow2):
+            r3.on_prefill_start(r)
+            clock[0] += 1.0
+            r3.on_prefill_done(r, 500, 500)
+            clock[0] += 1.0
+            r3.on_decode_done(r, 50)
+    assert slow1.prefill_weight <= 0.50 and slow2.prefill_weight <= 0.50 and fast.prefill_weight == 1.0
+    # Engine-reported per-phase GPU rates override confounded wall-clock busy time.
+    ep1, ep2 = ReplicaEndpoint('fast', client), ReplicaEndpoint('slow', client)
+    rd = ReplicaRouter([ep1, ep2])
+    for _ in range(16):
+        rd.on_prefill_start(ep1); clock[0] += 10.0; rd.on_prefill_done(ep1, 1000, 1000, rate=18000.0); clock[0] += 10.0; rd.on_decode_done(ep1, 50, rate=80.0)
+        rd.on_prefill_start(ep2); clock[0] += 1.0; rd.on_prefill_done(ep2, 1000, 1000, rate=6000.0); clock[0] += 1.0; rd.on_decode_done(ep2, 50, rate=48.0)
+    assert ep1.prefill_weight == 1.0 and 0.45 <= ep2.prefill_weight <= 0.65
+    assert ep1.decode_weight == 1.0 and 0.65 <= ep2.decode_weight <= 0.80
+    choices = []
+    for _ in range(30):
+        endpoint, work = router.select([1] * 1000, [], 100)
+        choices.append(endpoint.name)
+        endpoint.in_flight_reqs -= 1
+        endpoint.in_flight_tokens -= 1000
+        endpoint.in_flight_prefill_tokens -= work
+        endpoint.in_flight_prefill_reqs -= 1
+    assert choices.count('a') > choices.count('b')

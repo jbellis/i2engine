@@ -12,6 +12,7 @@ struct AttentionParams {
     const int *cu_seqlens_q, *seq_ids, *start_pos;
     int batch, max_q_len, local_q_heads, local_kv_heads, kv_stride;
     int total_tokens = 0;
+    int sm_count = 0;
     size_t ws_bytes = 0;
     bool is_local, is_ring;
     const __nv_bfloat16* global_kv_pool = nullptr;

@@ -74,6 +74,7 @@ ServerConfig parse_server_args(int argc, char** argv) {
 #include "model.hpp"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <csignal>
 #include <cstring>
@@ -371,6 +372,7 @@ int run_server(const ServerConfig& config) {
         std::deque<Req> waiting, preempted;
         std::vector<Req> active;
         uint64_t generated=0, steps=0, preemptions=0; int64_t accepted_total=0;
+        double ema_prefill_work=0.0, ema_prefill_s=0.0, ema_decode_stream_toks=0.0, ema_decode_s=0.0;
         int large_cold_skips = 0;
         bool shutdown=false;
         const int admit_watermark = std::max(64, (blocks * 92) / 100);
@@ -380,7 +382,7 @@ int run_server(const ServerConfig& config) {
         };
         auto remove_active = [&](const Req& r) { active.erase(std::remove(active.begin(),active.end(),r),active.end()); };
         auto cancel = [&](const Req& r) { if (r->slot>=0) { kv.release_slot(r->slot,r->committed_tokens,0,false); r->slot=-1; } };
-        auto done = [&](const Req& r, const char* reason) { ipc.send_done(r->id,reason,static_cast<int>(r->prompt_tokens.size()),r->cached_tokens,r->emitted_tokens); };
+        auto done = [&](const Req& r, const char* reason) { ipc.send_done(r->id,reason,static_cast<int>(r->prompt_tokens.size()),r->cached_tokens,r->emitted_tokens,ema_decode_s>0.05?ema_decode_stream_toks/ema_decode_s:0.0); };
         auto commands = [&](bool idle) {
             std::vector<IpcCommand> cmds; if (idle) ipc.wait_for_commands(cmds,5); else ipc.drain_commands(cmds);
             for (auto& c:cmds) {
@@ -496,14 +498,23 @@ int run_server(const ServerConfig& config) {
             for (size_t i=0;i<packed.size();) { if (packed[i]->slot<0) { packed.erase(packed.begin()+i); items.erase(items.begin()+i); } else ++i; }
             if (!items.empty()) {
                 std::vector<int32_t> first;
+                auto t0 = std::chrono::steady_clock::now();
                 pool.run_all([&](int rank, Inkling2Worker& w) { std::vector<int32_t> result; w.serving_prefill_chunk(items,result); if (!rank) first=std::move(result); });
+                double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                if (dt_s > 0.0) {
+                    double work = 0.0;
+                    for (const auto& it : items) work += double(it.num_tokens) * (1.0 + double(it.start_pos + it.num_tokens) / 524288.0);
+                    double decay = std::exp(-dt_s / 30.0);
+                    ema_prefill_work = ema_prefill_work * decay + work;
+                    ema_prefill_s = ema_prefill_s * decay + dt_s;
+                }
                 for (size_t i=0;i<packed.size();++i) {
                     auto r=packed[i]; int take=items[i].num_tokens;
                     r->committed_tokens.insert(r->committed_tokens.end(),r->target_prefill_tokens.begin()+r->prefill_pos,r->target_prefill_tokens.begin()+r->prefill_pos+take); r->prefill_pos+=take;
                     kv.commit_full_blocks(r->slot,r->committed_tokens,r->prefill_pos);
                     if (r->prefill_pos!=static_cast<int>(r->target_prefill_tokens.size())) continue;
                     if (r->resuming_preempted_decode) { r->resuming_preempted_decode=false; r->in_decode=true; continue; }
-                    kv.save_prefill_checkpoint(r->slot,r->prompt_tokens); ipc.send_prefill_done(r->id,static_cast<int>(r->prompt_tokens.size()),r->cached_tokens); r->prefill_done_sent=true;
+                    kv.save_prefill_checkpoint(r->slot,r->prompt_tokens); ipc.send_prefill_done(r->id,static_cast<int>(r->prompt_tokens.size()),r->cached_tokens,ema_prefill_s>0.05?ema_prefill_work/ema_prefill_s:0.0); r->prefill_done_sent=true;
                     int32_t tok=first[i]; ipc.send_tokens(r->id,{tok}); r->emitted_tokens=1; ++generated;
                     if (is_stop(*r,tok) || r->emitted_tokens>=r->max_tokens) { kv.release_slot(r->slot,r->committed_tokens,static_cast<int>(r->committed_tokens.size()),true); r->slot=-1; done(r,is_stop(*r,tok)?"stop":"length"); remove_active(r); }
                     else { r->in_decode=true; r->cur_token=tok; r->cur_pos=static_cast<int>(r->prompt_tokens.size()); }
@@ -529,7 +540,14 @@ int run_server(const ServerConfig& config) {
                 for (auto& r:dec) if (r->slot>=0 && r->in_decode) { slots.push_back({r->slot,r->cur_token,r->cur_pos,r->sampling}); live.push_back(r); }
                 if (slots.empty()) break;
                 std::vector<std::vector<int32_t>> out; int64_t sum=0;
+                auto t0 = std::chrono::steady_clock::now();
                 pool.run_all([&](int rank, Inkling2Worker& w) { std::vector<std::vector<int32_t>> result; int64_t s=0; w.serving_decode_step(slots,tree,config.tree_tau,result,&s); if (!rank) { out=std::move(result); sum=s; } });
+                double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                if (dt_s > 0.0 && sum > 0) {
+                    double decay = std::exp(-dt_s / 30.0);
+                    ema_decode_stream_toks = ema_decode_stream_toks * decay + double(sum) / double(slots.size());
+                    ema_decode_s = ema_decode_s * decay + dt_s;
+                }
                 accepted_total+=sum; steps+=slots.size();
                 for (size_t i=0;i<live.size();++i) {
                     auto r=live[i]; auto& acc=out[i]; if (acc.empty()) throw std::runtime_error("decode returned no tokens");
