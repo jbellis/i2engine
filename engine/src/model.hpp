@@ -109,11 +109,11 @@ struct ProfileBreakdown {
     double moe_ms = 0.0;
     double allreduce_ms = 0.0;
     double lm_head_ms = 0.0;
-    double dfly2_draft_ms = 0.0, dfly2_verify_ms = 0.0;
+    double dfly2_draft_ms = 0.0;
     int calls = 0;
     void reset() {
-        attn_res_ms = loop_ctrl_ms = attn_proj_ms = sconv_ms = attn_core_ms = 0.0;
-        dfly2_draft_ms = dfly2_verify_ms = 0.0;
+        attn_res_ms = loop_ctrl_ms = attn_proj_ms = sconv_ms = attn_core_ms = moe_ms = allreduce_ms = lm_head_ms = 0.0;
+        dfly2_draft_ms = 0.0;
         calls = 0;
     }
 };

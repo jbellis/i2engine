@@ -296,7 +296,7 @@ int main(int argc, char** argv) {
         const auto& P = w0.prof;
         double sum = P.attn_res_ms + P.loop_ctrl_ms + P.attn_proj_ms + P.sconv_ms +
                      P.attn_core_ms + P.moe_ms + P.allreduce_ms + P.lm_head_ms +
-                     P.dfly2_draft_ms + P.dfly2_verify_ms;
+                     P.dfly2_draft_ms;
         auto pct = [&](double v) { return sum > 0.0 ? (100.0 * v / sum) : 0.0; };
         std::fprintf(stderr,
             "PROFILE (rank0, last iter, calls=%d, sum=%.1f ms):\n"
@@ -309,7 +309,6 @@ int main(int argc, char** argv) {
             "  allreduce    : %7.1f ms (%4.1f%%)\n"
             "  lm_head      : %7.1f ms (%4.1f%%)\n"
             "  dfly2_draft  : %7.1f ms (%4.1f%%)\n"
-            "  dfly2_verify : %7.1f ms (%4.1f%%)\n"
             ,
             P.calls, sum,
             P.moe_ms, pct(P.moe_ms),
@@ -320,8 +319,7 @@ int main(int argc, char** argv) {
             P.loop_ctrl_ms, pct(P.loop_ctrl_ms),
             P.allreduce_ms, pct(P.allreduce_ms),
             P.lm_head_ms, pct(P.lm_head_ms),
-            P.dfly2_draft_ms, pct(P.dfly2_draft_ms),
-            P.dfly2_verify_ms, pct(P.dfly2_verify_ms));
+            P.dfly2_draft_ms, pct(P.dfly2_draft_ms));
     }
 
     if (!dump_out.empty()) {
