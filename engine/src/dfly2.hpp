@@ -73,6 +73,11 @@ public:
                      int32_t* top64_ids, float* top64_probs, CublasCtx& cublas,
                      cudaStream_t stream, DFly2DebugTaps* taps = nullptr,
                      DualGpuComm* comm = nullptr, const float* peer_lm_logits = nullptr);
+    void draft_tree(int batch, int tree_size, const int32_t* anchors,
+                    const __nv_bfloat16* previous_hidden, const int32_t* slot_ids,
+                    const int32_t* ctx_lens, const DFly2TargetKvView& target,
+                    int32_t* out_tokens, int32_t* out_parent, int32_t* out_depth,
+                    CublasCtx& cublas, cudaStream_t stream, DualGpuComm* comm = nullptr);
     void clear();
     const float* c_logits_ptr() const { return c_logits_; }
 private:
@@ -98,6 +103,17 @@ private:
     float *c_top_vals_ = nullptr, *c_merged_vals_ = nullptr, *c_split_vals_ = nullptr;
     int32_t *c_top_ids_ = nullptr, *c_merged_ids_ = nullptr, *c_split_ids_ = nullptr;
     int32_t* c_tokens_ = nullptr;
+    int max_beam_m_ = 0;
+    __nv_bfloat16 *c_tree_blk_k_ = nullptr, *c_tree_blk_v_ = nullptr;
+    int32_t *t_cand_tok_ = nullptr, *t_cand_parent_ = nullptr, *t_cand_depth_ = nullptr;
+    float* t_cand_score_ = nullptr;
+    int32_t *t_beam_cand_[2] = {}, *t_beam_tok_ = nullptr, *t_beam_anc_[2] = {};
+    float *t_beam_score_[2] = {};
+    float *t_top4_v_ = nullptr, *t_top4_logp_ = nullptr, *t_lse_max_ = nullptr, *t_lse_sum_ = nullptr;
+    int32_t *t_top4_i_ = nullptr, *t_top4_gid_ = nullptr;
+    float2* t_split_ms_ = nullptr;
+    float* t_split_v4_ = nullptr;
+    int32_t* t_split_i4_ = nullptr;
 };
 
 // `peer_logits` is an optional directly addressable second vocabulary shard;

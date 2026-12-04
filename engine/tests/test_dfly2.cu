@@ -217,6 +217,7 @@ static void golden_test(const std::string& path,const std::string& directory,con
     cudaStream_t stream; CUDA_CHECK(cudaStreamCreate(&stream));
     i2m::CublasCtx c; c.init(0,stream); c.enable_autotune=false;
     i2m::DFly2DraftEngine engine; engine.init(directory,0,1,0,2,stream);
+    bool tested_tree1=false, tested_tree2=false;
     for(uint32_t ci=0;ci<cases;++ci) {
         int B=read_u32(f), len=read_u32(f);
         if(read_u32(f)!=H || read_u32(f)!=8 || read_u32(f)!=128 || read_u32(f)!=8 || B<1 || B>2 || len<0) throw std::runtime_error("bad golden dimensions");
@@ -296,7 +297,37 @@ static void golden_test(const std::string& path,const std::string& directory,con
             std::printf("W4 logits cosine=%.9f draft IDs %d/%d\n",cosine,same,B);
             if(!(cosine>0.995)) throw std::runtime_error("W4 logit cosine below tolerance");
         }
-
+        if(ci+1!=cases) engine.init_w4_lm_head(head.p,v.local_vocab,stream);
+        const int tree_k=B==1?16:8;
+        DeviceArray<int32_t> tree_tokens(size_t(B)*tree_k), tree_parent(size_t(B)*tree_k), tree_depth(size_t(B)*tree_k);
+        engine.draft_tree(B,tree_k,danchors.p,dprev.p,dslots.p,dlens.p,v,tree_tokens.p,tree_parent.p,tree_depth.p,c,stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        cudaGraph_t graph=nullptr; cudaGraphExec_t exec=nullptr;
+        CUDA_CHECK(cudaStreamBeginCapture(stream,cudaStreamCaptureModeThreadLocal));
+        engine.draft_tree(B,tree_k,danchors.p,dprev.p,dslots.p,dlens.p,v,tree_tokens.p,tree_parent.p,tree_depth.p,c,stream);
+        CUDA_CHECK(cudaStreamEndCapture(stream,&graph));
+        CUDA_CHECK(cudaGraphInstantiate(&exec,graph,0));
+        CUDA_CHECK(cudaGraphLaunch(exec,stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(cudaGraphExecDestroy(exec)); CUDA_CHECK(cudaGraphDestroy(graph));
+        std::vector<int32_t> toks(size_t(B)*tree_k), parents(toks.size()), depths(toks.size());
+        tree_tokens.download(toks.data(),toks.size()); tree_parent.download(parents.data(),parents.size()); tree_depth.download(depths.data(),depths.size());
+        int hist[8]={};
+        for(int b=0;b<B;++b) {
+            int off=b*tree_k;
+            if(parents[off]!=-1 || depths[off]!=0 || toks[off]!=anchors[b]) throw std::runtime_error("invalid tree root");
+            ++hist[0];
+            for(int q=1;q<tree_k;++q) {
+                int p=parents[off+q],d=depths[off+q],id=toks[off+q];
+                if(p<0 || p>=q || d<1 || d>7 || d!=depths[off+p]+1 || id<0 || id>=vocab) throw std::runtime_error("invalid tree node");
+                for(int j=1;j<q;++j) if(parents[off+j]==p && toks[off+j]==id) throw std::runtime_error("duplicate tree siblings");
+                ++hist[d];
+            }
+        }
+        std::printf("tree B=%d K=%d depth histogram:",B,tree_k);for(int n:hist)std::printf(" %d",n);std::puts("");
+        if(B==1)tested_tree1=true;else tested_tree2=true;
+        if(ci+1!=cases) engine.init(directory,0,1,0,2,stream);
     }
+    if(!tested_tree1 || !tested_tree2) throw std::runtime_error("golden fixture missing B=1 or B=2 tree case");
     CUDA_CHECK(cudaStreamSynchronize(stream)); c.destroy(0); CUDA_CHECK(cudaStreamDestroy(stream));
 }
