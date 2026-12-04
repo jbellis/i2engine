@@ -39,8 +39,8 @@ int global_decode_splits(int B, int kv_bucket, int local_kv_heads, int sm_count)
     const int sm = sm_count > 0 ? sm_count : 96;
     const int max_s = kv_bucket >= 4 ? 64 : (kv_bucket == 3 ? 32 : (kv_bucket == 2 ? 16 : 8));
     const int min_b4 = std::clamp(10 + sm / 8, 12, 32);
-    const int min_s = std::clamp(kv_bucket >= 4 ? min_b4 : (kv_bucket == 3 ? min_b4 / 2 : (kv_bucket == 2 ? std::max(4, min_b4 / 4) : 2)), 1, max_s);
-    const int target_ctas = kv_bucket >= 2 ? std::clamp(sm * 5, 192, 768) : std::clamp(sm * 2, 128, 384);
+    const int min_s = std::clamp(B <= 2 ? (kv_bucket >= 4 ? min_b4 : (kv_bucket == 3 ? min_b4 / 2 : (kv_bucket == 2 ? std::max(4, min_b4 / 4) : 2))) : (kv_bucket >= 4 ? 4 : (kv_bucket == 3 ? 2 : 1)), 1, max_s);
+    const int target_ctas = kv_bucket >= 4 ? std::clamp(sm * 5, 256, 864) : (kv_bucket >= 2 ? std::clamp(sm * 4, 192, 680) : std::clamp(sm * 2, 128, 384));
     const int base_ctas = std::max(1, B * local_kv_heads);
     return std::clamp((target_ctas + base_ctas - 1) / base_ctas, min_s, max_s);
 }
@@ -48,6 +48,7 @@ int local_decode_splits(int B, int local_kv_heads, int sm_count) {
     const int sm = sm_count > 0 ? sm_count : 96;
     const int target_ctas = std::clamp((sm * 3) / 2, 64, 256);
     const int base_ctas = std::max(1, B * local_kv_heads);
+    if (base_ctas * 4 >= sm * 3) return 1;
     return std::clamp((target_ctas + base_ctas - 1) / base_ctas, 1, 8);
 }
 
@@ -693,6 +694,7 @@ void Inkling2Worker::init(const std::string& model_dir, int dev, int tp_sz, int 
         CUDA_CHECK(cudaStreamSynchronize(stream));
         if (spec_mode == SpecMode::DFly2) {
             dfly2_.init(draft_model_dir, device, tp_size, tp_rank, max_batch, stream);
+            dfly2_.init_fp8_lm_head(lm_head_w, weights.local_vocab, stream);
         }
     }
 

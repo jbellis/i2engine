@@ -58,9 +58,10 @@ __global__ void route_masks(const int* ids,uint8_t* masks,int t,int rank,int tp,
     if(token<t){unsigned mask=0;for(int k=0;k<8;++k){int id=ids[token*8+k];if(id>=0 && id%tp==rank && id/tp<ne) mask|=1u<<k;}masks[token]=uint8_t(mask);}
 }
 
-__global__ void route_pack_fused(const int* ids,const float* weights,int p,int rank,int tp,int ne,MoeWorkspace w) {
+__global__ void route_pack_fused(const int* ids,const float* weights,int p,int rank,int tp,int ne,int tile_m,MoeWorkspace w) {
     __shared__ int counts[128], offsets[129], cursors[128];
-    __shared__ unsigned masks[128];
+    __shared__ int warp_counts[8][128];
+    __shared__ unsigned masks[256];
     int tid=threadIdx.x;
     if(tid<ne) counts[tid]=0;
     if(tid<p/8) masks[tid]=0;
@@ -92,7 +93,34 @@ __global__ void route_pack_fused(const int* ids,const float* weights,int p,int r
         if(!tid) { offsets[ne]=total; w.expert_offsets[ne]=offsets[ne]; *w.num_active=na; }
     }
     __syncthreads();
-    for(int i=tid;i<p;i+=256) {
+    if(tile_m>0) {
+        if(tid==0) {
+            int tiles=0;
+            for(int e=0;e<ne;++e) for(int k=0;k<counts[e];k+=tile_m) {
+                w.tile_expert[tiles]=e; w.tile_base[tiles]=offsets[e]+k;
+                w.tile_len[tiles++]=min(tile_m,counts[e]-k);
+            }
+            *w.num_tiles=tiles;
+        }
+        int lane=tid%32, warp=tid/32;
+        for(int base=0;base<p;base+=256) {
+            for(int j=tid;j<8*128;j+=256) reinterpret_cast<int*>(warp_counts)[j]=0;
+            __syncthreads();
+            int i=base+tid, id=i<p?ids[i]:-1;
+            int e=(id>=0 && id%tp==rank && id/tp<ne)?id/tp:-1;
+            unsigned same=__match_any_sync(0xffffffffu,e);
+            if(e>=0 && lane==__ffs(same)-1) warp_counts[warp][e]=__popc(same);
+            __syncthreads();
+            if(e>=0) {
+                int prior=0; for(int j=0;j<warp;++j) prior+=warp_counts[j][e];
+                int o=cursors[e]+prior+__popc(same & ((1u<<lane)-1));
+                w.sorted_token_ids[o]=i/8; w.sorted_expert_ids[o]=e; w.sorted_weights[o]=weights[i]; w.sorted_slot_ids[o]=i;
+            }
+            __syncthreads();
+            if(tid<ne) { int n=0; for(int j=0;j<8;++j) n+=warp_counts[j][tid]; cursors[tid]+=n; }
+            __syncthreads();
+        }
+    } else for(int i=tid;i<p;i+=256) {
         int id=ids[i];
         if(id>=0 && id%tp==rank && id/tp<ne) {
             int e=id/tp, o=atomicAdd(&cursors[e],1);
@@ -426,7 +454,7 @@ __global__ void cast_out(float* a,__nv_bfloat16* out,int64_t n) {
 void launch_moe(const __nv_bfloat16* x,const int* ids,const float* rw,__nv_bfloat16* out,int t,int rank,int tp,int ne,const MoeWeights& w,const MoeWorkspace& ws,cudaStream_t stream,bool skip_cast_out,bool det_w2,bool moe_bf16) {
     if(t<=0 || ne<=0) return;
     int p=t*8;
-    if(p<=1024 && ne<=128) route_pack_fused<<<1,256,0,stream>>>(ids,rw,p,rank,tp,ne,ws);
+    if(p<=2048 && ne<=128) route_pack_fused<<<1,256,0,stream>>>(ids,rw,p,rank,tp,ne,t>128 ? 32 : 0,ws);
     else {
         int chunks=(p+255)/256;
         chunk_histogram<<<chunks,256,ne*sizeof(int),stream>>>(ids,p,rank,tp,ne,ws.chunk_counts);

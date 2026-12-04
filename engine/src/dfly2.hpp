@@ -69,6 +69,7 @@ public:
               int max_batch, cudaStream_t stream);
     bool uses_shortlist() const { return shortlist_enabled_ && short_k_local_ > 0; }
     void init_w4_lm_head(const __nv_bfloat16* lm_head_w, int local_vocab, cudaStream_t stream);
+    void init_fp8_lm_head(const __nv_bfloat16* lm_head_w, int local_vocab, cudaStream_t stream);
     void stage_a(int batch, const int32_t* anchors, const __nv_bfloat16* previous_hidden,
                  const DFly2TargetKvView& target, __nv_bfloat16* result,
                  CublasCtx& cublas, cudaStream_t stream);
@@ -92,11 +93,13 @@ public:
     const float* c_logits_ptr() const { return c_logits_; }
 private:
     friend void dfly2_test_fp8_linear(const __nv_bfloat16*,const __nv_bfloat16*,__nv_bfloat16*,int,int,int,cudaStream_t);
-    void linear_fp8(int M,const __nv_bfloat16* A,const Fp8Matrix& W,__nv_bfloat16* C,CublasCtx& c,cudaStream_t stream,bool defer_row_scale=false);
+    void linear_fp8(int M,const __nv_bfloat16* A,const Fp8Matrix& W,__nv_bfloat16* C,CublasCtx& c,cudaStream_t stream,bool defer_row_scale=false,bool skip_amax=false);
     void pack_fp8(Fp8Matrix& dst,const __nv_bfloat16* src,int N,int K,cudaStream_t stream);
     int sm_count_ = 0;
     bool use_fp8_weights_ = false, fp8_autotune_ = false;
     Fp8Matrix fp8_eh_proj_, fp8_b_qrgkv_[3], fp8_b_wo_[3], fp8_b_gate_up_[3], fp8_b_down_[3], fp8_c_mega_wh_, fp8_c_mega_we_, fp8_c_out_;
+    Fp8Matrix fp8_lm_head_{};
+    const __nv_bfloat16* fp8_lm_head_src_ = nullptr;
     uint8_t* fp8_act_buf_ = nullptr;
     __nv_bfloat16* fp8_out_buf_ = nullptr;
     float *d_fp8_inv448_ = nullptr, *d_fp8_act_scale_ = nullptr;

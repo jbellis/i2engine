@@ -239,10 +239,10 @@ def test_hardware_replica_plans():
     rig = [gpu(0, 20, 8.9, 9001), gpu(1, 47.79, 12, 14001), gpu(2, 15.99, 8.6, 7001), gpu(3, 47.79, 12, 14001)]
     specs = plan_replicas(rig, 100)
     assert [(s['devices'], s['tp'], s['max_batch'], s['prefill_chunk']) for s in specs] == [
-        ('1', 1, 24, 4096), ('3', 1, 24, 4096), ('0,2', 2, 18, 2048),
+        ('1', 1, 32, 4096), ('3', 1, 32, 4096), ('0,2', 2, 18, 2048),
     ]
-    assert specs[0]['soft_prompt_cap'] is None and specs[2]['soft_prompt_cap'] == 65536
-    assert 0.40 <= specs[2]['prefill_weight'] <= 0.50 and 0.75 <= specs[2]['decode_weight'] <= 0.90
+    assert specs[0]['soft_prompt_cap'] is None and specs[2]['soft_prompt_cap'] == 32768
+    assert 0.34 <= specs[2]['prefill_weight'] <= 0.42 and 0.60 <= specs[2]['decode_weight'] <= 0.72
     assert [(s['cpu_kv_gb'], s['cpu_tail_slots']) for s in specs] == [(12.0, 64), (12.0, 64), (8.0, 96)]
     h100 = plan_replicas([gpu(0, 80, 9), gpu(1, 24, 8.9, 10501), gpu(2, 24, 8.9, 10501)], 128)
     assert [(s['devices'], s['tp'], s['max_batch'], s['soft_prompt_cap']) for s in h100] == [
@@ -255,7 +255,7 @@ def test_hardware_replica_plans():
     mixed4 = plan_replicas([gpu(0, 24, 8.6), gpu(1, 24, 8.9), gpu(2, 24, 8.6), gpu(3, 24, 8.9)])
     assert [s['devices'] for s in mixed4] == ['1,3', '0,2']
     explicit = plan_replicas(rig, 100, explicit_groups=[['1', '3'], ['0', '2']])
-    assert [(s['devices'], s['tp'], s['max_batch']) for s in explicit] == [('1,3', 2, 24), ('0,2', 2, 18)]
+    assert [(s['devices'], s['tp'], s['max_batch']) for s in explicit] == [('1,3', 2, 32), ('0,2', 2, 18)]
     constrained = plan_replicas(rig, 24)
     assert all(a['cpu_kv_gb'] < b['cpu_kv_gb'] and a['cpu_tail_slots'] < b['cpu_tail_slots'] for a, b in zip(constrained, specs))
     assert sum(s['cpu_kv_gb'] + s['cpu_tail_slots'] * 0.093 for s in constrained) <= 18.5
@@ -427,7 +427,7 @@ def test_unconditional_fp8_replica_cache_planning_and_engine_args():
 
     gpus = [serve.GpuInfo(i, 48 * 1024, 12) for i in range(2)]
     specs = serve.plan_replicas(gpus, 256, host_ram_gb=32)
-    assert [(spec['devices'], spec['max_batch']) for spec in specs] == [('0', 24), ('1', 24)]
+    assert [(spec['devices'], spec['max_batch']) for spec in specs] == [('0', 32), ('1', 32)]
     used = sum(spec['cpu_kv_gb'] + .093 * spec['cpu_tail_slots'] for spec in specs)
     assert used <= 32
     assert 32 - used < .03
@@ -437,7 +437,7 @@ def test_unconditional_fp8_replica_cache_planning_and_engine_args():
            serve.GpuInfo(2, int(15.99 * 1024), 8.6),
            serve.GpuInfo(3, int(47.79 * 1024), 12)]
     planned = serve.plan_replicas(rig, 100)
-    assert [(spec['devices'], spec['max_batch']) for spec in planned] == [('1', 24), ('3', 24), ('0,2', 18)]
+    assert [(spec['devices'], spec['max_batch']) for spec in planned] == [('1', 32), ('3', 32), ('0,2', 18)]
 
     manager = serve.EngineSubprocessManager()
     assert '--kv-fp8' not in manager.args

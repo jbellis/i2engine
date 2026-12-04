@@ -18,6 +18,25 @@
 namespace i2m { void dfly2_test_w4_projection(const __nv_bfloat16*,const __nv_bfloat16*,float*,int,int,cudaStream_t); }
 namespace i2m { void dfly2_test_fp8_linear(const __nv_bfloat16*,const __nv_bfloat16*,__nv_bfloat16*,int,int,int,cudaStream_t); }
 namespace i2m { void dfly2_test_stage_b_mma(const __nv_bfloat16*,const __nv_bfloat16*,DFly2TargetKvView,const int32_t*,const int32_t*,int,int,int,float*,float2*,float*,float2*,cudaStream_t); }
+namespace i2m { void dfly2_test_shortlist_fp8(const __nv_bfloat16*,const __nv_bfloat16*,const int32_t*,int,int,int,int,float*,float*,cudaStream_t); }
+static void fp8_shortlist_lm_head_test() {
+ constexpr int H=2304,N=64,K=64,B=2;uint32_t state=12345;
+ auto rnd=[&](){state=state*1664525u+1013904223u;return float(int(state>>8)%20001-10000)/10000.f;};
+ std::vector<__nv_bfloat16> weights(size_t(N)*H),x(size_t(B)*4*H);
+ for(auto& v:weights)v=__float2bfloat16(rnd());for(auto& v:x)v=__float2bfloat16(rnd());
+ std::vector<int32_t> ids(B*K);for(int i=0;i<B*K;++i)ids[i]=i%K;ids[7]=-1;
+ __nv_bfloat16 *dw,*dx;int32_t* di;float *dr,*df;
+ CUDA_CHECK(cudaMalloc(&dw,weights.size()*sizeof(*dw)));CUDA_CHECK(cudaMalloc(&dx,x.size()*sizeof(*dx)));CUDA_CHECK(cudaMalloc(&di,ids.size()*sizeof(*di)));CUDA_CHECK(cudaMalloc(&dr,B*4*K*sizeof(float)));CUDA_CHECK(cudaMalloc(&df,B*4*K*sizeof(float)));
+ CUDA_CHECK(cudaMemcpy(dw,weights.data(),weights.size()*sizeof(*dw),cudaMemcpyHostToDevice));CUDA_CHECK(cudaMemcpy(dx,x.data(),x.size()*sizeof(*dx),cudaMemcpyHostToDevice));CUDA_CHECK(cudaMemcpy(di,ids.data(),ids.size()*sizeof(*di),cudaMemcpyHostToDevice));
+ for(int w=1;w<=4;++w){
+  i2m::dfly2_test_shortlist_fp8(dx,dw,di,B,w,K,N,dr,df,0);
+  std::vector<float> a(B*w*K),b(B*w*K);CUDA_CHECK(cudaMemcpy(a.data(),dr,a.size()*sizeof(float),cudaMemcpyDeviceToHost));CUDA_CHECK(cudaMemcpy(b.data(),df,b.size()*sizeof(float),cudaMemcpyDeviceToHost));
+  double dot=0,aa=0,bb=0;float err=0;
+  for(int row=0;row<B*w;++row)for(int k=0;k<K;++k){int i=row*K+k;if(ids[(row/w)*K+k]<0){if(a[i]!=-INFINITY || b[i]!=-INFINITY)throw std::runtime_error("FP8 shortlist invalid id");continue;}dot+=double(a[i])*b[i];aa+=double(a[i])*a[i];bb+=double(b[i])*b[i];err=std::max(err,std::abs(a[i]-b[i]));}
+  double cosine=dot/std::sqrt(aa*bb);std::printf("FP8 shortlist width=%d cosine=%.8f maxerr=%g\n",w,cosine,err);if(!(cosine>0.999 && err<3.f))throw std::runtime_error("FP8 shortlist parity failed");
+ }
+ CUDA_CHECK(cudaFree(dw));CUDA_CHECK(cudaFree(dx));CUDA_CHECK(cudaFree(di));CUDA_CHECK(cudaFree(dr));CUDA_CHECK(cudaFree(df));
+}
 static void stage_b_mma_test() {
     for(auto c : {std::tuple{0,2,64},std::tuple{0,2,1500},std::tuple{1,1,64},std::tuple{1,2,1025},std::tuple{1,2,4113},std::tuple{1,1,65536}}) {
         auto [layer,batch,len]=c; constexpr int splits=8, stride=32, heads=3, ring=1056;
@@ -178,6 +197,7 @@ static void residual_statistical_test(float temperature,float top_p,int qk) {
 
 static void golden_test(const std::string&, const std::string&, const std::string&);
 int main(int argc, char** argv) {
+    fp8_shortlist_lm_head_test();
     stage_b_mma_test();
     fp8_linear_test();
     w4_projection_test();

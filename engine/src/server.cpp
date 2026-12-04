@@ -754,7 +754,9 @@ int run_server(const ServerConfig& config) {
                     for (auto& r : dec) if (r->slot >= 0 && r->in_decode) ++active_dec;
                     const char* fixed = std::getenv("I2M_DFLY2_SERVE_FIXED_K");
                     int fixed_k = fixed ? std::atoi(fixed) : 0;
-                    int dfly_k = fixed_k > 0 ? fixed_k : active_dec <= 6 ? 8 : active_dec <= 12 ? 7 : 6;
+                    int dfly_k = fixed_k > 0 ? fixed_k
+                               : (config.devices.size() > 1 ? (active_dec <= 2 ? 7 : 6)
+                                                            : (active_dec <= 6 ? 8 : active_dec <= 16 ? 7 : 6));
                     tree = std::min(config.gamma + 1, dfly_k);
                 }
                 for (auto& r:dec) if (r->slot>=0) tree=std::min(tree,max_ctx-r->cur_pos);

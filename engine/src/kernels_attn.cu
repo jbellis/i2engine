@@ -73,6 +73,31 @@ __device__ __forceinline__ const uint8_t* kv_address_fp8(const AttentionParams& 
     return reinterpret_cast<const uint8_t*>(value ? p.v_cache : p.k_cache) + (size_t(p.seq_ids[b]) * p.kv_stride + index) * dim + head * 128 + col;
 }
 
+__device__ __forceinline__ void issue_any_tile_fp8_async(const AttentionParams& p, int b, int kvh, int base,
+                                                           int n, uint8_t (*sk)[128], uint8_t (*sv)[128]) {
+    for (int i=threadIdx.x; i<n*8; i+=blockDim.x) {
+        int kr=i>>3, col=(i&7)*16, pos=base+kr;
+        cp_async_cg_16(&sk[kr][col],kv_address_fp8(p,b,pos,kvh,col,false));
+        cp_async_cg_16(&sv[kr][col],kv_address_fp8(p,b,pos,kvh,col,true));
+    }
+    cp_async_commit();
+}
+
+__device__ __forceinline__ void unpack_any_tile_fp8(int n, const uint8_t (*sk_fp8)[128],
+                                                      const uint8_t (*sv_fp8)[128],
+                                                      __nv_bfloat16 (*sk)[136], __nv_bfloat16 (*sv)[136]) {
+    for (int i=threadIdx.x; i<16*16; i+=blockDim.x) {
+        int kr=i>>4, col=(i&15)*8;
+        uint4 k=make_uint4(0,0,0,0), v=k;
+        if (kr<n) {
+            k=fp8x8_e4m3_to_f16x8(*reinterpret_cast<const uint2*>(&sk_fp8[kr][col]));
+            v=fp8x8_e4m3_to_f16x8(*reinterpret_cast<const uint2*>(&sv_fp8[kr][col]));
+        }
+        *reinterpret_cast<uint4*>(&sk[kr][col])=k;
+        *reinterpret_cast<uint4*>(&sv[kr][col])=v;
+    }
+}
+
 __device__ __forceinline__ float4 unpack(uint2 x) {
     return make_float4(__bfloat162float(__ushort_as_bfloat16(x.x & 0xffff)),
                        __bfloat162float(__ushort_as_bfloat16(x.x >> 16)),
@@ -369,22 +394,14 @@ __global__ void attention_tensor(AttentionParams p, int splits, float* tmp) {
         firsts[row]=p.is_local ? max(0,draft ? p.start_pos[b]-1024 : positions[row]-1023) : 0;
         lasts[row]=draft ? p.start_pos[b]+7 : positions[row];
     }
+    issue_any_tile_fp8_async(p,b,kvh,far_end,min(16,end-far_end),sk_fp8[0],sv_fp8[0]);
+    cp_async_wait0(); __syncthreads();
     for (int base=far_end; base<end; base+=16) {
         auto sk=skbuf[0]; auto sv=svbuf[0];
         int nk=min(16,end-base), dlo=p.start_pos[b]+(tree ? 0 : qstart)-(base+15);
-        for (int i = tid; i < 16*16; i += 64) {
-            int kr = i/16, col = i%16;
-            uint4 k = make_uint4(0,0,0,0), v = k;
-            if (kr < nk) {
-                int pos = base+kr;
-                {
-                    k = fp8x8_e4m3_to_f16x8(*reinterpret_cast<const uint2*>(kv_address_fp8(p,b,pos,kvh,col*8,false)));
-                    v = fp8x8_e4m3_to_f16x8(*reinterpret_cast<const uint2*>(kv_address_fp8(p,b,pos,kvh,col*8,true)));
-                }
-            }
-            *reinterpret_cast<uint4*>(&sk[kr][col*8]) = k;
-            *reinterpret_cast<uint4*>(&sv[kr][col*8]) = v;
-        }
+        int stage=((base-far_end)/16)&1;
+        if (base+16<end) issue_any_tile_fp8_async(p,b,kvh,base+16,min(16,end-base-16),sk_fp8[1-stage],sv_fp8[1-stage]);
+        unpack_any_tile_fp8(nk,sk_fp8[stage],sv_fp8[stage],sk,sv);
         bool need_rel = !draft && dlo < 1024 && dlo+22 >= 0;
         if (need_rel) for (int i = tid; i < 24*2; i += 64) {
             int dr = i/2, dist = dlo+dr;
@@ -470,6 +487,7 @@ __global__ void attention_tensor(AttentionParams p, int splits, float* tmp) {
             mma_attn(o[dt][0],o[dt][1],o[dt][2],o[dt][3],a0,a1,a2,a3,b0,b1,o[dt][0],o[dt][1],o[dt][2],o[dt][3]);
             mma_attn(o[dt+1][0],o[dt+1][1],o[dt+1][2],o[dt+1][3],a0,a1,a2,a3,b2,b3,o[dt+1][0],o[dt+1][1],o[dt+1][2],o[dt+1][3]);
         }
+        if (base+16<end) cp_async_wait0();
         __syncthreads();
     }
     }

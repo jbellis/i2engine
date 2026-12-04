@@ -840,19 +840,20 @@ def plan_replicas(gpus, avail_ram_gib=None, explicit_groups=None, host_ram_gb=No
         util, reserve = (.95, .35) if vram < 20 else (.94, .60)
         head = max(.8, vram * util - reserve - (22.3 if tp == 1 else 11.9))
         slot = .097 if tp == 1 else .054
-        batch = max(4, min(32 if head >= 40 else 24, math.ceil(head * .30 / slot / 2) * 2))
+        batch = max(4, min(32 if head >= 20 else 24, math.ceil(head * .30 / slot / 2) * 2))
         estimates.append(int(max(.5, head - batch * slot) * tp * 1024 / 0.5 * 32))
         scores = [factors(g) for g in group]
         pw, dw = min(x[0] for x in scores), min(x[1] for x in scores)
         if tp == 2:
-            pw *= 1.15 if round(group[0].compute_cap, 1) == round(group[1].compute_cap, 1) and vram >= 20 else .95
-            dw *= 1.75 if vram >= 20 else 1.70
+            same_cc = round(group[0].compute_cap, 1) == round(group[1].compute_cap, 1)
+            pw *= 1.15 if same_cc and vram >= 20 else (.95 if same_cc else .80)
+            dw *= 1.75 if same_cc and vram >= 20 else (1.70 if same_cc else 1.35)
         priors.append((pw, dw))
         specs.append(dict(tp=tp, devices=','.join(str(g.index) for g in group), max_batch=batch, prefill_chunk=4096 if head >= 5 else 2048, gpu_mem_util=util, gpu_reserve_gb=reserve))
     if not specs:
         return []
     for spec, estimate, (pw, dw) in zip(specs, estimates, priors):
-        cap = max(8192, min(65536, int(estimate * .33 // 1024) * 1024)) if estimate < max(estimates) * .5 and estimate < 260000 else None
+        cap = max(8192, min(32768, int(estimate * .15 // 1024) * 1024)) if estimate < max(estimates) * .5 and estimate < 260000 else None
         spec['soft_prompt_cap'] = cap
         spec['prefill_weight'] = round(max(.15, pw / max(p[0] for p in priors)), 3)
         spec['decode_weight'] = round(max(.15, dw / max(p[1] for p in priors)), 3)
