@@ -163,3 +163,7 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID ./engine/build/i2m_engine \
   --mode tp2 --dev0 0 --dev1 1 --suite short --also-long0 --dump-out /tmp/out.json
 .venv/bin/python bench/verify_outputs.py --ref bench/vllm_reference.json --cand /tmp/out.json
 ```
+
+## License
+
+Apache License 2.0 — see [LICENSE](LICENSE).

@@ -2,6 +2,7 @@
 name = "i2engine"
 version = "0.1.0"
 description = "High-throughput C++20/CUDA Inkling-2-Mini inference engine and OpenAI serving backend"
+license = { file = "LICENSE" }
 requires-python = ">=3.12,<3.14"
 dependencies = ["aiohttp", "jinja2", "tokenizers"]
 
