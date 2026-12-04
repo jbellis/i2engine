@@ -696,10 +696,23 @@ def test_warm_spillover_and_graduation():
     # Short warm prompt can spill from an overloaded large replica onto an idle smaller replica if within cap.
     assert choose(best_cap=500000, alt_cap=120000, best_tokens=200000, best_reqs=10,
                   alt_reqs=0, best_soft=None, alt_soft=32768, length=8000, match_tokens=6000)[0] == 'alt'
-    # Spilling a shared prefix records matched_hash on the destination so subsequent fan-out sees both warm.
+    # Spilling a longer prompt does NOT mark the intermediate matched prefix on the destination
+    # (engine checkpoints only save prompt/completion endpoints, never intermediate prefixes).
     name, _, router, mh = choose(best_cap=500000, alt_cap=500000, best_tokens=40000, best_reqs=6,
                                  alt_reqs=0, best_soft=None, length=8000, match_tokens=4096)
-    assert name == 'alt' and router.hash_to_replicas[mh] == {0, 1}
+    assert name == 'alt' and router.hash_to_replicas[mh] == {0}
+    # KV admission wait: 100k warm prompt blocked behind an active 100k req on a 150k pool spills to idle peer.
+    assert choose(best_cap=150000, alt_cap=150000, best_tokens=100000, best_reqs=1,
+                  alt_tokens=0, alt_reqs=0, best_soft=None, alt_soft=None,
+                  length=100000, match_tokens=100000)[0] == 'alt'
+    # When the incoming warm prompt fits under the 92% KV admission watermark, it stays sticky.
+    assert choose(best_cap=150000, alt_cap=150000, best_tokens=50000, best_reqs=1,
+                  alt_tokens=0, alt_reqs=0, best_soft=None, alt_soft=None,
+                  length=80000, match_tokens=80000)[0] == 'best'
+    # When both replicas are equally KV-admission-blocked, stay sticky on the warm home replica.
+    assert choose(best_cap=150000, alt_cap=150000, best_tokens=100000, best_reqs=1,
+                  alt_tokens=100000, alt_reqs=1, best_soft=None, alt_soft=None,
+                  length=100000, match_tokens=100000)[0] == 'best'
     # Batch-queue oversubscription spills to a less-loaded replica.
     ep_s = ReplicaEndpoint('small', client(110000, 10), soft_prompt_cap=36000, in_flight_reqs=11, in_flight_tokens=60000)
     ep_b = ReplicaEndpoint('big', client(512000, 24), in_flight_reqs=0, in_flight_tokens=0)

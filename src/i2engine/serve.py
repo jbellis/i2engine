@@ -412,17 +412,12 @@ class ReplicaRouter:
                          if int((r.client.ready or {}).get('gpu_kv_tokens') or 0) >= max_kv]
         matches = {i: 0 for i, _ in connected}
         remaining = set(matches)
-        matched_hash = None
         # Only prompt/completion endpoints are indexed, so shared system prefixes
         # never trigger false stickiness while true Turn 2+ continuations always match.
         for k in range(len(hashes) - 1, -1, -1):
-            hits = self.hash_to_replicas.get(hashes[k], set()) & remaining
-            if hits:
-                if matched_hash is None:
-                    matched_hash = hashes[k]
-                for i in hits:
-                    matches[i] = (k + 1) * 32
-                    remaining.remove(i)
+            for i in self.hash_to_replicas.get(hashes[k], set()) & remaining:
+                matches[i] = (k + 1) * 32
+                remaining.remove(i)
             if not remaining:
                 break
         now = time.monotonic()
@@ -459,6 +454,15 @@ class ReplicaRouter:
             kv_waves = (r.in_flight_tokens + length) / max(1, capacity)
             if kv_waves > .85:
                 kv_s += 12.0 * (kv_waves - .85) ** 2
+            if r.in_flight_reqs > 0:
+                admit_cap = max(1.0, capacity * .92)
+                projected = r.in_flight_tokens + length + 256 * (r.in_flight_reqs + 1)
+                if projected > admit_cap:
+                    excess = projected - admit_cap
+                    avg_req_kv = max(256.0, r.in_flight_tokens / r.in_flight_reqs + 256.0)
+                    need_done = min(float(r.in_flight_reqs), max(1.0, excess / avg_req_kv))
+                    active_pool = min(float(r.in_flight_reqs), float(max_batch), max(1.0, admit_cap / avg_req_kv))
+                    kv_s += (need_done / (active_pool + 1.0)) * (30.0 / r.decode_weight)
             return ttft_s + decode_s + sticky_s + hysteresis_s + kv_s, -m, r.in_flight_reqs, i
 
         best_i, best = min(connected, key=score)
@@ -466,8 +470,6 @@ class ReplicaRouter:
         prefill_work = uncached * (1.0 + length / 524288.0)
         if hashes:
             self._record_hash(hashes[-1], best_i)
-        if matched_hash is not None and matches[best_i] < max_match and (not hashes or matched_hash != hashes[-1]):
-            self._record_hash(matched_hash, best_i)
         if best.sticky_ts > 0.0:
             best.sticky_work *= math.exp(-max(0.0, now - best.sticky_ts) / 180.0)
         best.sticky_ts = now
