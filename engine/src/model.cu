@@ -897,7 +897,8 @@ void Inkling2Worker::init(const std::string& model_dir, int dev, int tp_sz, int 
         CUDA_CHECK(cudaStreamSynchronize(stream));
         if (spec_mode == SpecMode::DFly2) {
             dfly2_.init(draft_model_dir, device, tp_size, tp_rank, max_batch, stream);
-            dfly2_.init_w4_lm_head(lm_head_w, weights.local_vocab, stream);
+            if (dfly2_linear_mode() || !dfly2_.uses_shortlist())
+                dfly2_.init_w4_lm_head(lm_head_w, weights.local_vocab, stream);
         }
         else if (!dflash2_.init(draft_model_dir, device, tp_size, tp_rank, max_batch, max_batch, stream)) throw std::runtime_error("DFlash2 init failed");
     }
@@ -2433,7 +2434,7 @@ GenMetrics run_coordinated_generation(
             const bool beam_tree=workers[0]->spec_mode == SpecMode::DFly2 && !dfly2_linear_mode();
             const int gamma=std::min(workers[0]->dfly2_gamma,room-1);
             const int env_k=dfly2_env_tree_size();
-            const int target_k=env_k>0 ? env_k : (A<=2 ? 16 : 8);
+            const int target_k=env_k>0 ? env_k : (A<=2 ? 16 : 7);
             if(beam_tree && workers[0]->max_tokens/A<2) throw std::runtime_error("DFly2 tree exceeds token capacity");
             const int K=beam_tree ? std::max(2,std::min({target_k,16,room,workers[0]->max_tokens/A})) : gamma+1;
             const int draft_stride=workers[0]->spec_mode == SpecMode::DFlash2 ? 7 : gamma;
@@ -2456,7 +2457,7 @@ GenMetrics run_coordinated_generation(
                     view.l23_global_layer_idx=w->visit_global_idx[47]; view.max_blocks_per_seq=w->max_blocks_per_seq;
                     view.embed_w=w->embed_w; view.embed_norm_w=w->embed_norm_w; view.lm_head_w=w->lm_head_w;
                     view.local_vocab=w->weights.local_vocab; view.vocab_offset=w->weights.vocab_offset; view.unpadded_vocab=w->cfg.unpadded_vocab_size;
-                    if(beam_tree) w->dfly2_.draft_tree(A,K,w->d_dfly2_anchors,w->buf_dfly2_previous,w->d_dfly2_slots,w->d_dfly2_lengths,view,w->d_tree_tokens,w->d_tree_parent,w->d_tree_depth,w->cublas,w->stream,w->comm);
+                    if(beam_tree) w->dfly2_.draft_tree(A,K,w->d_dfly2_anchors,w->buf_dfly2_previous,w->d_dfly2_slots,w->d_dfly2_lengths,view,w->d_tree_tokens,w->d_tree_parent,w->d_tree_depth,w->cublas,w->stream,w->comm,K>8?1.5f:1.25f);
                     else w->dfly2_.draft_block(A,gamma,w->d_dfly2_anchors,w->buf_dfly2_previous,w->d_dfly2_slots,w->d_dfly2_lengths,view,w->d_dfly2_temps,w->d_dfly2_seeds,w->d_dfly2_steps,w->d_dfly2_ids,w->d_dfly2_topids,w->d_dfly2_probs,w->cublas,w->stream,nullptr,w->comm,nullptr);
                 } else {
                     w->dflash2_.draft_block(A,w->d_dfly2_slots,w->d_dfly2_anchors,w->d_dfly2_lengths,w->embed_w,w->embed_norm_w,w->lm_head_w,w->weights.vocab_offset,w->weights.local_vocab,w->d_dfly2_temps,w->d_dfly2_seeds,w->d_dfly2_steps,w->d_dfly2_ids,w->d_dfly2_topids,w->d_dfly2_probs,w->comm,w->stream);
@@ -3035,7 +3036,7 @@ void Inkling2Worker::serving_decode_step(const std::vector<DecodeSlot>& active, 
                 view.l23_global_layer_idx=visit_global_idx[47]; view.max_blocks_per_seq=max_blocks_per_seq;
                 view.embed_w=embed_w; view.embed_norm_w=embed_norm_w; view.lm_head_w=lm_head_w;
                 view.local_vocab=weights.local_vocab; view.vocab_offset=weights.vocab_offset; view.unpadded_vocab=cfg.unpadded_vocab_size;
-                dfly2_.draft_tree(B,tree_size,d_serve_in,buf_dfly2_previous,d_serve_in+max_batch,d_serve_in+2*max_batch,view,d_tree_tokens,d_tree_parent,d_tree_depth,cublas,stream,comm);
+                dfly2_.draft_tree(B,tree_size,d_serve_in,buf_dfly2_previous,d_serve_in+max_batch,d_serve_in+2*max_batch,view,d_tree_tokens,d_tree_parent,d_tree_depth,cublas,stream,comm,tree_tau);
                 launch_dspark_build_tree_meta(d_tree_parent,d_tree_mask,d_tree_lag,B,tree_size,stream);
                 const int n=B*tree_size;
                 CUDA_CHECK(cudaMemcpyAsync(h_out_ids,d_tree_tokens,size_t(n)*sizeof(int32_t),cudaMemcpyDeviceToHost,stream));

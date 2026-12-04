@@ -2,6 +2,8 @@
 #include "server.hpp"
 
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <sstream>
@@ -720,6 +722,17 @@ int run_server(const ServerConfig& config) {
                 if (dec.empty()) break;
                 for (auto& r:dec) if (r->slot>=0 && r->cur_pos>=max_ctx) { kv.release_slot(r->slot,r->committed_tokens,static_cast<int>(r->committed_tokens.size()),true); r->slot=-1; done(r,"length"); remove_active(r); }
                 int tree=(spec_mode == SpecMode::DFly2 || spec_mode == SpecMode::DFlash2) ? config.gamma + 1 : (spec_mode == SpecMode::None ? 1 : config.tree_size);
+                if (spec_mode == SpecMode::DFly2) {
+                    const char* linear = std::getenv("I2M_DFLY2_LINEAR");
+                    if (!linear || std::strcmp(linear, "1") != 0) {
+                        int active_dec = 0;
+                        for (auto& r : dec) if (r->slot >= 0 && r->in_decode) ++active_dec;
+                        const char* fixed = std::getenv("I2M_DFLY2_SERVE_FIXED_K");
+                        int fixed_k = fixed ? std::atoi(fixed) : 0;
+                        int dfly_k = fixed_k > 0 ? fixed_k : active_dec <= 6 ? 8 : active_dec <= 12 ? 7 : 6;
+                        tree = std::min(config.gamma + 1, dfly_k);
+                    }
+                }
                 for (auto& r:dec) if (r->slot>=0) tree=std::min(tree,max_ctx-r->cur_pos);
                 for (auto& r:dec) if (r->slot>=0 && !capacity(r,r->cur_pos+tree)) { ipc.send_error(r->id,"insufficient KV capacity"); cancel(r); remove_active(r); }
                 std::vector<DecodeSlot> slots; std::vector<Req> live;

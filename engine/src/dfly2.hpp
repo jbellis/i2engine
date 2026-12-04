@@ -59,6 +59,7 @@ public:
     DFly2DraftEngine& operator=(const DFly2DraftEngine&) = delete;
     void init(const std::string& directory, int device, int tp_size, int tp_rank,
               int max_batch, cudaStream_t stream);
+    bool uses_shortlist() const { return shortlist_enabled_ && short_k_local_ > 0; }
     void init_w4_lm_head(const __nv_bfloat16* lm_head_w, int local_vocab, cudaStream_t stream);
     void stage_a(int batch, const int32_t* anchors, const __nv_bfloat16* previous_hidden,
                  const DFly2TargetKvView& target, __nv_bfloat16* result,
@@ -77,7 +78,7 @@ public:
                     const __nv_bfloat16* previous_hidden, const int32_t* slot_ids,
                     const int32_t* ctx_lens, const DFly2TargetKvView& target,
                     int32_t* out_tokens, int32_t* out_parent, int32_t* out_depth,
-                    CublasCtx& cublas, cudaStream_t stream, DualGpuComm* comm = nullptr);
+                    CublasCtx& cublas, cudaStream_t stream, DualGpuComm* comm = nullptr, float tau_rank = 1.0f);
     void clear();
     const float* c_logits_ptr() const { return c_logits_; }
 private:
