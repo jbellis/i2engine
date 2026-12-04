@@ -273,7 +273,11 @@ struct Inkling2Worker {
     int32_t *d_state_max_tokens=nullptr, *d_state_active_sids=nullptr;
     int64_t* d_state_accept_total=nullptr;
     int32_t* h_state_sync=nullptr;
-    struct ServingStepGraphKey { int B, tree_size, kv_bucket; float tau; bool compute_argmax; };
+    float *h_serve_temps=nullptr, *d_serve_temps=nullptr;
+    uint64_t *h_serve_seeds=nullptr, *d_serve_seeds=nullptr;
+    int32_t *d_tree_children=nullptr, *d_tree_num_children=nullptr, *d_fast_stoch_out=nullptr, *h_fast_stoch_out=nullptr;
+    SamplingRow* d_final_sampling_rows=nullptr;
+    struct ServingStepGraphKey { int B, tree_size, kv_bucket; float tau; bool compute_argmax, fast_stochastic; };
     struct ServingStepGraphEntry { ServingStepGraphKey key; int hits = 0; cudaGraphExec_t exec = nullptr; };
     std::vector<ServingStepGraphEntry> serving_step_graphs;
     struct FullStepGraphKey { int B, tree_size, kv_bucket; float tau; };
