@@ -2434,7 +2434,7 @@ GenMetrics run_coordinated_generation(
             const bool beam_tree=workers[0]->spec_mode == SpecMode::DFly2 && !dfly2_linear_mode();
             const int gamma=std::min(workers[0]->dfly2_gamma,room-1);
             const int env_k=dfly2_env_tree_size();
-            const int target_k=env_k>0 ? env_k : (A<=2 ? 16 : 7);
+            const int target_k=env_k>0 ? env_k : (A<=2 ? 16 : 8);
             if(beam_tree && workers[0]->max_tokens/A<2) throw std::runtime_error("DFly2 tree exceeds token capacity");
             const int K=beam_tree ? std::max(2,std::min({target_k,16,room,workers[0]->max_tokens/A})) : gamma+1;
             const int draft_stride=workers[0]->spec_mode == SpecMode::DFlash2 ? 7 : gamma;

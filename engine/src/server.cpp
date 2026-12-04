@@ -739,11 +739,17 @@ int run_server(const ServerConfig& config) {
                 for (auto& r:dec) if (r->slot>=0 && r->in_decode) { slots.push_back({r->slot,r->cur_token,r->cur_pos,r->sampling}); live.push_back(r); }
                 if (slots.empty()) break;
                 std::vector<std::vector<int32_t>> out; int64_t sum=0;
+                float serving_tau=config.tree_tau;
+                if(spec_mode==SpecMode::DFly2) {
+                    const char* override_tau=std::getenv("I2M_DFLY2_SERVE_TAU");
+                    serving_tau=override_tau ? parse_float(override_tau) : 1.20f;
+                    if(serving_tau<=0.f) throw std::runtime_error("invalid I2M_DFLY2_SERVE_TAU");
+                }
                 float dec_ms = 0.0f;
                 double tdc0 = prof_on ? Prof::now_ms() : 0;
                 pool.run_all([&](int rank, Inkling2Worker& w) {
                     if (!rank) CUDA_CHECK(cudaEventRecord(decode_ev[0], w.stream));
-                    std::vector<std::vector<int32_t>> result; int64_t s=0; w.serving_decode_step(slots,tree,config.tree_tau,result,&s);
+                    std::vector<std::vector<int32_t>> result; int64_t s=0; w.serving_decode_step(slots,tree,serving_tau,result,&s);
                     if (!rank) {
                         CUDA_CHECK(cudaEventRecord(decode_ev[1], w.stream));
                         CUDA_CHECK(cudaEventSynchronize(decode_ev[1]));

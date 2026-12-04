@@ -13,6 +13,26 @@
 #include "../src/sampling_math.hpp"
 
 namespace i2m { void dfly2_test_w4_projection(const __nv_bfloat16*,const __nv_bfloat16*,float*,int,int,cudaStream_t); }
+namespace i2m { void dfly2_test_fp8_linear(const __nv_bfloat16*,const __nv_bfloat16*,__nv_bfloat16*,int,int,int,cudaStream_t); }
+static void fp8_linear_test() {
+    int device,major,minor;CUDA_CHECK(cudaGetDevice(&device));CUDA_CHECK(cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,device));CUDA_CHECK(cudaDeviceGetAttribute(&minor,cudaDevAttrComputeCapabilityMinor,device));
+    for(auto shape : {std::pair{2304,2304},std::pair{8600,2304},std::pair{2304,2688}}) {
+        int N=shape.first,K=shape.second; constexpr int maxM=48;
+        std::vector<__nv_bfloat16> w(size_t(N)*K),a(size_t(maxM)*K);uint32_t state=12345;
+        auto random_value=[&](){state=state*1664525u+1013904223u;return float(int(state>>8)%20001-10000)/10000.f;};
+        for(auto& x:w)x=__float2bfloat16(random_value());for(auto& x:a)x=__float2bfloat16(random_value());
+        __nv_bfloat16 *dw,*da,*dc;CUDA_CHECK(cudaMalloc(&dw,w.size()*sizeof(*dw)));CUDA_CHECK(cudaMalloc(&da,a.size()*sizeof(*da)));CUDA_CHECK(cudaMalloc(&dc,size_t(maxM)*N*sizeof(*dc)));
+        CUDA_CHECK(cudaMemcpy(dw,w.data(),w.size()*sizeof(*dw),cudaMemcpyHostToDevice));CUDA_CHECK(cudaMemcpy(da,a.data(),a.size()*sizeof(*da),cudaMemcpyHostToDevice));
+        for(int M:{1,2,4,8,9,16,24,48}) {
+            if(M>8 && major*10+minor<89)continue;
+            i2m::dfly2_test_fp8_linear(dw,da,dc,M,N,K,0);std::vector<__nv_bfloat16> got(size_t(M)*N);CUDA_CHECK(cudaMemcpy(got.data(),dc,got.size()*sizeof(*dc),cudaMemcpyDeviceToHost));
+            double dot=0,aa=0,bb=0;
+            for(int m=0;m<M;++m)for(int n=0;n<N;++n){float ref=0;for(int k=0;k<K;++k)ref+=__bfloat162float(a[size_t(m)*K+k])*__bfloat162float(w[size_t(n)*K+k]);float v=__bfloat162float(got[size_t(m)*N+n]);dot+=double(ref)*v;aa+=double(ref)*ref;bb+=double(v)*v;}
+            double cosine=dot/std::sqrt(aa*bb);std::printf("FP8 M=%d N=%d K=%d cosine=%.8f\n",M,N,K,cosine);if(!(cosine>0.998))throw std::runtime_error("FP8 linear cosine below tolerance");
+        }
+        CUDA_CHECK(cudaFree(dw));CUDA_CHECK(cudaFree(da));CUDA_CHECK(cudaFree(dc));
+    }
+}
 static void w4_projection_test() {
     constexpr int H=2304, V=31, B=9;
     std::vector<__nv_bfloat16> w(size_t(V)*H),x(size_t(B)*H);
@@ -124,6 +144,7 @@ static void residual_statistical_test(float temperature,float top_p,int qk) {
 
 static void golden_test(const std::string&, const std::string&, const std::string&);
 int main(int argc, char** argv) {
+    fp8_linear_test();
     w4_projection_test();
     for(float t : {0.6f,1.0f}) for(float p : {0.9f,1.0f}) for(int qk : {16,64}) residual_statistical_test(t,p,qk);
     std::string golden, dfly, model;
@@ -198,7 +219,9 @@ static bool compare_tap(const char* label,const std::vector<float>& got,const st
     }
     double cosine=dot/std::sqrt(a*b);
     std::printf("%s cosine=%.9f max_abs_err=%.9g\n",label,cosine,err);
-    return cosine>0.999;
+    int dev,major,minor;CUDA_CHECK(cudaGetDevice(&dev));CUDA_CHECK(cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,dev));CUDA_CHECK(cudaDeviceGetAttribute(&minor,cudaDevAttrComputeCapabilityMinor,dev));
+    const char* env=std::getenv("I2M_DFLY2_FP8_WEIGHTS");bool fp8=major*10+minor>=89 && (!env || std::strcmp(env,"0")!=0);
+    return cosine>(fp8?0.980:0.999);
 }
 static void golden_test(const std::string& path,const std::string& directory,const std::string& model_dir) {
     constexpr int H=2304, K=1024, stride=1056, planes=18, vocab=200058;

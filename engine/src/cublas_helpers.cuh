@@ -70,6 +70,21 @@ struct CachedLtPlan {
     bool valid = false;
 };
 
+struct Fp8GemmCacheKey {
+    int M, N, K, lda, ldb, ldc;
+    const float *a_scale, *b_scale;
+    bool fast_accum;
+    bool operator==(const Fp8GemmCacheKey&) const = default;
+};
+struct Fp8GemmCacheHash {
+    size_t operator()(const Fp8GemmCacheKey& k) const noexcept {
+        size_t h=GemmCacheHash{}({k.M,k.N,k.K,k.lda,k.ldb,k.ldc,false});
+        for (auto x : {reinterpret_cast<size_t>(k.a_scale), reinterpret_cast<size_t>(k.b_scale), size_t(k.fast_accum)})
+            h ^= x + 0x9e3779b97f4a7c15ULL + (h<<6) + (h>>2);
+        return h;
+    }
+};
+
 struct CublasCtx {
     cublasHandle_t handle = nullptr;
     cublasLtHandle_t lt_handle = nullptr;
@@ -80,6 +95,7 @@ struct CublasCtx {
     cudaEvent_t ev0 = nullptr;
     cudaEvent_t ev1 = nullptr;
     mutable std::unordered_map<GemmCacheKey, CachedLtPlan, GemmCacheHash> plan_cache;
+    mutable std::unordered_map<Fp8GemmCacheKey, CachedLtPlan, Fp8GemmCacheHash> fp8_plan_cache;
 
     void init(int dev, cudaStream_t s) {
         CUDA_CHECK(cudaSetDevice(dev));
@@ -102,6 +118,14 @@ struct CublasCtx {
             if (kv.second.c_desc) cublasLtMatrixLayoutDestroy(kv.second.c_desc);
         }
         plan_cache.clear();
+        for (auto& kv : fp8_plan_cache) {
+            auto& p=kv.second;
+            if(p.op_desc) cublasLtMatmulDescDestroy(p.op_desc);
+            if(p.a_desc) cublasLtMatrixLayoutDestroy(p.a_desc);
+            if(p.b_desc) cublasLtMatrixLayoutDestroy(p.b_desc);
+            if(p.c_desc) cublasLtMatrixLayoutDestroy(p.c_desc);
+        }
+        fp8_plan_cache.clear();
         if (ev0) cudaEventDestroy(ev0);
         if (ev1) cudaEventDestroy(ev1);
         ev0 = ev1 = nullptr;
@@ -112,6 +136,76 @@ struct CublasCtx {
         lt_handle = nullptr;
         handle = nullptr;
         stream = nullptr;
+    }
+
+    bool gemm_fp8_nt(int M,int N,int K,const uint8_t* A,int lda,const uint8_t* B,int ldb,
+                     __nv_bfloat16* C,int ldc,const float* a_scale,const float* b_scale,
+                     bool allow_tune=true) const {
+        for (int fast=1;fast>=0;--fast) {
+            Fp8GemmCacheKey key{M,N,K,lda,ldb,ldc,a_scale,b_scale,bool(fast)};
+            auto it=fp8_plan_cache.find(key);
+            if(it==fp8_plan_cache.end()) {
+                CachedLtPlan p{};
+                cublasOperation_t trans=CUBLAS_OP_T, normal=CUBLAS_OP_N;
+                int8_t fast_value=fast;
+                bool ok=cublasLtMatmulDescCreate(&p.op_desc,CUBLAS_COMPUTE_32F,CUDA_R_32F)==CUBLAS_STATUS_SUCCESS &&
+                    cublasLtMatmulDescSetAttribute(p.op_desc,CUBLASLT_MATMUL_DESC_TRANSA,&trans,sizeof(trans))==CUBLAS_STATUS_SUCCESS &&
+                    cublasLtMatmulDescSetAttribute(p.op_desc,CUBLASLT_MATMUL_DESC_TRANSB,&normal,sizeof(normal))==CUBLAS_STATUS_SUCCESS &&
+                    cublasLtMatmulDescSetAttribute(p.op_desc,CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,&b_scale,sizeof(b_scale))==CUBLAS_STATUS_SUCCESS &&
+                    cublasLtMatmulDescSetAttribute(p.op_desc,CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,&a_scale,sizeof(a_scale))==CUBLAS_STATUS_SUCCESS &&
+                    cublasLtMatmulDescSetAttribute(p.op_desc,CUBLASLT_MATMUL_DESC_FAST_ACCUM,&fast_value,sizeof(fast_value))==CUBLAS_STATUS_SUCCESS &&
+                    cublasLtMatrixLayoutCreate(&p.a_desc,CUDA_R_8F_E4M3,K,N,ldb)==CUBLAS_STATUS_SUCCESS &&
+                    cublasLtMatrixLayoutCreate(&p.b_desc,CUDA_R_8F_E4M3,K,M,lda)==CUBLAS_STATUS_SUCCESS &&
+                    cublasLtMatrixLayoutCreate(&p.c_desc,CUDA_R_16BF,N,M,ldc)==CUBLAS_STATUS_SUCCESS;
+                if(ok) {
+                    cublasLtMatmulPreference_t pref=nullptr;
+                    CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&pref));
+                    CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(pref,CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,&workspace_size,sizeof(workspace_size)));
+                    cublasLtMatmulHeuristicResult_t results[64]{}; int count=0;
+                    ok=cublasLtMatmulAlgoGetHeuristic(lt_handle,p.op_desc,p.a_desc,p.b_desc,p.c_desc,p.c_desc,pref,64,results,&count)==CUBLAS_STATUS_SUCCESS && count>0 && results[0].state==CUBLAS_STATUS_SUCCESS;
+                    cublasLtMatmulPreferenceDestroy(pref);
+                    if(ok) {
+                        p.algo=results[0].algo;p.valid=true;
+                        cudaStreamCaptureStatus cap=cudaStreamCaptureStatusNone;
+                        CUDA_CHECK(cudaStreamIsCapturing(stream,&cap));
+                        bool hot=M==16||M==32||M==48||M==64||M==80||M==96||M==128;
+                        if(enable_autotune && allow_tune && hot && cap==cudaStreamCaptureStatusNone) {
+                            std::vector<cublasLtMatmulAlgo_t> candidates;
+                            for(int i=0;i<count;++i) if(results[i].state==CUBLAS_STATUS_SUCCESS && results[i].workspaceSize<=workspace_size) candidates.push_back(results[i].algo);
+                            for(int i=0;i<std::min(count,12);++i) {
+                                int supported=0; size_t sz=0;
+                                if(cublasLtMatmulAlgoCapGetAttribute(&results[i].algo,CUBLASLT_ALGO_CAP_SPLITK_SUPPORT,&supported,sizeof(supported),&sz)!=CUBLAS_STATUS_SUCCESS || !supported) continue;
+                                for(int split : {2,3,4,6,8,12,16}) {
+                                    auto algo=results[i].algo;
+                                    if(cublasLtMatmulAlgoConfigSetAttribute(&algo,CUBLASLT_ALGO_CONFIG_SPLITK_NUM,&split,sizeof(split))!=CUBLAS_STATUS_SUCCESS) continue;
+                                    int reduction=CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+                                    cublasLtMatmulAlgoConfigSetAttribute(&algo,CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,&reduction,sizeof(reduction));
+                                    cublasLtMatmulHeuristicResult_t check{};
+                                    if(cublasLtMatmulAlgoCheck(lt_handle,p.op_desc,p.a_desc,p.b_desc,p.c_desc,p.c_desc,&algo,&check)==CUBLAS_STATUS_SUCCESS && check.state==CUBLAS_STATUS_SUCCESS && check.workspaceSize<=workspace_size) candidates.push_back(algo);
+                                }
+                            }
+                            const float one=1.f,zero=0.f; float best=1e30f;
+                            for(const auto& algo:candidates) {
+                                auto run=[&] {return cublasLtMatmul(lt_handle,p.op_desc,&one,B,p.a_desc,A,p.b_desc,&zero,C,p.c_desc,C,p.c_desc,&algo,workspace,workspace_size,stream);};
+                                if(run()!=CUBLAS_STATUS_SUCCESS) continue;
+                                CUDA_CHECK(cudaEventRecord(ev0,stream));
+                                bool valid=true; for(int i=0;i<8;++i) if(run()!=CUBLAS_STATUS_SUCCESS) {valid=false;break;}
+                                if(!valid) continue;
+                                CUDA_CHECK(cudaEventRecord(ev1,stream)); CUDA_CHECK(cudaEventSynchronize(ev1));
+                                float ms; CUDA_CHECK(cudaEventElapsedTime(&ms,ev0,ev1));
+                                if(ms<best) {best=ms;p.algo=algo;}
+                            }
+                        }
+                    }
+                }
+                it=fp8_plan_cache.emplace(key,p).first;
+            }
+            const auto& p=it->second;
+            if(!p.valid) continue;
+            const float one=1.f, zero=0.f;
+            return cublasLtMatmul(lt_handle,p.op_desc,&one,B,p.a_desc,A,p.b_desc,&zero,C,p.c_desc,C,p.c_desc,&p.algo,workspace,workspace_size,stream)==CUBLAS_STATUS_SUCCESS;
+        }
+        return false;
     }
 
     const CachedLtPlan* get_or_tune_plan(

@@ -49,6 +49,14 @@ struct DFly2DebugTaps {
     float *stage_a_h = nullptr, *stage_b_h = nullptr, *stage_c_h_corr = nullptr;
     float *draft_top1_logit = nullptr;
 };
+struct Fp8Matrix {
+    uint8_t* data = nullptr;
+    float *row_scales = nullptr, *row_scales_448 = nullptr;
+    int N = 0, N_pad = 0, K = 0;
+    Fp8Matrix slice_rows(int off,int rows) const {
+        return {data+size_t(off)*K,row_scales+off,row_scales_448+off,rows,(rows+15)&~15,K};
+    }
+};
 // Persistent storage for the first stage of the draft network. All temporary
 // buffers are allocated by init rather than during graph capture.
 class DFly2DraftEngine {
@@ -82,6 +90,22 @@ public:
     void clear();
     const float* c_logits_ptr() const { return c_logits_; }
 private:
+    friend void dfly2_test_fp8_linear(const __nv_bfloat16*,const __nv_bfloat16*,__nv_bfloat16*,int,int,int,cudaStream_t);
+    void linear_fp8(int M,const __nv_bfloat16* A,const Fp8Matrix& W,__nv_bfloat16* C,CublasCtx& c,cudaStream_t stream,bool defer_row_scale=false);
+    void pack_fp8(Fp8Matrix& dst,const __nv_bfloat16* src,int N,int K,cudaStream_t stream);
+    bool use_fp8_weights_ = false, fp8_autotune_ = false;
+    Fp8Matrix fp8_eh_proj_, fp8_b_qrgkv_[3], fp8_b_wo_[3], fp8_b_gate_up_[3], fp8_b_down_[3], fp8_c_mega_wh_, fp8_c_mega_we_, fp8_c_out_;
+    uint8_t* fp8_act_buf_ = nullptr;
+    __nv_bfloat16* fp8_out_buf_ = nullptr;
+    float *d_fp8_inv448_ = nullptr, *d_fp8_act_scale_ = nullptr;
+    unsigned* d_fp8_act_amax_ = nullptr;
+    struct DraftTreeGraphEntry {
+        std::vector<uintptr_t> key;
+        cudaGraphExec_t exec = nullptr;
+        int warmup_hits = 0;
+    };
+    void clear_draft_tree_graphs();
+    std::vector<DraftTreeGraphEntry> draft_tree_graphs_;
     DFly2Weights weights_;
     int device_ = -1, max_batch_ = 0, tp_size_ = 1, tp_rank_ = 0;
     __nv_bfloat16 *embed_ = nullptr, *enorm_ = nullptr, *hnorm_ = nullptr;
