@@ -6,6 +6,8 @@
 #include "cublas_helpers.cuh"
 #include "cuda_utils.cuh"
 #include "dspark_kernels.cuh"
+#include "dfly2.hpp"
+#include "dflash2.hpp"
 #include "kernels_attn.cuh"
 #include "kernels_core.cuh"
 #include "kernels_moe.cuh"
@@ -16,6 +18,8 @@
 #include <vector>
 
 namespace i2m {
+
+enum class SpecMode { None, DSpark, DFly2, DFlash2 };
 
 struct SamplingParams {
     float temperature = 0.0f;
@@ -130,10 +134,12 @@ struct ProfileBreakdown {
     double lm_head_ms = 0.0;
     double dspark_ctx_ms = 0.0;
     double dspark_draft_ms = 0.0;
+    double dfly2_draft_ms = 0.0, dfly2_verify_ms = 0.0, dflash2_draft_ms = 0.0;
     int calls = 0;
     void reset() {
         attn_res_ms = loop_ctrl_ms = attn_proj_ms = sconv_ms = attn_core_ms = 0.0;
         moe_ms = allreduce_ms = lm_head_ms = dspark_ctx_ms = dspark_draft_ms = 0.0;
+        dfly2_draft_ms = dfly2_verify_ms = dflash2_draft_ms = 0.0;
         calls = 0;
     }
 };
@@ -148,6 +154,19 @@ struct Inkling2Worker {
     static constexpr int kSconvStride = kSconvRing + kMaxTreeSize;
 
     int markov_top_l = 128;
+    SpecMode spec_mode = SpecMode::DSpark;
+    std::string draft_model_dir;
+    int dfly2_gamma = 7;
+    DFly2DraftEngine dfly2_;
+    DFlash2DraftEngine dflash2_;
+    int32_t *h_lin_ids = nullptr, *h_lin_topids = nullptr, *d_res_q_ids = nullptr;
+    float *h_lin_probs = nullptr, *d_res_q_probs = nullptr;
+    bf16* buf_prev_hidden_normed = nullptr;
+    bf16* buf_dfly2_previous = nullptr;
+    float *d_dfly2_temps = nullptr, *d_dfly2_top_ps = nullptr, *d_dfly2_probs = nullptr;
+    int32_t *d_dfly2_anchors = nullptr, *d_dfly2_slots = nullptr, *d_dfly2_lengths = nullptr;
+    int32_t *d_dfly2_ids = nullptr, *d_dfly2_topids = nullptr, *d_dfly2_emitted = nullptr;
+    uint64_t *d_dfly2_seeds = nullptr, *d_dfly2_steps = nullptr;
     bool det_w2 = true;
     bool moe_bf16 = true;
     bool sconv_vec4 = true;

@@ -1,4 +1,5 @@
 #include "../src/sampling_math.hpp"
+#include "../src/dfly2_sampling.hpp"
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -59,4 +60,27 @@ int main() {
     }
     tv=0;for(int i=0;i<5;++i)tv+=std::abs(double(counts[i])/n-p[i]);tv*=0.5;
     assert(tv<0.01);std::printf("FP32 gumbel: TV %.6f\n",tv);
+    // Rejection and residual sampling preserve each target marginal, including
+    // target support outside the draft and a nucleus-truncated target.
+    for (const std::vector<double>& target_row : {
+             std::vector<double>{0.1, 0.2, 0.3, 0.4},
+             std::vector<double>{0.0, 0.0, 3.0/7.0, 4.0/7.0}}) {
+        const std::vector<double> draft_row{0.5, 0.5, 0.0, 0.0};
+        std::array<int, 4> observed{};
+        constexpr int trials = 100000;
+        for (int trial = 0; trial < trials; ++trial) {
+            int proposal = rng_u01(91, trial, 100) < 0.5 ? 0 : 1;
+            auto result = dfly2_verify_reference({target_row, target_row},
+                                                  {draft_row}, {proposal}, 42, trial);
+            ++observed[result.accepted ? proposal : result.token];
+        }
+        for (int id = 0; id < 4; ++id)
+            assert(std::abs(double(observed[id])/trials - target_row[id]) < 0.01);
+    }
+    {
+        const std::vector<double> p{0.0, 1.0};
+        auto result = dfly2_verify_reference({p, p}, {p}, {1}, 1, 2);
+        assert(result.accepted == 1 && result.token == 1);
+    }
+
 }

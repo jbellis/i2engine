@@ -326,7 +326,7 @@ void fold_markov_head_gpu(ModelWeights& result, cudaStream_t stream) {
 
 } // namespace
 
-ModelWeights load_weights(const std::string& dir, int device, int tp, int rank, cudaStream_t stream) {
+ModelWeights load_weights(const std::string& dir, int device, int tp, int rank, cudaStream_t stream, bool load_mtp) {
     if ((tp != 1 && tp != 2) || rank < 0 || rank >= tp) {
         throw std::invalid_argument("invalid TP size/rank");
     }
@@ -341,7 +341,7 @@ ModelWeights load_weights(const std::string& dir, int device, int tp, int rank, 
 
     SafeTensorsFile target, mtp;
     target.open(dir + "/model-00001-of-00001.safetensors");
-    mtp.open(dir + "/mtp.safetensors");
+    if (load_mtp) mtp.open(dir + "/mtp.safetensors");
 
     PinnedStager stager;
 
@@ -453,7 +453,7 @@ ModelWeights load_weights(const std::string& dir, int device, int tp, int rank, 
         put(result, "message_queries", msgs.data(), msgs.size() * 4, {12, 4, 2304}, "F32", stream);
     }
 
-    fold_markov_head_gpu(result, stream);
+    if (load_mtp) fold_markov_head_gpu(result, stream);
     return result;
 }
 

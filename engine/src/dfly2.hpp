@@ -1,0 +1,109 @@
+#pragma once
+
+#include "cuda_utils.cuh"
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace i2m {
+struct CublasCtx;
+struct DualGpuComm;
+struct SamplingRow;
+void launch_sampling_residual_gumbel(const __nv_bfloat16*, const SamplingRow*, const int32_t*, const float*, int, float*, int32_t*, int, int, int, int, float, float*, int32_t*, cudaStream_t);
+
+// The device arrays are owned by this object and remain on the loading device.
+struct DFly2Tensor {
+    __nv_bfloat16* data = nullptr;
+    std::vector<int64_t> shape;
+};
+class DFly2Weights {
+public:
+    DFly2Weights() = default;
+    ~DFly2Weights();
+    DFly2Weights(const DFly2Weights&) = delete;
+    DFly2Weights& operator=(const DFly2Weights&) = delete;
+    void load(const std::string& directory, int device, int tp_size, int tp_rank,
+              cudaStream_t stream);
+    void clear();
+    const DFly2Tensor& at(const std::string& name) const { return tensors_.at(name); }
+private:
+    int device_ = -1;
+    std::unordered_map<std::string, DFly2Tensor> tensors_;
+};
+
+struct DFly2TargetKvView {
+    const __nv_bfloat16 *l20_local_k = nullptr, *l20_local_v = nullptr;
+    const __nv_bfloat16 *l22_local_k = nullptr, *l22_local_v = nullptr;
+    const __nv_bfloat16* global_kv_pool = nullptr;
+    const int32_t* block_table = nullptr;
+    int local_kv_stride = 1056, global_kv_planes = 18;
+    int l23_global_layer_idx = -1, max_blocks_per_seq = 0;
+    const __nv_bfloat16 *embed_w = nullptr, *embed_norm_w = nullptr, *lm_head_w = nullptr;
+    int local_vocab = 0, vocab_offset = 0, unpadded_vocab = 200058;
+};
+struct DFly2DebugTaps {
+    float *stage_a_h = nullptr, *stage_b_h = nullptr, *stage_c_h_corr = nullptr;
+    float *draft_top1_logit = nullptr;
+};
+// Persistent storage for the first stage of the draft network. All temporary
+// buffers are allocated by init rather than during graph capture.
+class DFly2DraftEngine {
+public:
+    DFly2DraftEngine() = default;
+    ~DFly2DraftEngine();
+    DFly2DraftEngine(const DFly2DraftEngine&) = delete;
+    DFly2DraftEngine& operator=(const DFly2DraftEngine&) = delete;
+    void init(const std::string& directory, int device, int tp_size, int tp_rank,
+              int max_batch, cudaStream_t stream);
+    void stage_a(int batch, const int32_t* anchors, const __nv_bfloat16* previous_hidden,
+                 const DFly2TargetKvView& target, __nv_bfloat16* result,
+                 CublasCtx& cublas, cudaStream_t stream);
+    void stage_b(int batch, const int32_t* slot_ids, const int32_t* ctx_lens,
+                 const DFly2TargetKvView& target, __nv_bfloat16* h,
+                 CublasCtx& cublas, cudaStream_t stream, DualGpuComm* comm = nullptr);
+    void draft_block(int batch, int gamma, const int32_t* anchors, const __nv_bfloat16* previous_hidden,
+                     const int32_t* slot_ids, const int32_t* ctx_lens,
+                     const DFly2TargetKvView& target, const float* temperatures,
+                     const uint64_t* seeds, const uint64_t* steps, int32_t* draft_ids,
+                     int32_t* top64_ids, float* top64_probs, CublasCtx& cublas,
+                     cudaStream_t stream, DFly2DebugTaps* taps = nullptr,
+                     DualGpuComm* comm = nullptr, const float* peer_lm_logits = nullptr);
+    void clear();
+    const float* c_logits_ptr() const { return c_logits_; }
+private:
+    DFly2Weights weights_;
+    int device_ = -1, max_batch_ = 0, tp_size_ = 1, tp_rank_ = 0;
+    __nv_bfloat16 *embed_ = nullptr, *enorm_ = nullptr, *hnorm_ = nullptr;
+    __nv_bfloat16 *concat_ = nullptr, *projected_ = nullptr;
+    __nv_bfloat16 *b_x_ = nullptr, *b_q_ = nullptr, *b_r_ = nullptr, *b_gate_ = nullptr;
+    __nv_bfloat16 *b_sink_ = nullptr, *b_k_ = nullptr, *b_v_ = nullptr, *b_ao_ = nullptr;
+    __nv_bfloat16 *b_up_ = nullptr, *b_mgate_ = nullptr, *b_out_ = nullptr;
+    __nv_bfloat16 *c_h_ = nullptr, *c_blk_k_ = nullptr, *c_blk_v_ = nullptr;
+    float* c_logits_ = nullptr;
+    float *c_top_vals_ = nullptr, *c_merged_vals_ = nullptr;
+    int32_t *c_top_ids_ = nullptr, *c_merged_ids_ = nullptr;
+    int32_t* c_tokens_ = nullptr;
+};
+
+// `peer_logits` is an optional directly addressable second vocabulary shard;
+// both shards have local_vocab columns and consecutive vocabulary offsets.
+// One invocation handles a complete batch, including mixed temperatures.
+void dfly2_verify_linear_block(
+    int batch, int gamma, int local_vocab, int unpadded_vocab,
+    const float* logits, const float* peer_logits, bool raw_logits,
+    const int32_t* draft_ids, const int32_t* top64_ids, const float* top64_probs,
+    const float* temperatures, const float* top_ps, const uint64_t* seeds,
+    const uint64_t* steps, int32_t* accept_lens, int32_t* emitted_tokens,
+    cudaStream_t stream);
+
+// Both ranks must call in the same order, with directly addressable peer logits.
+void dfly2_verify_linear_block_tp2(
+    int batch, int gamma, int local_vocab, int unpadded_vocab,
+    const float* logits, const float* peer_logits, bool raw_logits,
+    const int32_t* draft_ids, const int32_t* top64_ids, const float* top64_probs,
+    const float* temperatures, const float* top_ps, const uint64_t* seeds,
+    const uint64_t* steps, int32_t* accept_lens, int32_t* emitted_tokens,
+    DualGpuComm& comm, int rank, cudaStream_t stream);
+
+}

@@ -19,6 +19,9 @@ struct ServerConfig {
     std::string disk_kv_dir;
     float disk_kv_gb = 0.0f;
     int disk_tail_slots = 0;
+    std::string speculative = "dspark";
+    std::string draft_model_dir;
+    int gamma = 7;
     int tree_size = 5;
     float tree_tau = 1.0f;
 };

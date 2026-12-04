@@ -32,6 +32,8 @@ struct DualGpuComm {
     __nv_bfloat16* recv_buf[2][kSlots] = {};
     uint32_t* recv_flags[2][kSlots] = {};     // [kMaxChunks] monotonic sequence flags
     uint32_t* dev_seq_counter[2] = {};        // [1] monotonic seq counter incremented on-device (graph-safe!)
+    uint32_t* barrier_flags[2] = {};
+    uint32_t* barrier_seq[2] = {};
 
     // Small scalar/reduction mailbox (e.g. vocab-parallel argmax: up to 1024 tokens x 8 bytes)
     uint64_t* scalar_buf[2][kSlots] = {};
@@ -88,6 +90,17 @@ struct DualGpuComm {
 
         for (int r = 0; r < 2; ++r) {
             CUDA_CHECK(cudaSetDevice(devices[r]));
+            CUDA_CHECK(cudaMalloc(&barrier_seq[r], sizeof(uint32_t)));
+            CUDA_CHECK(cudaMemset(barrier_seq[r], 0, sizeof(uint32_t)));
+            if (p2p_enabled) {
+                CUDA_CHECK(cudaMalloc(&barrier_flags[r], sizeof(uint32_t)));
+                CUDA_CHECK(cudaMemset(barrier_flags[r], 0, sizeof(uint32_t)));
+            } else {
+                void* flag = nullptr;
+                CUDA_CHECK(cudaHostAlloc(&flag, sizeof(uint32_t), cudaHostAllocMapped | cudaHostAllocPortable));
+                std::memset(flag, 0, sizeof(uint32_t));
+                barrier_flags[r] = static_cast<uint32_t*>(flag);
+            }
             CUDA_CHECK(cudaMalloc(&dev_seq_counter[r], kMaxChunks * sizeof(uint32_t)));
             CUDA_CHECK(cudaMemset(dev_seq_counter[r], 0, kMaxChunks * sizeof(uint32_t)));
             for (int s = 0; s < kSlots; ++s) {
@@ -115,6 +128,12 @@ struct DualGpuComm {
     void destroy() {
         for (int r = 0; r < 2; ++r) {
             cudaSetDevice(devices[r]);
+            if (barrier_seq[r]) cudaFree(barrier_seq[r]);
+            if (barrier_flags[r]) {
+                if (p2p_enabled) cudaFree(barrier_flags[r]);
+                else cudaFreeHost(barrier_flags[r]);
+            }
+            barrier_seq[r] = barrier_flags[r] = nullptr;
             if (dev_seq_counter[r]) { cudaFree(dev_seq_counter[r]); dev_seq_counter[r] = nullptr; }
             for (int s = 0; s < kSlots; ++s) {
                 if (p2p_enabled) {
@@ -133,6 +152,9 @@ struct DualGpuComm {
         }
     }
 };
+
+// Both ranks must enqueue barriers in the same order on their respective streams.
+void launch_p2p_barrier_2gpu(DualGpuComm& comm, int rank, cudaStream_t stream);
 
 // Launches on rank `rank` (0 or 1). Both ranks must invoke this on their respective streams.
 // Performs out[i] = local_in[i] + peer_in[i] (or in-place when out == local_in).
@@ -163,6 +185,7 @@ void launch_argmax_reduce_2gpu(
 
 void launch_top4_lse_reduce_2gpu(const DualGpuComm&, int, const float*, const int32_t*, const float*, const float*, float*, int32_t*, int, cudaStream_t);
 
+void launch_top64_reduce_2gpu(const DualGpuComm&, int, const float*, const int32_t*, float*, int32_t*, int, cudaStream_t);
 void launch_top8_reduce_2gpu(const DualGpuComm&, int, const float*, const int32_t*, float*, int32_t*, int, cudaStream_t);
 
 } // namespace i2m

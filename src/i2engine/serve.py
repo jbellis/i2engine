@@ -113,10 +113,16 @@ STATE_KEY = web.AppKey('state', _AppState)
 
 
 class EngineSubprocessManager:
-    def __init__(self, model_dir=MODEL_DIR, tp=2, devices='1,3', max_batch=24, max_context=131072, prefill_chunk=2048, gpu_mem_util=0.88, cpu_kv_gb=32, cpu_tail_slots=128, tree_size=5, executable=DEFAULT_EXECUTABLE, timeout=180, gpu_reserve_gb=None, name=None, speed_weight=1.0, prefill_weight=None, decode_weight=None, soft_prompt_cap=None, disk_kv_dir=None, disk_kv_gb=0.0, disk_tail_slots=0):
+    def __init__(self, model_dir=MODEL_DIR, tp=2, devices='1,3', max_batch=24, max_context=131072, prefill_chunk=2048, gpu_mem_util=0.88, cpu_kv_gb=32, cpu_tail_slots=128, tree_size=5, executable=DEFAULT_EXECUTABLE, timeout=180, gpu_reserve_gb=None, name=None, speed_weight=1.0, prefill_weight=None, decode_weight=None, soft_prompt_cap=None, disk_kv_dir=None, disk_kv_gb=0.0, disk_tail_slots=0, speculative=None, draft_model_dir=None, gamma=None):
         self.tempdir = tempfile.TemporaryDirectory(prefix='i2m-engine-')
         self.socket = str(Path(self.tempdir.name) / 'engine.sock')
         self.args = [str(executable), '--serve', '--socket', self.socket, '--model', str(model_dir), '--tp', str(tp), '--devices', str(devices), '--max-batch', str(max_batch), '--max-context', str(max_context), '--prefill-chunk', str(prefill_chunk), '--gpu-mem-util', str(gpu_mem_util), '--cpu-kv-gb', str(cpu_kv_gb), '--cpu-tail-slots', str(cpu_tail_slots), '--tree-size', str(tree_size)]
+        if speculative is not None:
+            self.args += ['--speculative', speculative]
+        if draft_model_dir is not None:
+            self.args += ['--draft-model-dir', str(draft_model_dir)]
+        if gamma is not None:
+            self.args += ['--gamma', str(max(1, min(7, gamma)))]
         if disk_kv_dir and (disk_kv_gb > 0 or disk_tail_slots > 0):
             self.args += ['--disk-kv-dir', str(disk_kv_dir), '--disk-kv-gb', str(disk_kv_gb), '--disk-tail-slots', str(disk_tail_slots)]
         if gpu_reserve_gb is not None:
@@ -926,6 +932,9 @@ def main():
     p.add_argument('--disk-tail-slots', type=int)
     p.add_argument('--executable', default=str(DEFAULT_EXECUTABLE))
     p.add_argument('--model-dir', default=str(MODEL_DIR))
+    p.add_argument('--speculative', choices=('none', 'dspark', 'dfly2', 'dflash2'))
+    p.add_argument('--draft-model-dir')
+    p.add_argument('--gamma', type=int)
     p.add_argument('--served-model-name')
     p.add_argument('--api-key')
     p.add_argument('--host', default='0.0.0.0')
@@ -933,6 +942,8 @@ def main():
     for name, typ, default in [('tp', int, 2), ('devices', str, '1,3'), ('max-batch', int, 24), ('max-context', int, 131072), ('prefill-chunk', int, 2048), ('gpu-mem-util', float, .88), ('cpu-kv-gb', float, 32), ('cpu-tail-slots', int, 128), ('tree-size', int, 5)]:
         p.add_argument('--' + name, type=typ, default=default)
     a = p.parse_args()
+    if a.speculative in ('dfly2', 'dflash2') and not a.draft_model_dir:
+        p.error('--draft-model-dir is required for --speculative dfly2 or dflash2')
     if a.host_ram_gb is not None and (not math.isfinite(a.host_ram_gb) or a.host_ram_gb < 0):
         p.error('--host-ram-gb must be finite and non-negative')
     if not a.disk_kv_dir and (a.disk_kv_gb is not None or a.disk_tail_slots is not None):
@@ -948,7 +959,8 @@ def main():
     if a.host_ram_gb is not None and ({'cpu_kv_gb', 'cpu_tail_slots'} & explicit_flags):
         p.error('--host-ram-gb cannot be combined with --cpu-kv-gb or --cpu-tail-slots')
     defaults = {n.replace('-', '_'): getattr(a, n.replace('-', '_')) for n in names}
-    common = dict(model_dir=a.model_dir, executable=a.executable)
+    common = dict(model_dir=a.model_dir, executable=a.executable,
+                  speculative=a.speculative, draft_model_dir=a.draft_model_dir, gamma=a.gamma)
     explicit_single = any(arg == flag or arg.startswith(flag + '=') for arg in sys.argv[1:] for flag in ('--tp', '--devices', '--engine-socket'))
     replicas = a.replicas if a.replicas is not None else (None if explicit_single else 'auto')
     if a.engine_socket and replicas:

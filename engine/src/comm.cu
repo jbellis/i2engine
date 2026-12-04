@@ -14,6 +14,14 @@ __device__ __forceinline__ void st_release_sys_u32(uint32_t* ptr, uint32_t val) 
     asm volatile("st.release.sys.global.u32 [%0], %1;" : : "l"(ptr), "r"(val) : "memory");
 }
 
+__global__ void p2p_barrier_kernel(uint32_t* seq, uint32_t* peer_flag,
+                                   const uint32_t* local_flag) {
+    uint32_t next = ++*seq;
+    __threadfence_system();
+    st_release_sys_u32(peer_flag, next);
+    while (ld_acquire_sys_u32(local_flag) < next) __nanosleep(64);
+}
+
 // Per-block push-then-pull 2-GPU AllReduce for BF16 tensors.
 // Each block handles a contiguous slice of int4 (8 BF16 elements per int4):
 //   1. Push local slice to peer_recv[slot] via coalesced 128-bit posted writes.
@@ -315,7 +323,41 @@ __global__ void top8_reduce_kernel(const float* vals,const int32_t* ids,float* o
         for(int k=0;k<8;++k){out[r*8+k]=v[k];outid[r*8+k]=id[k];}}
 }
 
+__global__ void top64_reduce_kernel(const float* vals,const int32_t* ids,float* out,int32_t* outid,
+    uint64_t* peer0,uint64_t* peer1,const uint64_t* local0,const uint64_t* local1,
+    uint32_t* pf0,uint32_t* pf1,const uint32_t* lf0,const uint32_t* lf1,uint32_t* counter,int n,bool use_sleep) {
+    constexpr int flag=DualGpuComm::kMaxChunks-1; __shared__ uint32_t seq;
+    if (!threadIdx.x) seq=++counter[flag]; __syncthreads();
+    auto* peer=(seq&1)?peer1:peer0; const auto* local=(seq&1)?local1:local0;
+    auto* pf=(seq&1)?pf1:pf0; const auto* lf=(seq&1)?lf1:lf0;
+    for(int i=threadIdx.x;i<n*64;i+=blockDim.x) peer[i]=tree_pack(vals[i],uint32_t(ids[i]));
+    __threadfence_system(); __syncthreads();
+    if(!threadIdx.x){st_release_sys_u32(pf+flag,seq);while(ld_acquire_sys_u32(lf+flag)<seq){if(use_sleep)__nanosleep(64);}} __syncthreads();
+    for(int r=threadIdx.x;r<n;r+=blockDim.x) {
+        int a=0,b=0;
+        for(int k=0;k<64;++k){
+            float av=a<64?vals[r*64+a]:-INFINITY; int ai=a<64?ids[r*64+a]:-1;
+            uint64_t z=b<64?local[r*64+b]:0; float bv=b<64?__uint_as_float(uint32_t(z>>32)):-INFINITY; int bi=b<64?int(uint32_t(z)):-1;
+            bool take=a<64 && (b>=64 || (ai>=0 && (bi<0 || av>bv || (av==bv && ai<bi))));
+            out[r*64+k]=take?av:bv; outid[r*64+k]=take?ai:bi; if(take)++a;else ++b;
+        }
+    }
+    // Both peers must finish reading before either reuses a scalar slot.
+    __syncthreads();
+    if(!threadIdx.x){
+        __threadfence_system();
+        st_release_sys_u32(pf+flag,seq+1);
+        while(ld_acquire_sys_u32(lf+flag)<seq+1){if(use_sleep)__nanosleep(64);}
+        counter[flag]=seq+1;
+    }
+}
+
 } // namespace
+
+void launch_p2p_barrier_2gpu(DualGpuComm& comm, int rank, cudaStream_t stream) {
+    p2p_barrier_kernel<<<1, 1, 0, stream>>>(comm.barrier_seq[rank], comm.barrier_flags[1-rank], comm.barrier_flags[rank]);
+    CUDA_CHECK(cudaGetLastError());
+}
 
 void launch_allreduce_bf16_2gpu(
     const DualGpuComm& comm,
@@ -384,6 +426,13 @@ void launch_argmax_reduce_2gpu(
 
 void launch_top4_lse_reduce_2gpu(const DualGpuComm& c,int rank,const float* v,const int32_t* id,const float* m,const float* sum,float* out,int32_t* outid,int n,cudaStream_t stream) {
     int peer=1-rank; top4_lse_reduce_kernel<<<1,128,0,stream>>>(v,id,m,sum,out,outid,c.scalar_buf[peer][0],c.scalar_buf[peer][1],c.scalar_buf[rank][0],c.scalar_buf[rank][1],c.recv_flags[peer][0],c.recv_flags[peer][1],c.recv_flags[rank][0],c.recv_flags[rank][1],c.dev_seq_counter[rank],n,!c.p2p_enabled);
+}
+
+void launch_top64_reduce_2gpu(const DualGpuComm& c,int rank,const float* v,const int32_t* id,float* out,int32_t* outid,int n,cudaStream_t stream) {
+    int p=1-rank;
+    for(int base=0;base<n;base+=64){int count=(n-base<64)?n-base:64;
+        top64_reduce_kernel<<<1,128,0,stream>>>(v+base*64,id+base*64,out+base*64,outid+base*64,c.scalar_buf[p][0],c.scalar_buf[p][1],c.scalar_buf[rank][0],c.scalar_buf[rank][1],c.recv_flags[p][0],c.recv_flags[p][1],c.recv_flags[rank][0],c.recv_flags[rank][1],c.dev_seq_counter[rank],count,!c.p2p_enabled);
+    }
 }
 
 void launch_top8_reduce_2gpu(const DualGpuComm& c,int rank,const float* v,const int32_t* id,float* out,int32_t* outid,int n,cudaStream_t stream) {

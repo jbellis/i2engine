@@ -486,6 +486,38 @@ def test_cli_manual_cache_and_validation(monkeypatch, tmp_path):
             run(*args)
 
 
+def test_speculative_flags_forwarded_to_every_replica(monkeypatch):
+    import sys
+    import pytest
+    import i2engine.serve as serve
+    captured = []
+    monkeypatch.setattr(serve.web, 'run_app', lambda app, **kwargs: captured.append(app))
+    monkeypatch.setattr(serve, 'create_app', lambda **kwargs: kwargs)
+    monkeypatch.setattr(serve, 'auto_replica_specs', lambda *args: [])
+    monkeypatch.setattr(sys, 'argv', ['serve', '--replicas', '0|1', '--speculative', 'dfly2',
+                                      '--draft-model-dir', '/draft', '--gamma', '9'])
+    serve.main()
+    managers = captured[-1]['manager'].managers
+    for manager in managers:
+        args = manager.args
+        assert args[args.index('--speculative') + 1] == 'dfly2'
+        assert args[args.index('--draft-model-dir') + 1] == '/draft'
+        assert args[args.index('--gamma') + 1] == '7'
+        manager.tempdir.cleanup()
+    monkeypatch.setattr(sys, 'argv', ['serve', '--tp', '1', '--speculative', 'dflash2',
+                                      '--draft-model-dir', '/tmp/df2', '--gamma', '7'])
+    serve.main()
+    manager = captured[-1]['manager']
+    args = manager.args
+    assert args[args.index('--speculative') + 1] == 'dflash2'
+    assert args[args.index('--draft-model-dir') + 1] == '/tmp/df2'
+    assert args[args.index('--gamma') + 1] == '7'
+    manager.tempdir.cleanup()
+    monkeypatch.setattr(sys, 'argv', ['serve', '--tp', '1', '--speculative', 'dfly2'])
+    with pytest.raises(SystemExit):
+        serve.main()
+
+
 def test_soft_prompt_cap_spills_under_backlog():
     from types import SimpleNamespace
     from i2engine.serve import ReplicaEndpoint, ReplicaRouter
