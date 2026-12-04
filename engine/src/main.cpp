@@ -79,6 +79,7 @@ int main(int argc, char** argv) {
     bool fuse_wo_sconv = false;
     bool also_long0_check = false;
     bool profile = false;
+    i2m::JssaConfig jssa;
     std::string dp_prefill = "auto";
     bool want_dp_prefill = false;
 
@@ -88,7 +89,8 @@ int main(int argc, char** argv) {
             if (i + 1 >= argc) throw std::runtime_error("Missing arg for " + a);
             return argv[++i];
         };
-        if (a == "--model") model_dir = next();
+        if (a == "--jssa-basis" || a == "--jssa-budget" || a == "--jssa-budgets" || a == "--jssa-min-far") { jssa.parse(a,next()); }
+        else if (a == "--model") model_dir = next();
         else if (a == "--prompts") prompts_path = next();
         else if (a == "--suite") suite_name = next();
         else if (a == "--mode") mode = next();
@@ -149,6 +151,11 @@ int main(int argc, char** argv) {
     if (!pair2_tree_size) pair2_tree_size = active_prompts.size() - het_split <= 4 ? 16 : 8;
 
     int max_seq_len = (suite_name == "long" || also_long0_check) ? 6144 : 2048;
+    const int jssa_max_far = std::max(0, (max_seq_len - 1024) / 32 * 32);
+    const bool jssa_active = jssa.enabled() && jssa_max_far > jssa.min_far &&
+        std::any_of(jssa.budgets.begin(), jssa.budgets.end(), [&](int b) { return b > 0 && b < jssa_max_far; });
+    if (jssa_active && dp_prefill == "1")
+        throw std::runtime_error("--jssa-basis cannot be combined with --dp-prefill 1");
     int max_tok = (suite_name == "long" || also_long0_check) ? 4608 : 2048;
     int total_prompt_tokens = 0;
     for (const auto& prompt : active_prompts) total_prompt_tokens += static_cast<int>(prompt.token_ids.size());
@@ -158,6 +165,9 @@ int main(int argc, char** argv) {
     i2m::DualGpuComm comm, comm23;
     comm.ar_blocks = comm23.ar_blocks = ar_blocks;
     i2m::Inkling2Worker w0, w1, w2, w3, dp0, dp1;
+    if (jssa_active) std::fprintf(stderr, "JSSA enabled: %s\n", jssa.basis.c_str());
+    else if (jssa.enabled()) std::fprintf(stderr, "JSSA inactive for max_seq_len=%d (max_far=%d, min_far=%d); running dense\n", max_seq_len, jssa_max_far, jssa.min_far);
+    for (auto* w : {&w0,&w1,&w2,&w3}) { w->jssa_basis_path=jssa.basis; w->jssa_budgets=jssa.budgets; w->jssa_min_far=jssa.min_far; }
     w0.markov_top_l = w1.markov_top_l = w2.markov_top_l = w3.markov_top_l = top_l;
     w0.short_splits = w1.short_splits = w2.short_splits = w3.short_splits = short_splits;
     w0.tail_max_a = w1.tail_max_a = w2.tail_max_a = w3.tail_max_a = tail_max_a;
@@ -182,7 +192,7 @@ int main(int argc, char** argv) {
         w0.init(model_dir, dev0, 2, 0, &comm, max_b, max_seq_len, max_tok);
         t1.join();
         bool enough_memory = true;
-        if (dp_prefill != "0" && (dp_prefill == "1" || (active_prompts.size() >= 2 && total_prompt_tokens > max_tok))) {
+        if (!jssa_active && dp_prefill != "0" && (dp_prefill == "1" || (active_prompts.size() >= 2 && total_prompt_tokens > max_tok))) {
             for (int dev : {dev0, dev1}) {
                 size_t free_bytes = 0, total_bytes = 0;
                 CUDA_CHECK(cudaSetDevice(dev));

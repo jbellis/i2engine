@@ -30,6 +30,7 @@ ServerConfig parse_server_args(int argc, char** argv) {
         if (arg == "--serve") continue;
         if (i + 1 >= argc) throw std::runtime_error("missing value for " + arg);
         std::string value = argv[++i];
+        if (c.jssa.parse(arg, value)) continue;
         if (arg == "--socket") c.socket = value;
         else if (arg == "--model") c.model = value;
         else if (arg == "--tp") c.tp = parse_int(value);
@@ -369,7 +370,9 @@ int run_server(const ServerConfig& config) {
                 try { pool.run_all([&](int r, Inkling2Worker& w) { if (!r) { for (int k = 0; k < 2; ++k) { if (prefill_ev[k]) cudaEventDestroy(prefill_ev[k]); if (decode_ev[k]) cudaEventDestroy(decode_ev[k]); } } for(auto e:events[r]) if(e) cudaEventDestroy(e); if (bt[r]) cudaFreeHost(bt[r]); w.destroy(); }); } catch (...) {}
             }
         } guard{pool, bt, events, prefill_ev, decode_ev};
-        pool.run_all([&](int r, Inkling2Worker& w) { w.init(config.model, config.devices[r], config.tp, r, config.tp == 2 ? &comm : nullptr, config.max_batch, config.max_context, max_tok, -1); w.cublas.enable_autotune = false; w.markov_top_l = 64; w.det_w2 = false; });
+        bool jssa_active = false;
+        pool.run_all([&](int r, Inkling2Worker& w) { w.jssa_basis_path=config.jssa.basis; w.jssa_budgets=config.jssa.budgets; w.jssa_min_far=config.jssa.min_far; w.init(config.model, config.devices[r], config.tp, r, config.tp == 2 ? &comm : nullptr, config.max_batch, config.max_context, max_tok, -1); w.cublas.enable_autotune = false; w.markov_top_l = 64; w.det_w2 = false; if (!r) jssa_active = w.jssa_enabled; });
+        if (jssa_active) std::fprintf(stderr, "JSSA enabled: %s\n", config.jssa.basis.c_str());
         size_t free_blocks[2]{};
         const size_t reserve_bytes = (config.gpu_reserve_gb >= 0.0f) ? static_cast<size_t>(double(config.gpu_reserve_gb) * 1024.0 * 1024.0 * 1024.0) : (3ULL << 30);
         pool.run_all([&](int r, Inkling2Worker& w) { free_blocks[r] = w.estimate_free_kv_blocks(config.gpu_mem_util, reserve_bytes); });
@@ -441,9 +444,17 @@ int run_server(const ServerConfig& config) {
                 size_t n=std::min<size_t>(32,batch.size()-start); char* stage=guard.disk_stage[chunk%2];
                 std::vector<std::pair<void*,const void*>> copies; for(size_t j=0;j<n;++j) copies.emplace_back(stage+j*bbytes,batch[start+j].second); host_copy.copy_many(copies,bbytes);
                 if(pending) pool.run_all([&](int,Inkling2Worker& w){CUDA_CHECK(cudaStreamSynchronize(w.stream));});
-                pool.run_all([&](int r,Inkling2Worker& w){for(size_t j=0;j<n;++j) w.copy_kv_block_h2d(batch[start+j].first,stage+j*bbytes+r*block_bytes);}); pending=true;
+                pool.run_all([&](int r,Inkling2Worker& w){for(size_t j=0;j<n;++j) w.copy_kv_block_h2d(batch[start+j].first,stage+j*bbytes+r*block_bytes,false);}); pending=true;
             }
-            if(pending) pool.run_all([&](int,Inkling2Worker& w){CUDA_CHECK(cudaStreamSynchronize(w.stream));});
+            if(pending) {
+                if (jssa_active) {
+                    std::vector<int32_t> ids; ids.reserve(batch.size());
+                    for (const auto& item : batch) ids.push_back(item.first);
+                    pool.run_all([&](int,Inkling2Worker& w){w.jssa_project_restored_blocks(ids.data(),static_cast<int>(ids.size()));});
+                } else {
+                    pool.run_all([&](int,Inkling2Worker& w){CUDA_CHECK(cudaStreamSynchronize(w.stream));});
+                }
+            }
             if(prof_on){prof.cpu_h2d_ms+=Prof::now_ms()-t0; prof.cpu_h2d_blks+=batch.size();}
         };
         ops.block_partial_h2d = [&](int b, const void* src, int) { ops.block_h2d(b, src); };
@@ -470,9 +481,17 @@ int run_server(const ServerConfig& config) {
                     bool ok=disk_store->read_blocks_batch(reads);
                     if(pending) pool.run_all([&](int,Inkling2Worker& w){CUDA_CHECK(cudaStreamSynchronize(w.stream));});
                     if(!ok) return false;
-                    pool.run_all([&](int r,Inkling2Worker& w){for(size_t j=0;j<n;++j) w.copy_kv_block_h2d(jobs[start+j].first,stage+j*bbytes+r*block_bytes);}); pending=true;
+                    pool.run_all([&](int r,Inkling2Worker& w){for(size_t j=0;j<n;++j) w.copy_kv_block_h2d(jobs[start+j].first,stage+j*bbytes+r*block_bytes,false);}); pending=true;
                 }
-                if(pending) pool.run_all([&](int,Inkling2Worker& w){CUDA_CHECK(cudaStreamSynchronize(w.stream));});
+                if(pending) {
+                    if (jssa_active) {
+                        std::vector<int32_t> ids; ids.reserve(jobs.size());
+                        for (const auto& item : jobs) ids.push_back(item.first);
+                        pool.run_all([&](int,Inkling2Worker& w){w.jssa_project_restored_blocks(ids.data(),static_cast<int>(ids.size()));});
+                    } else {
+                        pool.run_all([&](int,Inkling2Worker& w){CUDA_CHECK(cudaStreamSynchronize(w.stream));});
+                    }
+                }
                 if(prof_on){prof.disk_blk_rd_ms+=Prof::now_ms()-t0; prof.disk_rd_blks+=jobs.size();}
                 return true;
             };

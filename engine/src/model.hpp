@@ -7,6 +7,8 @@
 #include "cuda_utils.cuh"
 #include "dspark_kernels.cuh"
 #include "kernels_attn.cuh"
+#include "jssa_kernels.cuh"
+#include <array>
 #include "kernels_core.cuh"
 #include "kernels_moe.cuh"
 #include "weights.hpp"
@@ -148,6 +150,14 @@ struct Inkling2Worker {
     static constexpr int kSconvStride = kSconvRing + kMaxTreeSize;
 
     int markov_top_l = 128;
+    std::string jssa_basis_path;
+    std::array<int, 8> jssa_budgets{2048,2048,2048,2048,2048,2048,2048,2048};
+    int jssa_min_far = 8192;
+    bool jssa_enabled = false;
+    uint8_t jssa_visit_mask = 0;
+    JssaWorkspace jssa_ws{};
+    int32_t* d_jssa_restore_blocks = nullptr;
+    int jssa_restore_cap = 0;
     bool det_w2 = true;
     bool moe_bf16 = true;
     bool sconv_vec4 = true;
@@ -344,7 +354,7 @@ struct Inkling2Worker {
     struct FullStepGraphKey { int B, tree_size, kv_bucket, top_l; float tau; };
     struct FullStepGraphEntry { FullStepGraphKey key; int hits = 0; cudaGraphExec_t exec = nullptr; };
     std::vector<FullStepGraphEntry> full_step_graphs;
-    struct TargetGraphKey { int B, T, max_q_len, num_logits, kv_bucket; bool capture_aux, tree_mode; };
+    struct TargetGraphKey { int B, T, max_q_len, num_logits, kv_bucket; bool capture_aux, tree_mode, decode_phase; };
     struct DsparkGraphKey { int B, block_size, tree_size, top_l, kv_bucket; float tau; };
     struct TargetGraphEntry { TargetGraphKey key; int hits = 0; cudaGraphExec_t exec = nullptr; };
     struct DsparkGraphEntry { DsparkGraphKey key; int hits = 0; cudaGraphExec_t exec = nullptr; };
@@ -370,7 +380,8 @@ struct Inkling2Worker {
     void allocate_kv_pool(int num_blocks);
     void set_slot_block_table(int slot, const int32_t* host_blocks, int num_blocks);
     void copy_kv_block_d2h(int block_id, void* dst_host);
-    void copy_kv_block_h2d(int block_id, const void* src_host);
+    void jssa_project_restored_blocks(const int32_t* host_block_ids, int count, cudaStream_t copy_stream = nullptr);
+    void copy_kv_block_h2d(int block_id, const void* src_host, bool project_jssa = true);
     void copy_kv_block_d2d(int dst_block_id, int src_block_id);
     void copy_kv_block_partial_d2d(int dst_block_id, int src_block_id, int num_tokens);
 
@@ -379,7 +390,7 @@ struct Inkling2Worker {
                              std::vector<std::vector<int32_t>>& accepted_tokens_out,
                              int64_t* accept_len_sum = nullptr);
 
-    void enqueue_forward_target_body(int B, int T, int max_q_len, int num_logits, int kv_bucket, bool capture_aux, bool tree_mode, int32_t* d_token_ids_ptr, int32_t* d_seq_ids_ptr, int32_t* d_positions_ptr, int32_t* d_cu_seqlens_q_ptr, int32_t* d_req_seq_ids_ptr, int32_t* d_start_pos_ptr, int32_t* d_logit_indices_ptr, bool copy_d2h, bool compute_argmax = true);
+    void enqueue_forward_target_body(int B, int T, int max_q_len, int num_logits, int kv_bucket, bool capture_aux, bool tree_mode, int32_t* d_token_ids_ptr, int32_t* d_seq_ids_ptr, int32_t* d_positions_ptr, int32_t* d_cu_seqlens_q_ptr, int32_t* d_req_seq_ids_ptr, int32_t* d_start_pos_ptr, int32_t* d_logit_indices_ptr, bool copy_d2h, bool compute_argmax = true, bool decode_phase = false);
     void enqueue_dspark_propose_body(int B, int block_size, int tree_size, float tree_tau, int kv_bucket, int32_t* d_token_ids_ptr, int32_t* d_seq_ids_ptr, int32_t* d_positions_ptr, int32_t* d_cu_seqlens_q_ptr, int32_t* d_req_seq_ids_ptr, int32_t* d_start_pos_ptr, int32_t* d_logit_indices_ptr, bool copy_d2h);
 
     void enqueue_dspark_store_context_device(int T, const int32_t* seq_ids_dev, const int32_t* pos_dev, const int32_t* aux_idx_dev);
@@ -398,7 +409,7 @@ struct Inkling2Worker {
         int max_q_len,
         const std::vector<int32_t>& logit_indices,
         std::vector<int32_t>& out_ids_host,
-        bool capture_aux, bool tree_mode = false, bool sync = true);
+        bool capture_aux, bool tree_mode = false, bool sync = true, bool decode_phase = false);
 
     // Update DSpark context KV caches for newly committed tokens whose aux features live at
     // indices `aux_indices` inside `buf_aux_features` (or contiguous 0..T-1 when aux_indices empty).

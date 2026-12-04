@@ -113,7 +113,7 @@ STATE_KEY = web.AppKey('state', _AppState)
 
 
 class EngineSubprocessManager:
-    def __init__(self, model_dir=MODEL_DIR, tp=2, devices='1,3', max_batch=24, max_context=131072, prefill_chunk=2048, gpu_mem_util=0.88, cpu_kv_gb=32, cpu_tail_slots=128, tree_size=5, executable=DEFAULT_EXECUTABLE, timeout=180, gpu_reserve_gb=None, name=None, speed_weight=1.0, prefill_weight=None, decode_weight=None, soft_prompt_cap=None, disk_kv_dir=None, disk_kv_gb=0.0, disk_tail_slots=0):
+    def __init__(self, model_dir=MODEL_DIR, tp=2, devices='1,3', max_batch=24, max_context=131072, prefill_chunk=2048, gpu_mem_util=0.88, cpu_kv_gb=32, cpu_tail_slots=128, tree_size=5, executable=DEFAULT_EXECUTABLE, timeout=180, gpu_reserve_gb=None, name=None, speed_weight=1.0, prefill_weight=None, decode_weight=None, soft_prompt_cap=None, disk_kv_dir=None, disk_kv_gb=0.0, disk_tail_slots=0, jssa_basis='', jssa_budget=2048, jssa_budgets='', jssa_min_far=8192):
         self.tempdir = tempfile.TemporaryDirectory(prefix='i2m-engine-')
         self.socket = str(Path(self.tempdir.name) / 'engine.sock')
         self.args = [str(executable), '--serve', '--socket', self.socket, '--model', str(model_dir), '--tp', str(tp), '--devices', str(devices), '--max-batch', str(max_batch), '--max-context', str(max_context), '--prefill-chunk', str(prefill_chunk), '--gpu-mem-util', str(gpu_mem_util), '--cpu-kv-gb', str(cpu_kv_gb), '--cpu-tail-slots', str(cpu_tail_slots), '--tree-size', str(tree_size)]
@@ -121,6 +121,13 @@ class EngineSubprocessManager:
             self.args += ['--disk-kv-dir', str(disk_kv_dir), '--disk-kv-gb', str(disk_kv_gb), '--disk-tail-slots', str(disk_tail_slots)]
         if gpu_reserve_gb is not None:
             self.args += ['--gpu-reserve-gb', str(gpu_reserve_gb)]
+        if jssa_basis:
+            self.args += ['--jssa-basis', str(jssa_basis)]
+            if jssa_budgets:
+                self.args += ['--jssa-budgets', str(jssa_budgets)]
+            else:
+                self.args += ['--jssa-budget', str(jssa_budget)]
+            self.args += ['--jssa-min-far', str(jssa_min_far)]
         self.name = name
         self.speed_weight = speed_weight
         self.prefill_weight = speed_weight if prefill_weight is None else prefill_weight
@@ -777,7 +784,29 @@ def _available_host_ram_gib():
     return min(avail, cgroup_avail) if cgroup_avail is not None else avail
 
 
-def plan_replicas(gpus, avail_ram_gib=None, explicit_groups=None, host_ram_gb=None):
+def _jssa_planner_overhead(tp, batch, max_context, budget, min_far=8192):
+    far = max(0, (max_context - 1024) // 32 * 32)
+    if not budget or far <= max(budget, min_far):
+        return 0.0, 0.5625
+    heads = 8 // tp
+    workspace = (8 * heads * 32 * 128 * 4 + batch * heads * (32 * 4 + far * 4 + 8 + budget * 4)) / 1024**3
+    return workspace, 0.5625 + 0.0625 + tp * 4 / 1024**2
+
+
+def _effective_jssa_budget(a):
+    if not getattr(a, 'jssa_basis', ''):
+        return 0
+    max_context = getattr(a, 'max_context', 131072)
+    min_far = getattr(a, 'jssa_min_far', 8192)
+    far = max(0, (max_context - 1024) // 32 * 32)
+    if far <= min_far:
+        return 0
+    raw = ([int(x) for x in a.jssa_budgets.split(',')] if getattr(a, 'jssa_budgets', '')
+           else [getattr(a, 'jssa_budget', 0)])
+    return max((b for b in raw if 0 < b < far), default=0)
+
+
+def plan_replicas(gpus, avail_ram_gib=None, explicit_groups=None, host_ram_gb=None, jssa_budget=0, max_context=131072, jssa_min_far=8192):
     gpus = list(gpus)
     by_index = {g.index: g for g in gpus}
     def usable_mib(g):
@@ -813,7 +842,9 @@ def plan_replicas(gpus, avail_ram_gib=None, explicit_groups=None, host_ram_gb=No
         slot = .102 if tp == 1 else .057
         raw = int(head * .30 / slot)
         batch = max(4, min(32 if head >= 40 else 24, (raw + 1) // 2 * 2))
-        estimates.append(int(max(.5, head - batch * slot) * tp * 1024 / 0.5625 * 32))
+        workspace, block_mib = _jssa_planner_overhead(tp, batch, max_context, jssa_budget, jssa_min_far)
+        head -= workspace
+        estimates.append(int(max(.5, head - batch * slot) * tp * 1024 / block_mib * 32))
         scores = [factors(g) for g in group]
         pw, dw = min(x[0] for x in scores), min(x[1] for x in scores)
         if tp == 2:
@@ -915,7 +946,9 @@ def auto_replica_specs(a, explicit_groups=None):
                 for ordinal, (_, p) in enumerate(rows)
             ]
             gpus = _map_visible_gpus(gpus, visible_env)
-            return plan_replicas(gpus, _available_host_ram_gib(), explicit_groups, getattr(a, 'host_ram_gb', None))
+            return plan_replicas(gpus, _available_host_ram_gib(), explicit_groups, getattr(a, 'host_ram_gb', None),
+                                 _effective_jssa_budget(a), getattr(a, 'max_context', 131072),
+                                 getattr(a, 'jssa_min_far', 8192))
         except (OSError, subprocess.SubprocessError, ValueError, KeyError):
             continue
     return []
@@ -929,6 +962,10 @@ def main():
     p.add_argument('--disk-kv-dir')
     p.add_argument('--disk-kv-gb', type=float)
     p.add_argument('--disk-tail-slots', type=int)
+    p.add_argument('--jssa-basis', default='')
+    p.add_argument('--jssa-budget', type=int, default=2048)
+    p.add_argument('--jssa-budgets', default='')
+    p.add_argument('--jssa-min-far', type=int, default=8192)
     p.add_argument('--executable', default=str(DEFAULT_EXECUTABLE))
     p.add_argument('--model-dir', default=str(MODEL_DIR))
     p.add_argument('--served-model-name')
@@ -938,6 +975,21 @@ def main():
     for name, typ, default in [('tp', int, 2), ('devices', str, '1,3'), ('max-batch', int, 24), ('max-context', int, 131072), ('prefill-chunk', int, 2048), ('gpu-mem-util', float, .88), ('cpu-kv-gb', float, 32), ('cpu-tail-slots', int, 128), ('tree-size', int, 5)]:
         p.add_argument('--' + name, type=typ, default=default)
     a = p.parse_args()
+    parsed_jssa_budgets = None
+    if a.jssa_budgets:
+        try:
+            parsed_jssa_budgets = [int(value.strip()) for value in a.jssa_budgets.split(',')]
+        except ValueError:
+            p.error('--jssa-budgets must contain exactly 8 non-negative integers; positive entries must be multiples of 16')
+        if len(parsed_jssa_budgets) != 8 or any(value < 0 or value > 0 and value % 16 for value in parsed_jssa_budgets):
+            p.error('--jssa-budgets must contain exactly 8 non-negative integers; positive entries must be multiples of 16')
+        a.jssa_budgets = ','.join(str(value) for value in parsed_jssa_budgets)
+    if a.jssa_budget < 0 or a.jssa_budget % 16:
+        p.error('--jssa-budget must be a non-negative multiple of 16')
+    if a.jssa_min_far < 0:
+        p.error('--jssa-min-far must be non-negative')
+    if a.jssa_basis and not Path(a.jssa_basis).is_file():
+        p.error('--jssa-basis must be an existing file')
     if a.host_ram_gb is not None and (not math.isfinite(a.host_ram_gb) or a.host_ram_gb < 0):
         p.error('--host-ram-gb must be finite and non-negative')
     if not a.disk_kv_dir and (a.disk_kv_gb is not None or a.disk_tail_slots is not None):
@@ -954,6 +1006,9 @@ def main():
         p.error('--host-ram-gb cannot be combined with --cpu-kv-gb or --cpu-tail-slots')
     defaults = {n.replace('-', '_'): getattr(a, n.replace('-', '_')) for n in names}
     common = dict(model_dir=a.model_dir, executable=a.executable)
+    if a.jssa_basis:
+        common.update(jssa_basis=a.jssa_basis, jssa_budget=a.jssa_budget,
+                      jssa_budgets=a.jssa_budgets, jssa_min_far=a.jssa_min_far)
     explicit_single = any(arg == flag or arg.startswith(flag + '=') for arg in sys.argv[1:] for flag in ('--tp', '--devices', '--engine-socket'))
     replicas = a.replicas if a.replicas is not None else (None if explicit_single else 'auto')
     if a.engine_socket and replicas:

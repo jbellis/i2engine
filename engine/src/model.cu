@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <functional>
+#include <fstream>
 #include <memory>
 #include <cmath>
 #include <cstring>
@@ -713,6 +714,38 @@ void Inkling2Worker::init(const std::string& model_dir, int dev, int tp_sz, int 
     for(int p=0;p<cfg.num_passes;++p) for(int i=cfg.core_start;i<cfg.core_end;++i) map_visit(i);
     for(int i=cfg.core_end;i<cfg.num_hidden_layers;++i) map_visit(i);
     if(nvis!=kMaxVisits || ng!=8 || nl!=40) throw std::runtime_error("unexpected KV visit topology");
+    if (!jssa_basis_path.empty()) {
+        for (int b : jssa_budgets) if (b < 0 || b % 16) throw std::runtime_error("invalid JSSA budget");
+        if (jssa_min_far < 0) throw std::runtime_error("invalid JSSA configuration");
+        const int max_far_len = std::max(0, (max_seq_len - 1024) / 32 * 32);
+        for (int& b : jssa_budgets) if (b >= max_far_len || max_far_len <= jssa_min_far) b = 0;
+        if (*std::max_element(jssa_budgets.begin(), jssa_budgets.end()) > 0) {
+            if (cfg.num_key_value_heads != 8 || cfg.head_dim != 128 || tp_rank * local_kv_heads + local_kv_heads > 8) throw std::runtime_error("invalid JSSA configuration");
+            std::ifstream file(jssa_basis_path, std::ios::binary);
+            char magic[4]; uint32_t version = 0;
+            file.read(magic, 4); file.read(reinterpret_cast<char*>(&version), 4);
+            if (!file || std::memcmp(magic, "I2MB", 4) || version != 1) throw std::runtime_error("invalid JSSA basis header");
+            std::vector<float> all(size_t(8)*8*128*128), basis(size_t(8)*local_kv_heads*32*128);
+            file.read(reinterpret_cast<char*>(all.data()), all.size()*sizeof(float));
+            if (!file || file.peek() != std::char_traits<char>::eof()) throw std::runtime_error("invalid JSSA basis size");
+            if (!std::all_of(all.begin(), all.end(), [](float x) { return std::isfinite(x); })) throw std::runtime_error("non-finite JSSA basis");
+            for (int v=0; v<8; ++v) for (int h=0; h<local_kv_heads; ++h)
+                std::copy_n(all.data() + (size_t(v)*8 + tp_rank*local_kv_heads+h)*128*128, 32*128, basis.data() + (size_t(v)*local_kv_heads+h)*32*128);
+            jssa_ws.max_batch=max_batch; jssa_ws.local_kv_heads=local_kv_heads;
+            jssa_ws.max_far_len=max_far_len;
+            jssa_ws.max_budget=*std::max_element(jssa_budgets.begin(),jssa_budgets.end());
+            jssa_ws.basis=dev_alloc<float>(basis.size());
+            jssa_ws.q_proj=dev_alloc<float>(size_t(max_batch)*local_kv_heads*32);
+            jssa_ws.scores=dev_alloc<float>(std::max(size_t(1),size_t(max_batch)*local_kv_heads*jssa_ws.max_far_len));
+            jssa_ws.score_minmax=dev_alloc<uint32_t>(size_t(max_batch)*local_kv_heads*2);
+            jssa_ws.sel_idx=dev_alloc<int32_t>(size_t(max_batch)*local_kv_heads*jssa_ws.max_budget);
+            CUDA_CHECK(cudaMemcpyAsync(jssa_ws.basis,basis.data(),basis.size()*sizeof(float),cudaMemcpyHostToDevice,stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            jssa_visit_mask = 0;
+            for (int v=0; v<8; ++v) if (jssa_budgets[v] > 0) jssa_visit_mask |= uint8_t(1u << v);
+            jssa_enabled=true;
+        }
+    }
     if (num_kv_blocks >= 0) {
         allocate_kv_pool(num_kv_blocks ? num_kv_blocks : max_batch*max_blocks_per_seq);
         if (!num_kv_blocks) {
@@ -932,6 +965,7 @@ void Inkling2Worker::destroy() {
     if (h_fast_meta) { CUDA_CHECK(cudaFreeHost(h_fast_meta)); h_fast_meta = nullptr; }
     for (void* p : owned_allocs) cudaFree(p);
     owned_allocs.clear();
+    jssa_ws = {}; d_jssa_restore_blocks = nullptr; jssa_restore_cap = 0; jssa_visit_mask = 0; jssa_enabled = false;
     for (int v=0;v<kMaxVisits;++v) k_cache[v]=v_cache[v]=nullptr;
     for (int i=0;i<3;++i) dspark_k_cache[i]=dspark_v_cache[i]=nullptr;
     global_kv_pool=nullptr; d_block_table=nullptr; num_gpu_blocks=0; d_seq_max_pos=nullptr;
@@ -1039,7 +1073,7 @@ size_t Inkling2Worker::estimate_free_kv_blocks(float gpu_mem_util, size_t extra_
     const size_t used_bytes = total_bytes - free_bytes;
     const size_t budget = static_cast<size_t>(double(total_bytes) * gpu_mem_util);
     if (budget <= used_bytes || budget - used_bytes <= extra_reserve_bytes) return 0;
-    return (budget - used_bytes - extra_reserve_bytes) / kv_block_bytes();
+    return (budget - used_bytes - extra_reserve_bytes) / (kv_block_bytes() + (jssa_enabled ? jssa_block_bytes(local_kv_heads) + sizeof(int32_t) : 0));
 }
 
 void Inkling2Worker::allocate_kv_pool(int num_blocks) {
@@ -1047,6 +1081,10 @@ void Inkling2Worker::allocate_kv_pool(int num_blocks) {
         throw std::invalid_argument("invalid or repeated KV pool allocation");
     CUDA_CHECK(cudaSetDevice(device));
     global_kv_pool = dev_alloc<uint8_t>(size_t(num_blocks) * kv_block_bytes());
+    if (jssa_enabled) {
+        jssa_ws.projk_pool = dev_alloc<__nv_fp8_e4m3>(size_t(num_blocks)*jssa_block_bytes(local_kv_heads));
+        d_jssa_restore_blocks = dev_alloc<int32_t>(num_blocks); jssa_restore_cap = num_blocks;
+    }
     d_block_table = dev_alloc<int32_t>(size_t(max_batch) * max_blocks_per_seq);
     CUDA_CHECK(cudaMemsetAsync(d_block_table, 0, size_t(max_batch) * max_blocks_per_seq * sizeof(int32_t), stream));
     num_gpu_blocks = num_blocks;
@@ -1065,10 +1103,23 @@ void Inkling2Worker::copy_kv_block_d2h(int block_id, void* dst_host) {
     CUDA_CHECK(cudaMemcpyAsync(dst_host, reinterpret_cast<char*>(global_kv_pool) + size_t(block_id) * kv_block_bytes(), kv_block_bytes(), cudaMemcpyDeviceToHost, stream));
 }
 
-void Inkling2Worker::copy_kv_block_h2d(int block_id, const void* src_host) {
+void Inkling2Worker::jssa_project_restored_blocks(const int32_t* ids, int count, cudaStream_t copy_stream) {
+    if (!jssa_enabled || count <= 0 || !jssa_ws.projk_pool) return;
+    CUDA_CHECK(cudaSetDevice(device));
+    cudaStream_t s = copy_stream ? copy_stream : stream;
+    for (int off=0; off<count; off+=jssa_restore_cap) {
+        int n=std::min(jssa_restore_cap,count-off);
+        CUDA_CHECK(cudaMemcpyAsync(d_jssa_restore_blocks,ids+off,size_t(n)*sizeof(int32_t),cudaMemcpyHostToDevice,s));
+        launch_jssa_project_blocks(global_kv_pool,d_jssa_restore_blocks,n,local_kv_heads,jssa_ws.basis,jssa_ws.projk_pool,s,kTargetKvKInvScale,jssa_visit_mask);
+        CUDA_CHECK(cudaStreamSynchronize(s));
+    }
+}
+
+void Inkling2Worker::copy_kv_block_h2d(int block_id, const void* src_host, bool project_jssa) {
     if (!global_kv_pool || block_id < 0 || block_id >= num_gpu_blocks || !src_host) throw std::out_of_range("invalid KV block copy");
     CUDA_CHECK(cudaSetDevice(device));
     CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<char*>(global_kv_pool) + size_t(block_id) * kv_block_bytes(), src_host, kv_block_bytes(), cudaMemcpyHostToDevice, stream));
+    if (project_jssa && jssa_enabled) jssa_project_restored_blocks(&block_id, 1);
 }
 
 void Inkling2Worker::copy_kv_block_d2d(int dst_block_id, int src_block_id) {
@@ -1080,6 +1131,10 @@ void Inkling2Worker::copy_kv_block_partial_d2d(int dst_block_id, int src_block_i
         throw std::out_of_range("invalid partial KV block copy");
     if (!num_tokens || dst_block_id == src_block_id) return;
     CUDA_CHECK(cudaSetDevice(device));
+    if (jssa_enabled && jssa_ws.projk_pool) {
+        size_t n=jssa_block_bytes(local_kv_heads);
+        CUDA_CHECK(cudaMemcpyAsync(jssa_ws.projk_pool+size_t(dst_block_id)*n,jssa_ws.projk_pool+size_t(src_block_id)*n,n,cudaMemcpyDeviceToDevice,stream));
+    }
     const size_t plane_bytes = kv_block_bytes() / (kNumGlobalKvLayers * 2);
     char* dst = reinterpret_cast<char*>(global_kv_pool) + size_t(dst_block_id) * kv_block_bytes();
     const char* src = reinterpret_cast<const char*>(global_kv_pool) + size_t(src_block_id) * kv_block_bytes();
@@ -1130,7 +1185,7 @@ void Inkling2Worker::run_controller_blend(
                               num_streams, dest_S, gamma_S, T, H, cfg.rms_norm_eps, stream);
 }
 
-void Inkling2Worker::enqueue_forward_target_body(int B, int T, int max_q_len, int num_logits, int kv_bucket, bool capture_aux, bool tree_mode, int32_t* d_token_ids_ptr, int32_t* d_seq_ids_ptr, int32_t* d_positions_ptr, int32_t* d_cu_seqlens_q_ptr, int32_t* d_req_seq_ids_ptr, int32_t* d_start_pos_ptr, int32_t* d_logit_indices_ptr, bool copy_d2h, bool compute_argmax) {
+void Inkling2Worker::enqueue_forward_target_body(int B, int T, int max_q_len, int num_logits, int kv_bucket, bool capture_aux, bool tree_mode, int32_t* d_token_ids_ptr, int32_t* d_seq_ids_ptr, int32_t* d_positions_ptr, int32_t* d_cu_seqlens_q_ptr, int32_t* d_req_seq_ids_ptr, int32_t* d_start_pos_ptr, int32_t* d_logit_indices_ptr, bool copy_d2h, bool compute_argmax, bool decode_phase) {
     const int H = cfg.hidden_size;
     const int q_dim = local_q_heads * cfg.head_dim;
     const int r_dim = local_q_heads * cfg.d_rel;
@@ -1265,9 +1320,11 @@ void Inkling2Worker::enqueue_forward_target_body(int B, int T, int max_q_len, in
 
         if (fused_kv) {
             sconv_kv_store_fused_kernel<<<dim3(B,local_kv_heads*2),128,0,stream>>>(buf_k_raw,buf_v_raw,L.k_sconv_w,L.v_sconv_w,k_sconv_hist[visit],v_sconv_hist[visit],d_cu_seqlens_q_ptr,d_req_seq_ids_ptr,d_start_pos_ptr,tree_mode?d_kv_positions:nullptr,tree_mode?d_tree_lag:nullptr,k_cache[visit],v_cache[visit],local_kv_heads,kSconvStride,kv_dim+(L.is_local?0:local_kv_heads*4),!L.is_local,max_q_len<=8||tree_mode,global_kv_pool,d_block_table,max_blocks_per_seq,visit_global_idx[visit]);
+            if (jssa_enabled && !L.is_local && !tree_mode && visit_global_idx[visit] >= 0 && visit_global_idx[visit] < 8 && jssa_budgets[visit_global_idx[visit]] > 0) launch_jssa_project_prefill(global_kv_pool,d_block_table,max_blocks_per_seq,d_cu_seqlens_q_ptr,d_req_seq_ids_ptr,d_start_pos_ptr,B,max_q_len,visit_global_idx[visit],local_kv_heads,jssa_ws.basis,jssa_ws.projk_pool,stream,kTargetKvKInvScale);
         } else {
             int xs=kv_dim+(L.is_local?0:local_kv_heads*4);
             sconv_kv_prefill<<<dim3(B,local_kv_heads*2,(max_q_len+31)/32),128,0,stream>>>(buf_k_raw,buf_v_raw,L.k_sconv_w,L.v_sconv_w,k_sconv_hist[visit],v_sconv_hist[visit],d_cu_seqlens_q_ptr,d_req_seq_ids_ptr,d_start_pos_ptr,L.is_local?buf_k_conv:nullptr,L.is_local?buf_v_conv:nullptr,local_kv_heads,kSconvStride,xs,!L.is_local,global_kv_pool,d_block_table,max_blocks_per_seq,visit_global_idx[visit]);
+            if (jssa_enabled && !L.is_local && visit_global_idx[visit] >= 0 && visit_global_idx[visit] < 8 && jssa_budgets[visit_global_idx[visit]] > 0) launch_jssa_project_prefill(global_kv_pool,d_block_table,max_blocks_per_seq,d_cu_seqlens_q_ptr,d_req_seq_ids_ptr,d_start_pos_ptr,B,max_q_len,visit_global_idx[visit],local_kv_heads,jssa_ws.basis,jssa_ws.projk_pool,stream,kTargetKvKInvScale);
             sconv_kv_prefill_history<<<dim3(B,(kv_dim+255)/256),256,0,stream>>>(buf_k_raw,k_sconv_hist[visit],d_cu_seqlens_q_ptr,d_req_seq_ids_ptr,d_start_pos_ptr,kv_dim,kSconvStride,xs);
             sconv_kv_prefill_history<<<dim3(B,(kv_dim+255)/256),256,0,stream>>>(buf_v_raw,v_sconv_hist[visit],d_cu_seqlens_q_ptr,d_req_seq_ids_ptr,d_start_pos_ptr,kv_dim,kSconvStride,xs);
         }
@@ -1307,7 +1364,9 @@ void Inkling2Worker::enqueue_forward_target_body(int B, int T, int max_q_len, in
             (!L.is_local && kv_bucket >= 2 ? (kv_bucket >= 4 ? 32 : (kv_bucket == 3 ? 16 : 8)) : 1) :
             kv_bucket == 0 ? (tree_mode ? (short_splits ? short_splits : (B <= 3 ? 8 : (B >= 7 ? 3 : 4))) : (max_q_len <= 8 ? 8 : 1)) :
             !L.is_local ? global_decode_splits(B, kv_bucket, local_kv_heads, sm_count) : local_decode_splits(B, local_kv_heads, sm_count);
-        launch_inkling_attention(ap, attn_splits, buf_attn_ws, stream);
+        if (jssa_enabled && decode_phase && !L.is_local && ap.global_layer_idx >= 0 && ap.global_layer_idx < 8 && jssa_budgets[ap.global_layer_idx] > 0 && max_q_len <= 16)
+            launch_jssa_attention(ap,jssa_ws,jssa_budgets[ap.global_layer_idx],jssa_min_far,attn_splits,buf_attn_ws,stream);
+        else launch_inkling_attention(ap, attn_splits, buf_attn_ws, stream);
         if (L.is_local && !fused_kv) { commit_local_kv_ring_kernel<<<dim3(B,std::max(16,(std::max(sm_count,64)+std::max(1,B)-1)/std::max(1,B))),256,0,stream>>>(buf_k_conv,buf_v_conv,k_cache[visit],v_cache[visit],d_cu_seqlens_q_ptr,d_req_seq_ids_ptr,d_start_pos_ptr,kv_dim); }
         double pt4 = do_prof ? prof_stamp() : 0.0;
         if (do_prof) prof.attn_core_ms += (pt4 - pt3);
@@ -1460,7 +1519,7 @@ void Inkling2Worker::forward_target(
     int max_q_len,
     const std::vector<int32_t>& logit_indices,
     std::vector<int32_t>& out_ids_host,
-    bool capture_aux, bool tree_mode, bool sync) {
+    bool capture_aux, bool tree_mode, bool sync, bool decode_phase) {
 
     CUDA_CHECK(cudaSetDevice(device));
     if (tree_mode) max_q_len = max_q_len <= 8 ? 8 : 16;
@@ -1531,11 +1590,11 @@ void Inkling2Worker::forward_target(
     int max_visible_kv = 0;
     for (int b = 0; b < B; ++b) max_visible_kv = std::max(max_visible_kv, start_pos[b] + cu_seqlens_q[b+1] - cu_seqlens_q[b]);
     const int kv_bucket = attention_kv_bucket(max_visible_kv);
-    auto enqueue = [&]() { enqueue_forward_target_body(B, T, max_q_len, num_logits, kv_bucket, capture_aux, tree_mode, d_token_ids_ptr, d_seq_ids_ptr, d_positions_ptr, d_cu_seqlens_q_ptr, d_req_seq_ids_ptr, d_start_pos_ptr, d_logit_indices_ptr, true); };
+    auto enqueue = [&]() { enqueue_forward_target_body(B, T, max_q_len, num_logits, kv_bucket, capture_aux, tree_mode, d_token_ids_ptr, d_seq_ids_ptr, d_positions_ptr, d_cu_seqlens_q_ptr, d_req_seq_ids_ptr, d_start_pos_ptr, d_logit_indices_ptr, true, true, decode_phase); };
     const bool graph_ok = !prof.enabled && (max_q_len <= 8 || (tree_mode && max_q_len <= 16)) && fast_meta && num_logits > 0;
     if (graph_ok) {
-        TargetGraphKey key{B, T, max_q_len, num_logits, kv_bucket, capture_aux, tree_mode};
-        auto it = std::find_if(target_graphs.begin(), target_graphs.end(), [&](const TargetGraphEntry& e) { return key.B == e.key.B && key.T == e.key.T && key.max_q_len == e.key.max_q_len && key.num_logits == e.key.num_logits && key.kv_bucket == e.key.kv_bucket && key.capture_aux == e.key.capture_aux && key.tree_mode == e.key.tree_mode; });
+        TargetGraphKey key{B, T, max_q_len, num_logits, kv_bucket, capture_aux, tree_mode, decode_phase};
+        auto it = std::find_if(target_graphs.begin(), target_graphs.end(), [&](const TargetGraphEntry& e) { return key.B == e.key.B && key.T == e.key.T && key.max_q_len == e.key.max_q_len && key.num_logits == e.key.num_logits && key.kv_bucket == e.key.kv_bucket && key.capture_aux == e.key.capture_aux && key.tree_mode == e.key.tree_mode && key.decode_phase == e.key.decode_phase; });
         if (it == target_graphs.end()) {
             target_graphs.push_back({key});
             it = target_graphs.end() - 1;
@@ -2302,7 +2361,7 @@ GenMetrics run_coordinated_generation(
         for (int step = 1; step < max_new_tokens; ++step) {
             std::vector<std::vector<int32_t>> out_ids(n_workers);
             run_all([&](int r, Inkling2Worker* w) {
-                w->forward_target(cur_tok, req_sids, cur_pos, cu_q, req_sids, cur_pos, 1, logit_idx, out_ids[r], false);
+                w->forward_target(cur_tok, req_sids, cur_pos, cu_q, req_sids, cur_pos, 1, logit_idx, out_ids[r], false, false, true, true);
             });
             cur_tok = out_ids[0];
             for (int b = 0; b < B; ++b) {
@@ -2356,10 +2415,11 @@ GenMetrics run_coordinated_generation(
                         prep_dspark_meta_kernel<<<1,64,0,w->stream>>>(m,stride,ca,ba,A,w->d_state_active_sids,w->d_state_cur_tok,w->d_state_cur_pos,w->d_state_last_aux);
                         w->enqueue_dspark_propose_body(A,8,K,tree_tau,bucket,m,m+stride,m+2*stride,m+3*stride,m+3*stride+ca,m+3*stride+ca+ba,m+3*stride+ca+2*ba,false);
                         prep_target_meta_kernel<<<1,128,0,w->stream>>>(m,w->d_kv_positions,stride,ca,ba,A,K,w->d_state_active_sids,w->d_tree_tokens,w->d_tree_depth,w->d_state_cur_pos);
-                        w->enqueue_forward_target_body(A,A*K,K,A*K,bucket,true,true,m,m+stride,m+2*stride,m+3*stride,m+3*stride+ca,m+3*stride+ca+ba,m+3*stride+ca+2*ba,false);
+                        w->enqueue_forward_target_body(A,A*K,K,A*K,bucket,true,true,m,m+stride,m+2*stride,m+3*stride,m+3*stride+ca,m+3*stride+ca+ba,m+3*stride+ca+2*ba,false,true,true);
                         verify_and_update_kernel<<<1,32,0,w->stream>>>(A,K,w->max_seq_len,w->d_state_max_tokens,w->d_state_active_sids,w->tp_size>1?w->buf_global_id:w->buf_max_id,w->d_tree_tokens,w->d_tree_parent,w->d_accept_path,w->d_accept_len,w->d_accept_sids,w->d_accept_pos0,w->d_seq_ids,w->d_positions,w->d_logit_indices,w->d_state_cur_tok,w->d_state_cur_pos,w->d_state_last_aux,w->d_state_out_len,w->d_state_out_tokens,w->d_state_accept_total);
                         compact_tree_caches_kernel<<<dim3(Inkling2Worker::kMaxVisits,A),256,0,w->stream>>>(w->d_visit_caches,w->d_accept_path,w->d_accept_len,w->d_accept_sids,w->d_accept_pos0,w->kLocalKvStride,w->local_kv_heads*w->cfg.head_dim,w->cfg.hidden_size);
                         compact_paged_and_draft<<<dim3(11,A),256,0,w->stream>>>(w->global_kv_pool,w->d_block_table,w->max_blocks_per_seq,w->dspark_k_cache[0],w->dspark_v_cache[0],w->dspark_k_cache[2],w->dspark_v_cache[2],w->d_accept_path,w->d_accept_len,w->d_accept_sids,w->d_accept_pos0,w->local_kv_heads*w->cfg.head_dim);
+                        if (w->jssa_enabled) launch_jssa_project_accepted(w->global_kv_pool,w->d_block_table,w->max_blocks_per_seq,w->d_accept_sids,w->d_accept_pos0,w->d_accept_len,A,w->local_kv_heads,w->jssa_ws.basis,w->jssa_ws.projk_pool,w->stream,kTargetKvKInvScale,w->jssa_visit_mask);
                         w->enqueue_dspark_store_context_device(A*K,w->d_seq_ids,w->d_positions,w->d_logit_indices);
                     };
                     if(it->hits==0) { enqueue(); it->hits=1; }
@@ -2418,7 +2478,7 @@ GenMetrics run_coordinated_generation(
 
             std::vector<std::vector<int32_t>> pred_ids(n_workers);
             run_all([&](int r, Inkling2Worker* w) {
-                w->forward_target(v_tids, v_sids, v_poss, cu_q, active, a_cur_pos, block_size, logit_idx, pred_ids[r], true, current_tree > 1);
+                w->forward_target(v_tids, v_sids, v_poss, cu_q, active, a_cur_pos, block_size, logit_idx, pred_ids[r], true, current_tree > 1, true, true);
             });
 
             // Greedy exact verification per sequence + collect committed tokens for DSpark context KV
@@ -2489,6 +2549,7 @@ GenMetrics run_coordinated_generation(
                     CUDA_CHECK(cudaMemcpyAsync(w->d_accept_pos0,h+A*10,A*sizeof(int32_t),cudaMemcpyHostToDevice,w->stream));
                     compact_tree_caches_kernel<<<dim3(Inkling2Worker::kMaxVisits,A),256,0,w->stream>>>(w->d_visit_caches,w->d_accept_path,w->d_accept_len,w->d_accept_sids,w->d_accept_pos0,w->kLocalKvStride,w->local_kv_heads*w->cfg.head_dim,w->cfg.hidden_size);
                         compact_paged_and_draft<<<dim3(11,A),256,0,w->stream>>>(w->global_kv_pool,w->d_block_table,w->max_blocks_per_seq,w->dspark_k_cache[0],w->dspark_v_cache[0],w->dspark_k_cache[2],w->dspark_v_cache[2],w->d_accept_path,w->d_accept_len,w->d_accept_sids,w->d_accept_pos0,w->local_kv_heads*w->cfg.head_dim);
+                        if (w->jssa_enabled) launch_jssa_project_accepted(w->global_kv_pool,w->d_block_table,w->max_blocks_per_seq,w->d_accept_sids,w->d_accept_pos0,w->d_accept_len,A,w->local_kv_heads,w->jssa_ws.basis,w->jssa_ws.projk_pool,w->stream,kTargetKvKInvScale,w->jssa_visit_mask);
                     if (11*A > 128) CUDA_CHECK(cudaStreamSynchronize(w->stream));
                 }
                 w->dspark_store_context(ctx_sids, ctx_poss, ctx_aux_idx);
@@ -2665,7 +2726,7 @@ void Inkling2Worker::serving_decode_step(const std::vector<DecodeSlot>& active, 
             enqueue_dspark_propose_body(B,8,tree_size,tree_tau,kv_bucket,m,m+stride,m+2*stride,m+3*stride,m+3*stride+ca,m+3*stride+ca+ba,m+3*stride+ca+2*ba,true);
             prep_serving_target_meta_kernel<<<1,128,0,stream>>>(m,d_kv_positions,stride,ca,ba,B,tree_size,d_serve_in+max_batch,d_serve_in+2*max_batch,d_tree_tokens,d_tree_depth);
             const int target_max_q=tree_size<=8?8:16;
-            enqueue_forward_target_body(B,B*tree_size,target_max_q,B*tree_size,kv_bucket,true,true,m,m+stride,m+2*stride,m+3*stride,m+3*stride+ca,m+3*stride+ca+ba,m+3*stride+ca+2*ba,false,any_greedy);
+            enqueue_forward_target_body(B,B*tree_size,target_max_q,B*tree_size,kv_bucket,true,true,m,m+stride,m+2*stride,m+3*stride,m+3*stride+ca,m+3*stride+ca+ba,m+3*stride+ca+2*ba,false,any_greedy,true);
             int32_t* pred_dev=tp_size>1?buf_global_id:buf_max_id;
             if (any_greedy) CUDA_CHECK(cudaMemcpyAsync(h_out_ids+3*B*tree_size,pred_dev,size_t(B)*tree_size*sizeof(int32_t),cudaMemcpyDeviceToHost,stream));
         };
@@ -2694,7 +2755,7 @@ void Inkling2Worker::serving_decode_step(const std::vector<DecodeSlot>& active, 
         toks=anchors; depths.assign(B,0);
         std::vector<int32_t> cu(B+1), logits(B);
         for (int i=0;i<B;++i) { cu[i]=i; logits[i]=i; } cu[B]=B;
-        forward_target(toks,sids,starts,cu,sids,starts,1,logits,preds,true,false);
+        forward_target(toks,sids,starts,cu,sids,starts,1,logits,preds,true,false,true,true);
     }
     std::vector<int32_t> path(B*8, 0), lens(B), ctx_sids, ctx_pos, ctx_idx;
     std::vector<std::vector<int>> children(B*tree_size);
@@ -2803,6 +2864,7 @@ void Inkling2Worker::serving_decode_step(const std::vector<DecodeSlot>& active, 
     if (tree_size > 1) {
         compact_tree_caches_kernel<<<dim3(kMaxVisits,B),256,0,stream>>>(d_visit_caches,d_accept_path,d_accept_len,d_accept_sids,d_accept_pos0,kLocalKvStride,local_kv_heads*cfg.head_dim,cfg.hidden_size);
         compact_paged_and_draft<<<dim3(11,B),256,0,stream>>>(global_kv_pool,d_block_table,max_blocks_per_seq,dspark_k_cache[0],dspark_v_cache[0],dspark_k_cache[2],dspark_v_cache[2],d_accept_path,d_accept_len,d_accept_sids,d_accept_pos0,local_kv_heads*cfg.head_dim);
+        if (jssa_enabled) launch_jssa_project_accepted(global_kv_pool,d_block_table,max_blocks_per_seq,d_accept_sids,d_accept_pos0,d_accept_len,B,local_kv_heads,jssa_ws.basis,jssa_ws.projk_pool,stream,kTargetKvKInvScale,jssa_visit_mask);
     }
     if (!ctx_sids.empty()) enqueue_dspark_store_context_device(static_cast<int>(ctx_sids.size()),d_seq_ids,d_positions,d_logit_indices);
     if (sampler && !final_rows.empty()) {auto selected=sampler->sample(final_rows);for(size_t j=0;j<selected.size();++j){int tok=selected[j]>=0?selected[j]:fallback[j];if(tok<0)throw std::runtime_error("sampling: empty residual");accepted_tokens_out[final_slots[j]].push_back(tok);}}

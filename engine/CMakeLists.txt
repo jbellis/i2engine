@@ -30,6 +30,7 @@ set(ENGINE_SOURCES
     src/weights.cu
     src/kernels_core.cu
     src/kernels_attn.cu
+    src/jssa_kernels.cu
     src/kernels_moe.cu
     src/dspark_kernels.cu
     src/model.cu

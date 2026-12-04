@@ -520,6 +520,98 @@ def test_cli_manual_cache_and_validation(monkeypatch, tmp_path):
             run(*args)
 
 
+def test_jssa_planner_overhead():
+    from types import SimpleNamespace
+    from i2engine.serve import _effective_jssa_budget, _jssa_planner_overhead
+    assert _jssa_planner_overhead(1, 24, 131072, 0) == (0.0, 0.5625)
+    assert _jssa_planner_overhead(1, 24, 131072, 100_000_000) == (0.0, 0.5625)
+    assert _jssa_planner_overhead(1, 24, 8192, 2048, min_far=8192) == (0.0, 0.5625)
+    assert _effective_jssa_budget(SimpleNamespace(
+        jssa_basis='b.i2mb', jssa_budget=2048,
+        jssa_budgets='4096,100000000,0,0,0,0,0,0', max_context=131072, jssa_min_far=8192)) == 4096
+    assert _effective_jssa_budget(SimpleNamespace(
+        jssa_basis='b.i2mb', jssa_budget=100_000_000,
+        jssa_budgets='', max_context=131072, jssa_min_far=8192)) == 0
+    one, block_one = _jssa_planner_overhead(1, 24, 131072, 2048)
+    two, block_two = _jssa_planner_overhead(2, 24, 131072, 2048)
+    assert one == 2 * two
+    assert block_one == 0.625 + 4 / 1024**2
+    assert block_two == 0.625 + 8 / 1024**2
+    assert _jssa_planner_overhead(1, 24, 131072, 4096)[0] > one
+
+
+def test_jssa_cli_opt_in_forwarding(monkeypatch, tmp_path):
+    import sys
+    import i2engine.serve as serve
+
+    captured = []
+    monkeypatch.setattr(serve.web, 'run_app', lambda app, **kwargs: captured.append(app))
+    monkeypatch.setattr(serve, 'create_app', lambda **kwargs: kwargs)
+    monkeypatch.setattr(serve, 'auto_replica_specs', lambda *args, **kwargs: [])
+
+    def run(*args):
+        monkeypatch.setattr(sys, 'argv', ['serve', *args])
+        serve.main()
+        return captured[-1]['manager']
+
+    # JSSA stays absent from the subprocess CLI unless the basis opt-in is set.
+    single = run('--tp', '1', '--devices', '0')
+    assert not any(arg.startswith('--jssa-') for arg in single.args)
+
+    basis = tmp_path / 'calibrated.i2mb'
+    basis.write_bytes(b'I2MB')
+    managers = run('--replicas', '0|1', '--jssa-basis', str(basis),
+                   '--jssa-budget', '4096', '--jssa-min-far', '12288')
+    assert len(managers.managers) == 2
+    expected = ['--jssa-basis', str(basis), '--jssa-budget', '4096',
+                '--jssa-min-far', '12288']
+    for manager in managers.managers:
+        assert manager.args[manager.args.index('--jssa-basis'):] == expected
+
+    managers = run('--replicas', '0|1', '--jssa-basis', str(basis),
+                   '--jssa-budgets', '4096,2048,2048,2048,2048,2048,4096,6144')
+    expected = ['--jssa-basis', str(basis), '--jssa-budgets',
+                '4096,2048,2048,2048,2048,2048,4096,6144',
+                '--jssa-min-far', '8192']
+    for manager in managers.managers:
+        args = manager.args
+        jssa_args = args[args.index('--jssa-basis'):]
+        assert jssa_args == expected
+
+    disabled = run('--tp', '1', '--devices', '0', '--jssa-basis', str(basis), '--jssa-budget', '0')
+    assert disabled.args[disabled.args.index('--jssa-basis'):] == [
+        '--jssa-basis', str(basis), '--jssa-budget', '0', '--jssa-min-far', '8192'
+    ]
+
+
+def test_jssa_cli_validation(monkeypatch, tmp_path):
+    import sys
+    import pytest
+    import i2engine.serve as serve
+
+    monkeypatch.setattr(serve.web, 'run_app', lambda *args, **kwargs: None)
+    monkeypatch.setattr(serve, 'create_app', lambda **kwargs: kwargs)
+    monkeypatch.setattr(serve, 'auto_replica_specs', lambda *args, **kwargs: [])
+    basis = tmp_path / 'basis.i2mb'
+    basis.write_bytes(b'I2MB')
+
+    def run(*args):
+        monkeypatch.setattr(sys, 'argv', ['serve', '--tp', '1', '--devices', '0', *args])
+        serve.main()
+
+    for budgets in ('1,2,3', '4096,2048,2048,2048,2048,2048,4096,6145',
+                    '4096,2048,2048,2048,2048,2048,4096,nope'):
+        with pytest.raises(SystemExit):
+            run('--jssa-basis', str(basis), '--jssa-budgets', budgets)
+    for bad_budget in ('-16', '4097'):
+        with pytest.raises(SystemExit):
+            run('--jssa-basis', str(basis), '--jssa-budget', bad_budget)
+    with pytest.raises(SystemExit):
+        run('--jssa-basis', str(basis), '--jssa-min-far', '-1')
+    with pytest.raises(SystemExit):
+        run('--jssa-basis', str(tmp_path / 'missing.i2mb'))
+
+
 def test_soft_prompt_cap_spills_under_backlog():
     from types import SimpleNamespace
     from i2engine.serve import ReplicaEndpoint, ReplicaRouter
