@@ -2,6 +2,7 @@
 #include "server.hpp"
 
 #include <cmath>
+#include <filesystem>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -25,11 +26,35 @@ float parse_float(const std::string& s) {
 }
 }
 
+std::string resolve_dfly2_model_dir(const std::string& model_dir) {
+    namespace fs = std::filesystem;
+    auto valid = [](const fs::path& p) { std::error_code ec; return fs::is_regular_file(p / "config.json", ec); };
+    if (const char* env = std::getenv("DFLY2_MODEL_DIR"); env && *env && valid(env)) return env;
+    fs::path local = fs::path(model_dir) / "dfly2";
+    if (valid(local)) return local.string();
+    fs::path home;
+    if (const char* hf = std::getenv("HF_HOME"); hf && *hf) home = hf;
+    else if (const char* user = std::getenv("HOME"); user && *user) home = fs::path(user) / ".cache/huggingface";
+    if (!home.empty()) {
+        fs::path snapshots = home / "hub/models--shisuiki--Inkling-2-Mini-DFly2/snapshots";
+        std::error_code ec; fs::directory_iterator it(snapshots, ec), end;
+        fs::path latest; fs::file_time_type newest{}; bool found = false;
+        for (; !ec && it != end; it.increment(ec)) {
+            if (!valid(it->path())) continue;
+            auto t = fs::last_write_time(it->path(), ec); if (ec) break;
+            if (!found || t > newest) { latest = it->path(); newest = t; found = true; }
+        }
+        if (found) return latest.string();
+    }
+    throw std::runtime_error("DFly2 model not found; provide --draft-model-dir or set DFLY2_MODEL_DIR to a directory containing config.json");
+}
+
 ServerConfig parse_server_args(int argc, char** argv) {
     ServerConfig c;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--serve") continue;
+        if (arg == "--no-speculative") { c.speculative = "none"; continue; }
         if (i + 1 >= argc) throw std::runtime_error("missing value for " + arg);
         std::string value = argv[++i];
         if (arg == "--socket") c.socket = value;
@@ -66,8 +91,8 @@ ServerConfig parse_server_args(int argc, char** argv) {
         else throw std::runtime_error("unknown server argument: " + arg);
     }
     if (c.tree_size == 0) c.tree_size = 5;
-    if (c.speculative != "dspark" && c.speculative != "dfly2" && c.speculative != "dflash2" && c.speculative != "none") throw std::runtime_error("invalid speculative mode");
-    if ((c.speculative == "dfly2" || c.speculative == "dflash2") && (c.draft_model_dir.empty() || c.gamma < 1 || c.gamma > 7)) throw std::runtime_error("invalid linear draft configuration");
+    if (c.speculative != "dfly2" && c.speculative != "none") throw std::runtime_error("invalid speculative mode");
+    if (c.speculative == "dfly2" && (c.gamma < 1 || c.gamma > 7)) throw std::runtime_error("invalid linear draft configuration");
     if (c.speculative == "none") c.tree_size = 1;
     if (c.socket.empty() || c.model.empty() || (c.tp != 1 && c.tp != 2) ||
         c.devices.size() != static_cast<size_t>(c.tp) || c.devices[0] < 0 ||
@@ -358,7 +383,8 @@ int run_server(const ServerConfig& config) {
     g_stop_requested = false;
     std::signal(SIGINT, stop_signal); std::signal(SIGTERM, stop_signal); std::signal(SIGPIPE, SIG_IGN);
     try {
-        const SpecMode spec_mode = config.speculative == "dfly2" ? SpecMode::DFly2 : config.speculative == "dflash2" ? SpecMode::DFlash2 : config.speculative == "none" ? SpecMode::None : SpecMode::DSpark;
+        const SpecMode spec_mode = config.speculative == "dfly2" ? SpecMode::DFly2 : SpecMode::None;
+        const std::string draft_dir = spec_mode == SpecMode::DFly2 && config.draft_model_dir.empty() ? resolve_dfly2_model_dir(config.model) : config.draft_model_dir;
         const int max_tok = std::max(config.prefill_chunk, config.max_batch * Inkling2Worker::kMaxTreeSize);
         DualGpuComm comm;
         struct CommGuard { DualGpuComm& c; bool active = false; ~CommGuard() { if (active) c.destroy(); } } comm_guard{comm};
@@ -378,7 +404,7 @@ int run_server(const ServerConfig& config) {
                 try { pool.run_all([&](int r, Inkling2Worker& w) { if (!r) { for (int k = 0; k < 2; ++k) { if (prefill_ev[k]) cudaEventDestroy(prefill_ev[k]); if (decode_ev[k]) cudaEventDestroy(decode_ev[k]); } } for(auto e:events[r]) if(e) cudaEventDestroy(e); if (bt[r]) cudaFreeHost(bt[r]); w.destroy(); }); } catch (...) {}
             }
         } guard{pool, bt, events, prefill_ev, decode_ev};
-        pool.run_all([&](int r, Inkling2Worker& w) { w.spec_mode = spec_mode; w.draft_model_dir = config.draft_model_dir; w.dfly2_gamma = config.gamma; w.init(config.model, config.devices[r], config.tp, r, config.tp == 2 ? &comm : nullptr, config.max_batch, config.max_context, max_tok, -1); w.cublas.enable_autotune = false; w.markov_top_l = 64; w.det_w2 = false; });
+        pool.run_all([&](int r, Inkling2Worker& w) { w.spec_mode = spec_mode; w.draft_model_dir = draft_dir; w.dfly2_gamma = config.gamma; w.init(config.model, config.devices[r], config.tp, r, config.tp == 2 ? &comm : nullptr, config.max_batch, config.max_context, max_tok, -1); w.cublas.enable_autotune = false; w.det_w2 = false; });
         size_t free_blocks[2]{};
         const size_t reserve_bytes = (config.gpu_reserve_gb >= 0.0f) ? static_cast<size_t>(double(config.gpu_reserve_gb) * 1024.0 * 1024.0 * 1024.0) : (3ULL << 30);
         pool.run_all([&](int r, Inkling2Worker& w) { free_blocks[r] = w.estimate_free_kv_blocks(config.gpu_mem_util, reserve_bytes); });
@@ -505,6 +531,7 @@ int run_server(const ServerConfig& config) {
         IpcReadyInfo ready; ready.model=config.model; ready.max_batch=config.max_batch; ready.max_context=max_ctx; ready.gpu_kv_blocks=blocks; ready.gpu_kv_tokens=int64_t(blocks)*32; ready.cpu_kv_blocks=kc.max_cpu_blocks;
         ipc.start(config.socket,ready);
         std::cerr << "Serving devices"; for (int d:config.devices) std::cerr << ' ' << d;
+        std::cerr << "; KV=FP8";
         if(disk_store) std::cerr << "; Disk KV blocks=" << disk_blocks << " tails=" << config.disk_tail_slots;
         std::cerr << "; GPU KV blocks=" << blocks << " tokens=" << ready.gpu_kv_tokens << "; CPU blocks=" << kc.max_cpu_blocks << " tails=" << kc.max_cpu_tail_slots << "; batch=" << config.max_batch << " context=" << max_ctx << "; spec=" << config.speculative << "; socket=" << config.socket << '\n';
         using Req = std::shared_ptr<ActiveRequest>;
@@ -721,17 +748,14 @@ int run_server(const ServerConfig& config) {
                 std::vector<Req> dec; for (auto& r:active) if (r->in_decode) dec.push_back(r);
                 if (dec.empty()) break;
                 for (auto& r:dec) if (r->slot>=0 && r->cur_pos>=max_ctx) { kv.release_slot(r->slot,r->committed_tokens,static_cast<int>(r->committed_tokens.size()),true); r->slot=-1; done(r,"length"); remove_active(r); }
-                int tree=(spec_mode == SpecMode::DFly2 || spec_mode == SpecMode::DFlash2) ? config.gamma + 1 : (spec_mode == SpecMode::None ? 1 : config.tree_size);
+                int tree = 1;
                 if (spec_mode == SpecMode::DFly2) {
-                    const char* linear = std::getenv("I2M_DFLY2_LINEAR");
-                    if (!linear || std::strcmp(linear, "1") != 0) {
-                        int active_dec = 0;
-                        for (auto& r : dec) if (r->slot >= 0 && r->in_decode) ++active_dec;
-                        const char* fixed = std::getenv("I2M_DFLY2_SERVE_FIXED_K");
-                        int fixed_k = fixed ? std::atoi(fixed) : 0;
-                        int dfly_k = fixed_k > 0 ? fixed_k : active_dec <= 6 ? 8 : active_dec <= 12 ? 7 : 6;
-                        tree = std::min(config.gamma + 1, dfly_k);
-                    }
+                    int active_dec = 0;
+                    for (auto& r : dec) if (r->slot >= 0 && r->in_decode) ++active_dec;
+                    const char* fixed = std::getenv("I2M_DFLY2_SERVE_FIXED_K");
+                    int fixed_k = fixed ? std::atoi(fixed) : 0;
+                    int dfly_k = fixed_k > 0 ? fixed_k : active_dec <= 6 ? 8 : active_dec <= 12 ? 7 : 6;
+                    tree = std::min(config.gamma + 1, dfly_k);
                 }
                 for (auto& r:dec) if (r->slot>=0) tree=std::min(tree,max_ctx-r->cur_pos);
                 for (auto& r:dec) if (r->slot>=0 && !capacity(r,r->cur_pos+tree)) { ipc.send_error(r->id,"insufficient KV capacity"); cancel(r); remove_active(r); }

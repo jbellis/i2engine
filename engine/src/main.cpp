@@ -60,18 +60,15 @@ int main(int argc, char** argv) {
     int dev0 = 0, dev1 = 1, dev2 = 2, dev3 = 0;
     int het_split = 7, pair2_tree_size = 0;
     int max_tokens = 512;
-    int top_l = 64;
     int tree_size = 5;
     int tail_tree_size = 16;
     float tree_tau = 1.0f;
-    float tree_urgency = -1.0f;
     bool gpu_loop = true;
     int gpu_chunk = 8;
     int warmup = 1;
     int iters = 3;
     int num_prompts = 8;
-    bool use_dspark = true;
-    i2m::SpecMode spec_mode = i2m::SpecMode::DSpark;
+    i2m::SpecMode spec_mode = i2m::SpecMode::DFly2;
     std::string draft_model_dir;
     int dfly2_gamma = 7;
     bool det_w2 = true;
@@ -102,11 +99,9 @@ int main(int argc, char** argv) {
         else if (a == "--het-split") het_split = std::stoi(next());
         else if (a == "--pair2-tree-size") pair2_tree_size = std::stoi(next());
         else if (a == "--max-tokens") max_tokens = std::stoi(next());
-        else if (a == "--top-l") top_l = std::stoi(next());
         else if (a == "--tree-size") tree_size = std::stoi(next());
         else if (a == "--tail-tree-size") tail_tree_size = std::stoi(next());
         else if (a == "--tree-tau") tree_tau = std::stof(next());
-        else if (a == "--tree-urgency") tree_urgency = std::stof(next());
         else if (a == "--gpu-loop") { auto v=next(); if(v!="0" && v!="1") throw std::runtime_error("--gpu-loop expects 0 or 1"); gpu_loop=(v=="1"); }
         else if (a == "--gpu-chunk") gpu_chunk=std::stoi(next());
         else if (a == "--warmup") warmup = std::stoi(next());
@@ -121,15 +116,12 @@ int main(int argc, char** argv) {
         else if (a == "--moe-bf16") { auto v=next(); if(v!="0" && v!="1") throw std::runtime_error("--moe-bf16 expects 0 or 1"); moe_bf16=(v=="1"); }
         else if (a == "--det-w2") { auto v=next(); if(v!="0" && v!="1") throw std::runtime_error("--det-w2 expects 0 or 1"); det_w2=(v=="1"); }
         else if (a == "--dp-prefill") { dp_prefill=next(); if(dp_prefill!="auto" && dp_prefill!="0" && dp_prefill!="1") throw std::runtime_error("--dp-prefill expects auto, 0 or 1"); }
-        else if (a == "--dspark") { use_dspark = (std::stoi(next()) != 0); spec_mode = use_dspark ? i2m::SpecMode::DSpark : i2m::SpecMode::None; }
+        else if (a == "--no-speculative") spec_mode = i2m::SpecMode::None;
         else if (a == "--speculative") {
             auto v=next();
             if(v=="none") spec_mode=i2m::SpecMode::None;
-            else if(v=="dspark") spec_mode=i2m::SpecMode::DSpark;
             else if(v=="dfly2") spec_mode=i2m::SpecMode::DFly2;
-            else if(v=="dflash2") spec_mode=i2m::SpecMode::DFlash2;
-            else { std::cerr << "--speculative expects none, dspark, or dfly2\n"; return 2; }
-            use_dspark=spec_mode==i2m::SpecMode::DSpark;
+            else { std::cerr << "--speculative expects none or dfly2\n"; return 2; }
         }
         else if (a == "--draft-model-dir") draft_model_dir=next();
         else if (a == "--gamma") dfly2_gamma=std::clamp(std::stoi(next()),1,7);
@@ -142,16 +134,15 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (spec_mode == i2m::SpecMode::DFly2 || spec_mode == i2m::SpecMode::DFlash2) {
-        if(draft_model_dir.empty()) { std::cerr << "linear speculative mode requires --draft-model-dir\n"; return 2; }
+    if (spec_mode == i2m::SpecMode::DFly2) {
+        if(draft_model_dir.empty()) { try { draft_model_dir=i2m::resolve_dfly2_model_dir(model_dir); } catch (const std::exception& e) { std::cerr << e.what() << "\n"; return 2; } }
         if(mode!="single" && mode!="tp2") { std::cerr << "DFly2 requires --mode single or tp2\n"; return 2; }
     }
     if (gpu_chunk < 1 || gpu_chunk > 16) { std::cerr << "Invalid gpu chunk\n"; return 2; }
     if ((ar_blocks != 16 && ar_blocks != 24 && ar_blocks != 32) || (short_splits != 0 && short_splits != 3 && short_splits != 4) || tail_max_a < 0) { std::cerr << "Invalid short splits or tail threshold\n"; return 2; }
     if (dp_prefill == "1" && mode != "tp2") throw std::runtime_error("--dp-prefill requires --mode tp2");
-    if ((tree_size != 1 && (tree_size < 2 || tree_size > 16)) || tail_tree_size < 2 || tail_tree_size > 16 || !std::isfinite(tree_tau) || tree_tau <= 0 || !std::isfinite(tree_urgency) || (tree_urgency < 0 && tree_urgency != -1)) { std::cerr << "Invalid tree size or temperature\n"; return 2; }
+    if ((tree_size != 1 && (tree_size < 2 || tree_size > 16)) || tail_tree_size < 2 || tail_tree_size > 16 || !std::isfinite(tree_tau) || tree_tau <= 0) { std::cerr << "Invalid tree size or temperature\n"; return 2; }
 
-    if (top_l != 0 && top_l != 64 && top_l != 128 && top_l != 256) { std::cerr << "Invalid top-l (expected 0, 64, 128, or 256)\n"; return 2; }
 
     auto suite = i2m::load_bench_prompts(prompts_path);
     auto active_prompts = (suite_name == "long") ? suite.long_ctx : suite.short_ctx;
@@ -179,7 +170,6 @@ int main(int argc, char** argv) {
     for (auto* w : {&w0, &w1, &w2, &w3, &dp0, &dp1}) {
         w->spec_mode=spec_mode; w->draft_model_dir=draft_model_dir; w->dfly2_gamma=dfly2_gamma;
     }
-    w0.markov_top_l = w1.markov_top_l = w2.markov_top_l = w3.markov_top_l = top_l;
     w0.short_splits = w1.short_splits = w2.short_splits = w3.short_splits = short_splits;
     w0.tail_max_a = w1.tail_max_a = w2.tail_max_a = w3.tail_max_a = tail_max_a;
     w0.sconv_vec4 = w1.sconv_vec4 = w2.sconv_vec4 = w3.sconv_vec4 = sconv_vec4;
@@ -217,7 +207,6 @@ int main(int argc, char** argv) {
         if (dp_prefill == "auto" && !want_dp_prefill)
             std::fprintf(stderr, "DP prefill auto: using TP2 prefill\n");
         if (want_dp_prefill) {
-            dp0.markov_top_l = dp1.markov_top_l = top_l;
             dp0.moe_bf16 = dp1.moe_bf16 = moe_bf16;
             dp0.sconv_vec4 = dp1.sconv_vec4 = sconv_vec4;
             dp0.short_splits = dp1.short_splits = short_splits;
@@ -246,15 +235,15 @@ int main(int argc, char** argv) {
         return 2;
     }
     double load_s = (i2m::now_ms() - t_load0) / 1000.0;
-    std::fprintf(stderr, "Loaded Inkling-2-Mini (mode=%s dspark=%d spec=%s) in %.2fs\n",
-                 mode.c_str(), use_dspark ? 1 : 0,
-                 spec_mode==i2m::SpecMode::DFly2 ? "dfly2" : spec_mode==i2m::SpecMode::DFlash2 ? "dflash2" : spec_mode==i2m::SpecMode::DSpark ? "dspark" : "none", load_s);
+    std::fprintf(stderr, "Loaded Inkling-2-Mini (mode=%s spec=%s) in %.2fs\n",
+                 mode.c_str(),
+                 spec_mode==i2m::SpecMode::DFly2 ? "dfly2" : "none", load_s);
 
     auto run_once = [&](const std::vector<i2m::BenchPrompt>& ps, int ntok) -> i2m::GenMetrics {
-        if (mode == "single") return w0.generate_batch(ps, ntok, use_dspark, tree_size, tail_tree_size, tree_tau, tree_urgency);
-        if (mode == "dp2") return i2m::generate_batch_dp2(w0, w1, ps, ntok, use_dspark, tree_size, tail_tree_size, tree_tau, tree_urgency);
-        if (mode == "het4") return i2m::generate_batch_het4(w0, w1, w2, w3, ps, het_split, ntok, use_dspark, tree_size, pair2_tree_size, tail_tree_size, tree_tau, tree_urgency);
-        return i2m::generate_batch_tp2(w0, w1, ps, ntok, use_dspark, tree_size, tail_tree_size, tree_tau, tree_urgency, want_dp_prefill ? &dp0 : nullptr, want_dp_prefill ? &dp1 : nullptr);
+        if (mode == "single") return w0.generate_batch(ps, ntok, tree_size, tail_tree_size, tree_tau);
+        if (mode == "dp2") return i2m::generate_batch_dp2(w0, w1, ps, ntok, tree_size, tail_tree_size, tree_tau);
+        if (mode == "het4") return i2m::generate_batch_het4(w0, w1, w2, w3, ps, het_split, ntok, tree_size, pair2_tree_size, tail_tree_size, tree_tau);
+        return i2m::generate_batch_tp2(w0, w1, ps, ntok, tree_size, tail_tree_size, tree_tau, want_dp_prefill ? &dp0 : nullptr, want_dp_prefill ? &dp1 : nullptr);
     };
 
     for (int w = 0; w < warmup; ++w) {
@@ -305,7 +294,7 @@ int main(int argc, char** argv) {
         const auto& P = w0.prof;
         double sum = P.attn_res_ms + P.loop_ctrl_ms + P.attn_proj_ms + P.sconv_ms +
                      P.attn_core_ms + P.moe_ms + P.allreduce_ms + P.lm_head_ms +
-                     P.dspark_ctx_ms + P.dspark_draft_ms + P.dfly2_draft_ms + P.dfly2_verify_ms + P.dflash2_draft_ms;
+                     P.dfly2_draft_ms + P.dfly2_verify_ms;
         auto pct = [&](double v) { return sum > 0.0 ? (100.0 * v / sum) : 0.0; };
         std::fprintf(stderr,
             "PROFILE (rank0, last iter, calls=%d, sum=%.1f ms):\n"
@@ -317,11 +306,9 @@ int main(int argc, char** argv) {
             "  loop_ctrl    : %7.1f ms (%4.1f%%)\n"
             "  allreduce    : %7.1f ms (%4.1f%%)\n"
             "  lm_head      : %7.1f ms (%4.1f%%)\n"
-            "  dspark_ctx   : %7.1f ms (%4.1f%%)\n"
-            "  dspark_draft : %7.1f ms (%4.1f%%)\n"
             "  dfly2_draft  : %7.1f ms (%4.1f%%)\n"
             "  dfly2_verify : %7.1f ms (%4.1f%%)\n"
-            "  dflash2_draft: %7.1f ms (%4.1f%%)\n",
+            ,
             P.calls, sum,
             P.moe_ms, pct(P.moe_ms),
             P.attn_core_ms, pct(P.attn_core_ms),
@@ -331,19 +318,16 @@ int main(int argc, char** argv) {
             P.loop_ctrl_ms, pct(P.loop_ctrl_ms),
             P.allreduce_ms, pct(P.allreduce_ms),
             P.lm_head_ms, pct(P.lm_head_ms),
-            P.dspark_ctx_ms, pct(P.dspark_ctx_ms),
-            P.dspark_draft_ms, pct(P.dspark_draft_ms),
             P.dfly2_draft_ms, pct(P.dfly2_draft_ms),
-            P.dfly2_verify_ms, pct(P.dfly2_verify_ms),
-            P.dflash2_draft_ms, pct(P.dflash2_draft_ms));
+            P.dfly2_verify_ms, pct(P.dfly2_verify_ms));
     }
 
     if (!dump_out.empty()) {
         if (also_long0_check && suite_name == "short" && !suite.long_ctx.empty()) {
             std::vector<i2m::BenchPrompt> l0 = {suite.long_ctx[0]};
             i2m::GenMetrics lm = (mode == "dp2" || mode == "single")
-                ? w0.generate_batch(l0, 64, use_dspark, tree_size, tail_tree_size, tree_tau, tree_urgency)
-                : i2m::generate_batch_tp2(w0, w1, l0, 64, use_dspark, tree_size, tail_tree_size, tree_tau, tree_urgency);
+                ? w0.generate_batch(l0, 64, tree_size, tail_tree_size, tree_tau)
+                : i2m::generate_batch_tp2(w0, w1, l0, 64, tree_size, tail_tree_size, tree_tau);
             write_outputs_json(dump_out, active_prompts, last_gm, &l0, &lm);
         } else {
             write_outputs_json(dump_out, active_prompts, last_gm);

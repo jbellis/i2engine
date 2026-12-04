@@ -25,10 +25,9 @@ struct WeightMap {
         tensors.erase(it);
     }
 };
-struct MtpWeights : WeightMap {};
-struct ModelWeights : WeightMap { int tp_size=1,tp_rank=0,local_vocab=0,vocab_offset=0; MtpWeights mtp; };
+struct ModelWeights : WeightMap { int tp_size=1,tp_rank=0,local_vocab=0,vocab_offset=0; };
 // Synchronizes stream before return, so mapped checkpoint and staging buffers
 // can be closed. Derived keys: layer attention q_side_weight, expert
-// w13_global_scale/w2_global_scale, message_queries, MTP fold_weight/fold_bias.
-ModelWeights load_weights(const std::string& directory,int device,int tp_size,int tp_rank,cudaStream_t stream,bool load_mtp=true);
+// w13_global_scale/w2_global_scale, message_queries.
+ModelWeights load_weights(const std::string& directory,int device,int tp_size,int tp_rank,cudaStream_t stream);
 }

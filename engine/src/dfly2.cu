@@ -1,7 +1,7 @@
 #include "dfly2.hpp"
 #include "cublas_helpers.cuh"
 #include "comm.cuh"
-#include "dspark_kernels.cuh"
+#include "tree_kernels.cuh"
 #include "kernels_core.cuh"
 #include "safetensors.hpp"
 #include "fp4_fp8_ptx.cuh"
@@ -401,7 +401,62 @@ void dfly2_verify_linear_block_tp2(int batch, int gamma, int local_vocab, int un
 #include "kernels_core.cuh"
 namespace i2m {
 namespace {
-constexpr int kMaxSplits = 16;
+constexpr int kMaxSplits = 32;
+__device__ __forceinline__ void dfly_ld4(uint32_t& a,uint32_t& b,uint32_t& c,uint32_t& d,const void* p) {
+    unsigned addr=static_cast<unsigned>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(a),"=r"(b),"=r"(c),"=r"(d) : "r"(addr));
+}
+__device__ __forceinline__ void dfly_ld4_trans(uint32_t& a,uint32_t& b,uint32_t& c,uint32_t& d,const void* p) {
+    unsigned addr=static_cast<unsigned>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(a),"=r"(b),"=r"(c),"=r"(d) : "r"(addr));
+}
+__device__ __forceinline__ void dfly_cp16(void* dst,const void* src) {
+    unsigned a=static_cast<unsigned>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(a),"l"(src) : "memory");
+}
+__device__ __forceinline__ const uint8_t* dfly_kv_addr(DFly2TargetKvView v,int sid,int j,int kh,int nk,int layer,bool value) {
+    if(layer==1) {
+        int blk=v.block_table[size_t(sid)*v.max_blocks_per_seq+(j>>5)];
+        return v.global_kv_pool+((size_t(blk)*v.global_kv_planes+v.l23_global_layer_idx*2+int(value))*32+(j&31))*nk*128+kh*128;
+    }
+    const uint8_t* p=layer==0?(value?v.l20_local_v:v.l20_local_k):(value?v.l22_local_v:v.l22_local_k);
+    return p+((size_t(sid)*v.local_kv_stride+j%v.local_kv_stride)*nk+kh)*128;
+}
+template<bool Global> __global__ void dfly_stage_b_attn_mma(const bf16* q,const bf16* rel,DFly2TargetKvView view,
+    const int32_t* slots,const int32_t* lengths,int heads,int kvheads,int layer,int splits,float* part,float2* ml) {
+    __shared__ __align__(16) bf16 sq[32][136],sk[16][136],sv[16][136];
+    __shared__ __align__(16) uint8_t k8[2][16][128],v8[2][16][128];
+    int tid=threadIdx.x,warp=tid/32,lane=tid%32,gid=lane/4,tg=lane%4;
+    int split=blockIdx.x,b=blockIdx.y/kvheads,kh=blockIdx.y%kvheads,len=lengths[b],sid=slots[b];
+    int start=Global?0:max(0,len-1023),total=max(0,len-start);
+    int eff=Global?max(1,min(splits,(total+1023)/1024)):splits;
+    int j0=start+int(int64_t(total)*split/eff),j1=start+int(int64_t(total)*(split+1)/eff);
+    if(Global && eff>1 && total>=eff*32) { int pages=(total+31)/32; j0=int(int64_t(pages)*split/eff)*32; j1=min(total,int(int64_t(pages)*(split+1)/eff)*32); }
+    if(split>=eff || j0>=j1) { if(tid<24) {int item=(b*8+tid/3)*heads+kh*3+tid%3; ml[size_t(item)*kMaxSplits+split]=make_float2(-INFINITY,0); } return; }
+    for(int i=tid;i<32*16;i+=64) {int row=i/16,col=i%16; uint4 x=make_uint4(0,0,0,0); if(row<24) {int item=(b*8+row/3)*heads+kh*3+row%3; x=*reinterpret_cast<const uint4*>(q+size_t(item)*128+col*8);} *reinterpret_cast<uint4*>(&sq[row][col*8])=bf16x8_to_f16x8(x);}
+    __syncthreads();
+    float o[16][4]={},m[2]={-INFINITY,-INFINITY},l[2]={}; int rows[2]={warp*16+gid,warp*16+gid+8};
+    constexpr float scale=0.08838834764831845f*1.4426950408889634f*kTargetKvKInvScale, log2e=1.4426950408889634f;
+    int far=j0; if(Global && !(j0&15) && len-1024>=j0+16 && j1>=j0+16) far=j0+((min(j1,len-1024)-j0)&~15);
+    auto issue=[&](int base,int stage) { for(int i=tid;i<128;i+=64) {int row=i/8,col=(i%8)*16; dfly_cp16(&k8[stage][row][col],dfly_kv_addr(view,sid,base+row,kh,kvheads,layer,false)+col); dfly_cp16(&v8[stage][row][col],dfly_kv_addr(view,sid,base+row,kh,kvheads,layer,true)+col); } asm volatile("cp.async.commit_group;" ::: "memory"); };
+    if(far>j0) { issue(j0,0); asm volatile("cp.async.wait_group 0;" ::: "memory"); __syncthreads(); }
+    for(int base=j0;base<j1;base+=16) {
+        bool fast=base<far; int n=min(16,j1-base),stage=((base-j0)/16)&1;
+        if(fast && base+16<far) issue(base+16,1-stage);
+        for(int i=tid;i<256;i+=64) {int row=i/16,col=(i%16)*8; uint4 k=make_uint4(0,0,0,0),v=k; if(row<n) {const uint8_t* kp=fast?&k8[stage][row][col]:dfly_kv_addr(view,sid,base+row,kh,kvheads,layer,false)+col; const uint8_t* vp=fast?&v8[stage][row][col]:dfly_kv_addr(view,sid,base+row,kh,kvheads,layer,true)+col; k=fp8x8_e4m3_to_f16x8(*reinterpret_cast<const uint2*>(kp)); v=fp8x8_e4m3_to_f16x8(*reinterpret_cast<const uint2*>(vp));} *reinterpret_cast<uint4*>(&sk[row][col])=k; *reinterpret_cast<uint4*>(&sv[row][col])=v; }
+        __syncthreads();
+        float s[2][4]={};
+        for(int d=0;d<128;d+=16) {uint32_t a0,a1,a2,a3,b0,b1,b2,b3; dfly_ld4(a0,a1,a2,a3,&sq[warp*16+lane%16][d+(lane/16)*8]); dfly_ld4(b0,b1,b2,b3,&sk[(lane/16)*8+lane%8][d+((lane/8)%2)*8]); mma_f16_m16n8k16(s[0][0],s[0][1],s[0][2],s[0][3],a0,a1,a2,a3,b0,b1,s[0][0],s[0][1],s[0][2],s[0][3]); mma_f16_m16n8k16(s[1][0],s[1][1],s[1][2],s[1][3],a0,a1,a2,a3,b2,b3,s[1][0],s[1][1],s[1][2],s[1][3]); }
+        for(int r=0;r<2;++r) for(int h=0;h<2;++h) for(int e=0;e<2;++e) {int row=rows[r],k=h*8+tg*2+e,dist=len+row/3-(base+k); float x=-INFINITY; if(row<24 && k<n && (Global || dist<1024)) {x=s[h][r*2+e]*scale; if(!fast && dist>=0 && dist<1024) {int item=(b*8+row/3)*heads+kh*3+row%3; x+=__bfloat162float(rel[size_t(item)*1024+dist])*log2e;}} s[h][r*2+e]=x; }
+        float p[2][4];
+        for(int r=0;r<2;++r) {int ix=r*2; float rm=fmaxf(fmaxf(s[0][ix],s[0][ix+1]),fmaxf(s[1][ix],s[1][ix+1])); rm=fmaxf(rm,__shfl_xor_sync(0xffffffff,rm,1)); rm=fmaxf(rm,__shfl_xor_sync(0xffffffff,rm,2)); float ps=0; if(rm!=-INFINITY) {float nm=fmaxf(m[r],rm),alpha=l[r]>0?exp2f(m[r]-nm):0; l[r]*=alpha; for(int dt=0;dt<16;++dt) {o[dt][ix]*=alpha;o[dt][ix+1]*=alpha;} for(int j=0;j<4;++j) {p[r][j]=exp2f(s[j/2][ix+j%2]-nm);ps+=p[r][j];} m[r]=nm; } else for(int j=0;j<4;++j) p[r][j]=0; ps+=__shfl_xor_sync(0xffffffff,ps,1);ps+=__shfl_xor_sync(0xffffffff,ps,2); l[r]+=ps; }
+        uint32_t a0=pack_probs_f16(p[0][0],p[0][1]),a1=pack_probs_f16(p[1][0],p[1][1]),a2=pack_probs_f16(p[0][2],p[0][3]),a3=pack_probs_f16(p[1][2],p[1][3]);
+        for(int dt=0;dt<16;dt+=2) {uint32_t b0,b1,b2,b3;dfly_ld4_trans(b0,b1,b2,b3,&sv[lane%16][(dt+lane/16)*8]);mma_f16_m16n8k16(o[dt][0],o[dt][1],o[dt][2],o[dt][3],a0,a1,a2,a3,b0,b1,o[dt][0],o[dt][1],o[dt][2],o[dt][3]);mma_f16_m16n8k16(o[dt+1][0],o[dt+1][1],o[dt+1][2],o[dt+1][3],a0,a1,a2,a3,b2,b3,o[dt+1][0],o[dt+1][1],o[dt+1][2],o[dt+1][3]);}
+        if(fast && base+16<far) asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+    }
+    for(int r=0;r<2;++r) if(rows[r]<24) {int item=(b*8+rows[r]/3)*heads+kh*3+rows[r]%3;size_t pi=size_t(item)*kMaxSplits+split; if(!tg) ml[pi]=make_float2(l[r]>0?m[r]*0.6931471805599453f:-INFINITY,l[r]); for(int dt=0;dt<16;++dt) {int col=dt*8+tg*2;part[pi*128+col]=o[dt][r*2]*kTargetKvVInvScale;part[pi*128+col+1]=o[dt][r*2+1]*kTargetKvVInvScale;} }
+}
 __global__ void dfly_transpose_rel(const bf16* src, bf16* dst) {
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i<16*1024) dst[i]=src[(i%16)*1024+i/16];
@@ -418,6 +473,12 @@ __device__ float dfly_dot4(const float* q, const bf16* k) {
     for(int u=0;u<4;++u) x+=q[u]*v[u];
     for(int d=16;d;d>>=1) x+=__shfl_xor_sync(0xffffffff,x,d);
     return x*0.08838834764831845f;
+}
+__device__ __forceinline__ void dfly_load4_fp8(const uint8_t* p, float* x) {
+    __half2 a, b;
+    fp8x4_e4m3_to_half2x2(*reinterpret_cast<const uint32_t*>(p), a, b);
+    float2 af=__half22float2(a), bf=__half22float2(b);
+    x[0]=af.x; x[1]=af.y; x[2]=bf.x; x[3]=bf.y;
 }
 // Stage B shares each tile across eight query slots; Stage C shares each token
 // across the three heads in a GQA group.
@@ -439,16 +500,16 @@ template<bool StageB> __global__ void dfly_ctx_attn_shared(const bf16* q,const b
     float qv[3][4],acc[3][4]={},mx[3]={-INFINITY,-INFINITY,-INFINITY},z[3]={};
     #pragma unroll
     for(int g=0;g<3;++g) dfly_load4(q+size_t(item[g])*128+lane*4,qv[g]);
-    __shared__ __align__(16) bf16 sk[StageB?8:1][128];
-    __shared__ __align__(16) bf16 sv[StageB?8:1][128];
-    const bf16* ck=layer==0?view.l20_local_k:view.l22_local_k;
-    const bf16* cv=layer==0?view.l20_local_v:view.l22_local_v;
+    __shared__ __align__(16) uint8_t sk[StageB?8:1][128];
+    __shared__ __align__(16) uint8_t sv[StageB?8:1][128];
+    const uint8_t* ck=layer==0?view.l20_local_k:view.l22_local_k;
+    const uint8_t* cv=layer==0?view.l20_local_v:view.l22_local_v;
     constexpr int tile=StageB?8:1;
     for(int jt=j0;jt<j1;jt+=tile) {
         int tlen=min(tile,j1-jt), warp=threadIdx.x>>5;
-        const bf16 *direct_k=nullptr,*direct_v=nullptr;
+        const uint8_t *direct_k=nullptr,*direct_v=nullptr;
         if(warp<tlen) {
-            int j=jt+warp; const bf16 *k,*v;
+            int j=jt+warp; const uint8_t *k,*v;
             if(global) {
                 int blk=view.block_table[sid*view.max_blocks_per_seq+(j>>5)];
                 size_t off=((size_t(blk)*view.global_kv_planes+view.l23_global_layer_idx*2)*32+(j&31))*kvheads*128+kh*128;
@@ -458,8 +519,8 @@ template<bool StageB> __global__ void dfly_ctx_attn_shared(const bf16* q,const b
                 k=ck+off; v=cv+off;
             }
             if constexpr (StageB) {
-                *reinterpret_cast<uint2*>(&sk[warp][lane*4])=*reinterpret_cast<const uint2*>(k+lane*4);
-                *reinterpret_cast<uint2*>(&sv[warp][lane*4])=*reinterpret_cast<const uint2*>(v+lane*4);
+                *reinterpret_cast<uint32_t*>(&sk[warp][lane*4])=*reinterpret_cast<const uint32_t*>(k+lane*4);
+                *reinterpret_cast<uint32_t*>(&sv[warp][lane*4])=*reinterpret_cast<const uint32_t*>(v+lane*4);
             } else { direct_k=k; direct_v=v; }
         }
         if constexpr (StageB) __syncthreads();
@@ -467,15 +528,15 @@ template<bool StageB> __global__ void dfly_ctx_attn_shared(const bf16* q,const b
             int dist=len+qs-(jt+t);
             if(!global && dist>=1024) continue;
             float kv[4],vv[4];
-            if constexpr (StageB) { dfly_load4(&sk[t][lane*4],kv); dfly_load4(&sv[t][lane*4],vv); }
-            else { dfly_load4(direct_k+lane*4,kv); dfly_load4(direct_v+lane*4,vv); }
+            if constexpr (StageB) { dfly_load4_fp8(&sk[t][lane*4],kv); dfly_load4_fp8(&sv[t][lane*4],vv); }
+            else { dfly_load4_fp8(direct_k+lane*4,kv); dfly_load4_fp8(direct_v+lane*4,vv); }
             #pragma unroll
             for(int g=0;g<3;++g) {
                 float dot=0;
                 #pragma unroll
                 for(int u=0;u<4;++u) dot+=qv[g][u]*kv[u];
                 for(int d=16;d;d>>=1) dot+=__shfl_xor_sync(0xffffffff,dot,d);
-                dot*=0.08838834764831845f;
+                dot*=0.08838834764831845f * kTargetKvKInvScale;
                 if(dist>=0 && dist<1024) dot+=__bfloat162float(rel[size_t(item[g])*1024+dist]);
                 float nm=fmaxf(mx[g],dot),a=__expf(mx[g]-nm),w=__expf(dot-nm);
                 z[g]=z[g]*a+w; mx[g]=nm;
@@ -489,7 +550,7 @@ template<bool StageB> __global__ void dfly_ctx_attn_shared(const bf16* q,const b
     for(int g=0;g<3;++g) {
         size_t pi=size_t(item[g])*kMaxSplits+split;
         #pragma unroll
-        for(int u=0;u<4;++u) part[pi*128+lane*4+u]=acc[g][u];
+        for(int u=0;u<4;++u) part[pi*128+lane*4+u]=acc[g][u]*kTargetKvVInvScale;
         if(!lane) ml[pi]=make_float2(mx[g],z[g]);
     }
 }
@@ -502,30 +563,30 @@ template<bool Shared> __global__ void dfly_tree_ctx(const bf16* q,const bf16* re
  if(j0>=j1) { if(!lane) for(int g=0;g<3;++g) ml[size_t(item[g])*kMaxSplits+split]=make_float2(-INFINITY,0.f); return; }
  float qv[3][4],acc[3][4]={},mx[3]={-INFINITY,-INFINITY,-INFINITY},z[3]={};
  for(int g=0;g<3;++g) dfly_load4(q+size_t(item[g])*128+lane*4,qv[g]);
- __shared__ __align__(16) bf16 sk[Shared?8:1][128],sv[Shared?8:1][128];
+ __shared__ __align__(16) uint8_t sk[Shared?8:1][128],sv[Shared?8:1][128];
  int tile=Shared?8:1;
  for(int jt=j0;jt<j1;jt+=tile) {
   int n=min(tile,j1-jt);
   if constexpr (Shared) {
    for(int k=w;k<n;k+=width) { size_t off=((size_t(sid)*view.local_kv_stride+(jt+k)%view.local_kv_stride)*kvheads+kh)*128+lane*4;
-    *reinterpret_cast<uint2*>(&sk[k][lane*4])=*reinterpret_cast<const uint2*>(view.l22_local_k+off);
-    *reinterpret_cast<uint2*>(&sv[k][lane*4])=*reinterpret_cast<const uint2*>(view.l22_local_v+off); }
+    *reinterpret_cast<uint32_t*>(&sk[k][lane*4])=*reinterpret_cast<const uint32_t*>(view.l22_local_k+off);
+    *reinterpret_cast<uint32_t*>(&sv[k][lane*4])=*reinterpret_cast<const uint32_t*>(view.l22_local_v+off); }
    __syncthreads();
   }
   for(int k=0;k<n;++k) {
    int dist=len+slot-jt-k; if(dist>=1024) continue;
    float kv[4],vv[4];
-   if constexpr (!Shared) { size_t off=((size_t(sid)*view.local_kv_stride+(jt+k)%view.local_kv_stride)*kvheads+kh)*128+lane*4; dfly_load4(view.l22_local_k+off,kv);dfly_load4(view.l22_local_v+off,vv); }
-   else { dfly_load4(&sk[k][lane*4],kv);dfly_load4(&sv[k][lane*4],vv); }
+   if constexpr (!Shared) { size_t off=((size_t(sid)*view.local_kv_stride+(jt+k)%view.local_kv_stride)*kvheads+kh)*128+lane*4; dfly_load4_fp8(view.l22_local_k+off,kv);dfly_load4_fp8(view.l22_local_v+off,vv); }
+   else { dfly_load4_fp8(&sk[k][lane*4],kv);dfly_load4_fp8(&sv[k][lane*4],vv); }
    for(int g=0;g<3;++g) { float dot=0; for(int u=0;u<4;++u) dot+=qv[g][u]*kv[u];
     for(int d=16;d;d>>=1) dot+=__shfl_xor_sync(0xffffffff,dot,d);
-    dot*=0.08838834764831845f; if(dist>=0) dot+=__bfloat162float(rel[size_t(item[g])*1024+dist]);
+    dot*=0.08838834764831845f * kTargetKvKInvScale; if(dist>=0) dot+=__bfloat162float(rel[size_t(item[g])*1024+dist]);
     float nm=fmaxf(mx[g],dot),a=__expf(mx[g]-nm),v=__expf(dot-nm);z[g]=z[g]*a+v;mx[g]=nm;
     for(int u=0;u<4;++u) acc[g][u]=acc[g][u]*a+v*vv[u]; }
   }
   if constexpr (Shared) __syncthreads();
  }
- for(int g=0;g<3;++g) {size_t pi=size_t(item[g])*kMaxSplits+split;for(int u=0;u<4;++u) part[pi*128+lane*4+u]=acc[g][u];if(!lane) ml[pi]=make_float2(mx[g],z[g]);}
+ for(int g=0;g<3;++g) {size_t pi=size_t(item[g])*kMaxSplits+split;for(int u=0;u<4;++u) part[pi*128+lane*4+u]=acc[g][u]*kTargetKvVInvScale;if(!lane) ml[pi]=make_float2(mx[g],z[g]);}
 }
 __device__ void dfly_merge_context(int item,int splits,const float* part,const float2* ml,
                                     float& mx,float& z,float* acc) {
@@ -643,6 +704,13 @@ __global__ void fusion_finish(const bf16* embedding, const bf16* delta, const bf
         }
     }
 }
+}
+void dfly2_test_stage_b_mma(const bf16* q,const bf16* rel,DFly2TargetKvView view,const int32_t* slots,const int32_t* lengths,int batch,int layer,int splits,float* ref,float2* ref_ml,float* out,float2* out_ml,cudaStream_t stream) {
+    constexpr int heads=3,kvheads=1;
+    dfly_ctx_attn_shared<true><<<dim3(splits,batch*kvheads),256,0,stream>>>(q,rel,view,slots,lengths,heads,kvheads,layer,0,splits,ref,ref_ml);
+    if(layer==1) dfly_stage_b_attn_mma<true><<<dim3(splits,batch*kvheads),64,0,stream>>>(q,rel,view,slots,lengths,heads,kvheads,layer,splits,out,out_ml);
+    else dfly_stage_b_attn_mma<false><<<dim3(splits,batch*kvheads),64,0,stream>>>(q,rel,view,slots,lengths,heads,kvheads,layer,splits,out,out_ml);
+    CUDA_CHECK(cudaGetLastError());
 }
 namespace {
 __global__ void dfly_quantize_w4_lm_head(const bf16* w, uint32_t* packed, __half* scales) {
@@ -804,6 +872,7 @@ void DFly2DraftEngine::init(const std::string& directory, int device, int tp_siz
     weights_.load(directory, device, tp_size, tp_rank, stream);
     device_ = device; max_batch_ = max_batch; tp_size_ = tp_size; tp_rank_ = tp_rank;
     CUDA_CHECK(cudaSetDevice(device));
+    CUDA_CHECK(cudaDeviceGetAttribute(&sm_count_,cudaDevAttrMultiProcessorCount,device));
     int cc_major=0,cc_minor=0;CUDA_CHECK(cudaDeviceGetAttribute(&cc_major,cudaDevAttrComputeCapabilityMajor,device));CUDA_CHECK(cudaDeviceGetAttribute(&cc_minor,cudaDevAttrComputeCapabilityMinor,device));
     const char* fp8_env=std::getenv("I2M_DFLY2_FP8_WEIGHTS");use_fp8_weights_=cc_major*10+cc_minor>=89 && (!fp8_env || std::strcmp(fp8_env,"0")!=0);
     const char* tune_env=std::getenv("I2M_DFLY2_FP8_AUTOTUNE");fp8_autotune_=tune_env && std::strcmp(tune_env,"1")==0;
@@ -1051,8 +1120,9 @@ void DFly2DraftEngine::stage_b(int batch, const int32_t* slots, const int32_t* l
         if(use_fp8_weights_) linear_fp8(rows,b_x_,fp8_b_qrgkv_[l],b_qrgkv_,c,stream); else c.gemm_bf16_nt(rows,width,2304,b_x_,2304,b_qrgkv_w_[l],2304,b_qrgkv_,width);
         dfly_stage_b_qkrv_prep<<<rows,256,0,stream>>>(b_qrgkv_,weights_.at(a+"q_scale").data,weights_.at(a+"r_scale").data,lengths,nh,nk,width,l==1,b_q_,b_r_,b_k_,b_v_);
         c.gemm_bf16_nt(rows*nh,1024,16,b_r_,16,rel_proj_t_[l],16,b_rel_all_,1024);
-        int splits=l==1?(batch<=4?16:batch<=12?8:4):(batch<=4?8:batch<=12?4:2);
-        dfly_ctx_attn_shared<true><<<dim3(splits,batch*nk),256,0,stream>>>(b_q_,b_rel_all_,target,slots,lengths,nh,nk,l,0,splits,attn_split_o_,attn_split_ml_);
+        int splits=l==1?std::clamp(4*sm_count_/std::max(1,batch*nk),1,kMaxSplits):std::clamp(2*sm_count_/std::max(1,batch*nk),1,8);
+        if(l==1) dfly_stage_b_attn_mma<true><<<dim3(splits,batch*nk),64,0,stream>>>(b_q_,b_rel_all_,target,slots,lengths,nh,nk,l,splits,attn_split_o_,attn_split_ml_);
+        else dfly_stage_b_attn_mma<false><<<dim3(splits,batch*nk),64,0,stream>>>(b_q_,b_rel_all_,target,slots,lengths,nh,nk,l,splits,attn_split_o_,attn_split_ml_);
         dfly_b_merge_intra_gate_sink<<<rows*nh,32,0,stream>>>(b_q_,b_k_,b_v_,b_qrgkv_,b_rel_all_,weights_.at(a+"intra_rel_bias").data,nh,nk,width,splits,attn_split_o_,attn_split_ml_,b_ao_);
         if(use_fp8_weights_) linear_fp8(rows,b_ao_,fp8_b_wo_[l],b_out_,c,stream); else gemm(2304,nh*128,b_ao_,a+"wo_ud.weight",b_out_);
         if(tp_size_==2) launch_allreduce_bf16_2gpu(*comm,tp_rank_,b_out_,b_out_,rows*2304,stream);

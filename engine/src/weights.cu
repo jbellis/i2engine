@@ -47,15 +47,9 @@ bool ends(const std::string& s, const std::string& suffix) {
     return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
-__global__ void bf16_to_f64_kernel(const __nv_bfloat16* __restrict__ src, double* __restrict__ dst, size_t n) {
-    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = static_cast<double>(__bfloat162float(src[i]));
-}
 
-__global__ void f64_to_bf16_kernel(const double* __restrict__ src, __nv_bfloat16* __restrict__ dst, size_t n) {
-    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = __float2bfloat16_rn(static_cast<float>(src[i]));
-}
+
+
 
 // Fast reusable pinned staging buffer to avoid repeated cudaMallocHost/cudaFreeHost overhead.
 struct PinnedStager {
@@ -250,98 +244,22 @@ void repack_tensor(WeightTensor& w, bool scale, int experts, cudaStream_t stream
     w.data=out;
 }
 
-// GPU FP64 folding matching vLLM dspark.py Inkling2MarkovHead.fold (takes ~30ms instead of 30s on CPU!)
-void fold_markov_head_gpu(ModelWeights& result, cudaStream_t stream) {
-    const int V = result.local_vocab;
-    const int H = 2304;
-    const int R = 256;
-    const int chunk_rows = 4096;
-
-    const auto* lm_dev = result.at("model.llm.unembed.weight").as<__nv_bfloat16>();
-    const auto* hw_dev = result.mtp.at("markov_head.hidden_out.weight").as<__nv_bfloat16>();
-    const auto* hb_dev = result.mtp.at("markov_head.hidden_out.bias").as<__nv_bfloat16>();
-
-    WeightTensor fw, fb;
-    fw.shape = {V, R};
-    fw.dtype = "BF16";
-    fw.nbytes = static_cast<size_t>(V) * R * sizeof(__nv_bfloat16);
-    fb.shape = {V};
-    fb.dtype = "BF16";
-    fb.nbytes = static_cast<size_t>(V) * sizeof(__nv_bfloat16);
-    CUDA_CHECK(cudaMalloc(&fw.data, fw.nbytes));
-    CUDA_CHECK(cudaMalloc(&fb.data, fb.nbytes));
-
-    double *d_head = nullptr, *d_proj = nullptr, *d_bias = nullptr, *d_out_w = nullptr, *d_out_b = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_head, static_cast<size_t>(chunk_rows) * H * sizeof(double)));
-    CUDA_CHECK(cudaMalloc(&d_proj, static_cast<size_t>(H) * R * sizeof(double)));
-    CUDA_CHECK(cudaMalloc(&d_bias, static_cast<size_t>(H) * sizeof(double)));
-    CUDA_CHECK(cudaMalloc(&d_out_w, static_cast<size_t>(chunk_rows) * R * sizeof(double)));
-    CUDA_CHECK(cudaMalloc(&d_out_b, static_cast<size_t>(chunk_rows) * sizeof(double)));
-
-    cublasHandle_t handle = nullptr;
-    CUBLAS_CHECK(cublasCreate(&handle));
-    CUBLAS_CHECK(cublasSetStream(handle, stream));
-
-    bf16_to_f64_kernel<<<(H * R + 255) / 256, 256, 0, stream>>>(hw_dev, d_proj, size_t(H) * R);
-    bf16_to_f64_kernel<<<(H + 255) / 256, 256, 0, stream>>>(hb_dev, d_bias, H);
-
-    const double one = 1.0, zero = 0.0;
-    for (int start = 0; start < V; start += chunk_rows) {
-        int rows = std::min(chunk_rows, V - start);
-        size_t n_head = static_cast<size_t>(rows) * H;
-        bf16_to_f64_kernel<<<(n_head + 255) / 256, 256, 0, stream>>>(lm_dev + static_cast<size_t>(start) * H, d_head, n_head);
-
-        // Row-major out_w[rows, R] = head[rows, H] * proj[H, R]
-        // Col-major: out_w^T[R, rows] = proj^T[R, H] * head^T[H, rows]
-        CUBLAS_CHECK(cublasDgemm(handle, CUBLAS_OP_N, CUBLAS_OP_N,
-                                 R, rows, H, &one,
-                                 d_proj, R,
-                                 d_head, H,
-                                 &zero, d_out_w, R));
-        // Row-major out_b[rows, 1] = head[rows, H] * bias[H, 1]
-        // Col-major: out_b[rows] = head^T[H, rows]^T * bias[H]
-        CUBLAS_CHECK(cublasDgemv(handle, CUBLAS_OP_T, H, rows, &one,
-                                 d_head, H, d_bias, 1, &zero, d_out_b, 1));
-
-        size_t n_ow = static_cast<size_t>(rows) * R;
-        f64_to_bf16_kernel<<<(n_ow + 255) / 256, 256, 0, stream>>>(
-            d_out_w, static_cast<__nv_bfloat16*>(fw.data) + static_cast<size_t>(start) * R, n_ow);
-        f64_to_bf16_kernel<<<(rows + 255) / 256, 256, 0, stream>>>(
-            d_out_b, static_cast<__nv_bfloat16*>(fb.data) + start, rows);
-    }
-
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-    CUBLAS_CHECK(cublasDestroy(handle));
-    cudaFree(d_head);
-    cudaFree(d_proj);
-    cudaFree(d_bias);
-    cudaFree(d_out_w);
-    cudaFree(d_out_b);
-
-    result.mtp.tensors.emplace("fold_weight", std::move(fw));
-    result.mtp.tensors.emplace("fold_bias", std::move(fb));
-    result.mtp.erase_free("markov_head.hidden_out.weight");
-    result.mtp.erase_free("markov_head.hidden_out.bias");
-}
-
 } // namespace
 
-ModelWeights load_weights(const std::string& dir, int device, int tp, int rank, cudaStream_t stream, bool load_mtp) {
+ModelWeights load_weights(const std::string& dir, int device, int tp, int rank, cudaStream_t stream) {
     if ((tp != 1 && tp != 2) || rank < 0 || rank >= tp) {
         throw std::invalid_argument("invalid TP size/rank");
     }
     CUDA_CHECK(cudaSetDevice(device));
     ModelWeights result;
     result.device = device;
-    result.mtp.device = device;
     result.tp_size = tp;
     result.tp_rank = rank;
     result.local_vocab = 201024 / tp;
     result.vocab_offset = rank * result.local_vocab;
 
-    SafeTensorsFile target, mtp;
+    SafeTensorsFile target;
     target.open(dir + "/model-00001-of-00001.safetensors");
-    if (load_mtp) mtp.open(dir + "/mtp.safetensors");
 
     PinnedStager stager;
 
@@ -370,18 +288,6 @@ ModelWeights load_weights(const std::string& dir, int device, int tp, int rank, 
             }
         }
     }
-    for (const auto& [name, t] : mtp.tensors()) {
-        int axis = -1;
-        if (name.rfind("layers.", 0) == 0) {
-            if (ends(name, "self_attn.o_proj.weight") || ends(name, "mlp.down_proj.weight")) axis = 1;
-            else if (ends(name, "self_attn.q_proj.weight") || ends(name, "self_attn.k_proj.weight") ||
-                     ends(name, "self_attn.v_proj.weight") || ends(name, "self_attn.k_proj_ctx.weight") ||
-                     ends(name, "self_attn.v_proj_ctx.weight") || ends(name, "mlp.gate_proj.weight") ||
-                     ends(name, "mlp.up_proj.weight")) axis = 0;
-        }
-        copy_tensor(result.mtp, t, axis, tp, rank, false, stager, stream);
-    }
-
     for (int i = 0; i < 24; i++) {
         std::string base = "model.llm.layers." + std::to_string(i);
         std::string a = base + ".attn.";
@@ -453,7 +359,6 @@ ModelWeights load_weights(const std::string& dir, int device, int tp, int rank, 
         put(result, "message_queries", msgs.data(), msgs.size() * 4, {12, 4, 2304}, "F32", stream);
     }
 
-    if (load_mtp) fold_markov_head_gpu(result, stream);
     return result;
 }
 

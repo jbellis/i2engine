@@ -1,3 +1,8 @@
+#include "../src/target_kv_layout.hpp"
+static_assert(i2m::target_kv_block_bytes(1024) == 524288);
+static_assert(i2m::target_kv_block_bytes(512) == 262144);
+static_assert(i2m::target_tail_bytes(1024, 2304, true) == 94179840);
+static_assert(i2m::target_tail_bytes(512, 2304, true) == 49746432);
 #include "kv_cache.hpp"
 #include <algorithm>
 #include <cassert>

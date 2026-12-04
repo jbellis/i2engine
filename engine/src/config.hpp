@@ -55,20 +55,6 @@ struct ModelConfig {
     std::array<bool, 24> is_local_layer{};
     std::array<bool, 24> is_nvfp4_layer{};
 
-    // MTP / DSpark
-    int mtp_hidden_size = 2304;
-    int mtp_num_layers = 3;
-    int mtp_num_attention_heads = 24;
-    int mtp_num_key_value_heads = 8;
-    int mtp_head_dim = 128;
-    int mtp_intermediate_size = 9216;
-    float mtp_rope_theta = 1000000.0f;
-    int mtp_sliding_window_size = 1024;
-    int mtp_block_size = 8;
-    int mtp_markov_rank = 256;
-    std::array<bool, 3> mtp_is_local_layer{true, false, true};
-    std::vector<int> mtp_target_layer_ids{5, 23, 41, 48};
-
     int total_visits() const {
         return core_start + (core_end - core_start) * num_passes + (num_hidden_layers - core_end);
     }
@@ -125,28 +111,6 @@ struct ModelConfig {
             cfg.is_nvfp4_layer[i] = (i < 20);
         }
 
-        if (root.contains("mtp_config")) {
-            const JsonValue& mc = root.at("mtp_config");
-            cfg.mtp_hidden_size = static_cast<int>(mc.at("hidden_size").as_int());
-            cfg.mtp_num_layers = static_cast<int>(mc.at("num_hidden_layers").as_int());
-            cfg.mtp_num_attention_heads = static_cast<int>(mc.at("num_attention_heads").as_int());
-            cfg.mtp_num_key_value_heads = static_cast<int>(mc.at("num_key_value_heads").as_int());
-            cfg.mtp_head_dim = static_cast<int>(mc.at("head_dim").as_int());
-            cfg.mtp_intermediate_size = static_cast<int>(mc.at("intermediate_size").as_int());
-            cfg.mtp_rope_theta = static_cast<float>(mc.at("rope_theta").as_double());
-            cfg.mtp_sliding_window_size = static_cast<int>(mc.at("sliding_window_size").as_int());
-            cfg.mtp_block_size = static_cast<int>(mc.at("block_size").as_int());
-            cfg.mtp_markov_rank = static_cast<int>(mc.at("markov_rank").as_int());
-            cfg.mtp_is_local_layer.fill(false);
-            for (const auto& lid : mc.at("local_layer_ids").as_array()) {
-                int i = static_cast<int>(lid.as_int());
-                if (i >= 0 && i < 3) cfg.mtp_is_local_layer[i] = true;
-            }
-            cfg.mtp_target_layer_ids.clear();
-            for (const auto& tid : mc.at("target_layer_ids").as_array()) {
-                cfg.mtp_target_layer_ids.push_back(static_cast<int>(tid.as_int()));
-            }
-        }
         return cfg;
     }
 };

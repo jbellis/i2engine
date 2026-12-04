@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cmath>
 #include <vector>
+#include <tuple>
 #include <string>
 #include <fstream>
 #include <stdexcept>
@@ -11,9 +12,42 @@
 #include "../src/cublas_helpers.cuh"
 #include "../src/safetensors.hpp"
 #include "../src/sampling_math.hpp"
+#include "../src/fp4_fp8_ptx.cuh"
+#include <cuda_fp8.h>
 
 namespace i2m { void dfly2_test_w4_projection(const __nv_bfloat16*,const __nv_bfloat16*,float*,int,int,cudaStream_t); }
 namespace i2m { void dfly2_test_fp8_linear(const __nv_bfloat16*,const __nv_bfloat16*,__nv_bfloat16*,int,int,int,cudaStream_t); }
+namespace i2m { void dfly2_test_stage_b_mma(const __nv_bfloat16*,const __nv_bfloat16*,DFly2TargetKvView,const int32_t*,const int32_t*,int,int,int,float*,float2*,float*,float2*,cudaStream_t); }
+static void stage_b_mma_test() {
+    for(auto c : {std::tuple{0,2,64},std::tuple{0,2,1500},std::tuple{1,1,64},std::tuple{1,2,1025},std::tuple{1,2,4113},std::tuple{1,1,65536}}) {
+        auto [layer,batch,len]=c; constexpr int splits=8, stride=32, heads=3, ring=1056;
+        int items=batch*8*heads, pages=(len+31)/32;
+        std::vector<__nv_bfloat16> q(size_t(items)*128),rel(size_t(items)*1024);
+        uint32_t state=123; auto rnd=[&](){state=state*1664525u+1013904223u;return float(int(state>>16)%2001-1000)/1000.f;};
+        for(auto& x:q) x=__float2bfloat16(rnd()); for(auto& x:rel) x=__float2bfloat16(rnd()*0.1f);
+        size_t bytes=layer?size_t(batch)*pages*2*32*128:size_t(batch)*ring*128;
+        std::vector<uint8_t> k(bytes),v(layer?0:bytes); for(auto& x:k)x=__nv_fp8_e4m3(rnd()).__x; for(auto& x:v)x=__nv_fp8_e4m3(rnd()).__x;
+        std::vector<int32_t> table(size_t(batch)*pages),slots(batch),lens(batch,len);
+        for(int b=0;b<batch;++b) {slots[b]=b;for(int j=0;j<pages;++j)table[size_t(b)*pages+j]=b*pages+j;}
+        __nv_bfloat16 *dq,*dr;uint8_t *dk,*dv=nullptr;int32_t *dt,*ds,*dl;float *rp,*op;float2 *rm,*om;
+        CUDA_CHECK(cudaMalloc(&dq,q.size()*sizeof(*dq)));CUDA_CHECK(cudaMalloc(&dr,rel.size()*sizeof(*dr)));CUDA_CHECK(cudaMalloc(&dk,k.size())); if(!layer) CUDA_CHECK(cudaMalloc(&dv,v.size()));
+        CUDA_CHECK(cudaMalloc(&dt,table.size()*sizeof(*dt)));CUDA_CHECK(cudaMalloc(&ds,slots.size()*sizeof(*ds)));CUDA_CHECK(cudaMalloc(&dl,lens.size()*sizeof(*dl)));
+        size_t count=size_t(items)*stride;CUDA_CHECK(cudaMalloc(&rp,count*128*sizeof(float)));CUDA_CHECK(cudaMalloc(&op,count*128*sizeof(float)));CUDA_CHECK(cudaMalloc(&rm,count*sizeof(float2)));CUDA_CHECK(cudaMalloc(&om,count*sizeof(float2)));
+        CUDA_CHECK(cudaMemcpy(dq,q.data(),q.size()*sizeof(*dq),cudaMemcpyHostToDevice));CUDA_CHECK(cudaMemcpy(dr,rel.data(),rel.size()*sizeof(*dr),cudaMemcpyHostToDevice));CUDA_CHECK(cudaMemcpy(dk,k.data(),k.size(),cudaMemcpyHostToDevice));if(!layer)CUDA_CHECK(cudaMemcpy(dv,v.data(),v.size(),cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dt,table.data(),table.size()*sizeof(*dt),cudaMemcpyHostToDevice));CUDA_CHECK(cudaMemcpy(ds,slots.data(),slots.size()*sizeof(*ds),cudaMemcpyHostToDevice));CUDA_CHECK(cudaMemcpy(dl,lens.data(),lens.size()*sizeof(*dl),cudaMemcpyHostToDevice));
+        i2m::DFly2TargetKvView view;view.l20_local_k=dk;view.l20_local_v=dv;view.local_kv_stride=ring;view.global_kv_pool=dk;view.global_kv_planes=2;view.l23_global_layer_idx=0;view.block_table=dt;view.max_blocks_per_seq=pages;
+        i2m::dfly2_test_stage_b_mma(dq,dr,view,ds,dl,batch,layer,splits,rp,rm,op,om,0);
+        std::vector<float> a(count*128),z(count*128);std::vector<float2> am(count),zm(count);
+        CUDA_CHECK(cudaMemcpy(a.data(),rp,a.size()*sizeof(float),cudaMemcpyDeviceToHost));CUDA_CHECK(cudaMemcpy(z.data(),op,z.size()*sizeof(float),cudaMemcpyDeviceToHost));CUDA_CHECK(cudaMemcpy(am.data(),rm,count*sizeof(float2),cudaMemcpyDeviceToHost));CUDA_CHECK(cudaMemcpy(zm.data(),om,count*sizeof(float2),cudaMemcpyDeviceToHost));
+        double dot=0,aa=0,zz=0;float err=0;
+        for(int item=0;item<items;++item) {float ma=-INFINITY,mz=-INFINITY;for(int s=0;s<splits;++s){auto x=am[size_t(item)*stride+s],y=zm[size_t(item)*stride+s];if(!std::isfinite(x.y)||!std::isfinite(y.y)||x.y<0||y.y<0||(x.y==0 && x.x!=-INFINITY)||(y.y==0 && y.x!=-INFINITY))throw std::runtime_error("invalid attention ml");if(x.y>0){if(!std::isfinite(x.x)||!std::isfinite(x.y))throw std::runtime_error("reference ml nonfinite");ma=std::max(ma,x.x);}if(y.y>0){if(!std::isfinite(y.x)||!std::isfinite(y.y))throw std::runtime_error("mma ml nonfinite");mz=std::max(mz,y.x);}}
+          float za=0,zb=0;for(int s=0;s<splits;++s){auto x=am[size_t(item)*stride+s],y=zm[size_t(item)*stride+s];if(!std::isfinite(x.y)||!std::isfinite(y.y)||x.y<0||y.y<0||(x.y==0 && x.x!=-INFINITY)||(y.y==0 && y.x!=-INFINITY))throw std::runtime_error("invalid attention ml");if(x.y>0)za+=x.y*std::exp(x.x-ma);if(y.y>0)zb+=y.y*std::exp(y.x-mz);}if(!(za>0&&zb>0))throw std::runtime_error("empty attention");
+          for(int d=0;d<128;++d){float x=0,y=0;for(int s=0;s<splits;++s){size_t pi=size_t(item)*stride+s;if(am[pi].y>0)x+=a[pi*128+d]*std::exp(am[pi].x-ma);if(zm[pi].y>0)y+=z[pi*128+d]*std::exp(zm[pi].x-mz);}x/=za;y/=zb;dot+=double(x)*y;aa+=double(x)*x;zz+=double(y)*y;err=std::max(err,std::abs(x-y));}}
+        double cosine=dot/std::sqrt(aa*zz);if(!(cosine>0.9999 && err<0.02f))throw std::runtime_error("stage B MMA parity failed");
+        std::printf("stage B MMA layer=%d batch=%d len=%d cosine=%.8f maxerr=%g\n",layer,batch,len,cosine,err);
+        cudaFree(dq);cudaFree(dr);cudaFree(dk);cudaFree(dv);cudaFree(dt);cudaFree(ds);cudaFree(dl);cudaFree(rp);cudaFree(op);cudaFree(rm);cudaFree(om);
+    }
+}
 static void fp8_linear_test() {
     int device,major,minor;CUDA_CHECK(cudaGetDevice(&device));CUDA_CHECK(cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,device));CUDA_CHECK(cudaDeviceGetAttribute(&minor,cudaDevAttrComputeCapabilityMinor,device));
     for(auto shape : {std::pair{2304,2304},std::pair{8600,2304},std::pair{2304,2688}}) {
@@ -144,6 +178,7 @@ static void residual_statistical_test(float temperature,float top_p,int qk) {
 
 static void golden_test(const std::string&, const std::string&, const std::string&);
 int main(int argc, char** argv) {
+    stage_b_mma_test();
     fp8_linear_test();
     w4_projection_test();
     for(float t : {0.6f,1.0f}) for(float p : {0.9f,1.0f}) for(int qk : {16,64}) residual_statistical_test(t,p,qk);
@@ -210,7 +245,7 @@ template<typename T> static std::vector<T> read_vec(std::ifstream& f,size_t n) {
     if(!f) throw std::runtime_error("truncated golden fixture"); return v;
 }
 static uint32_t read_u32(std::ifstream& f) { return read_vec<uint32_t>(f,1)[0]; }
-static bool compare_tap(const char* label,const std::vector<float>& got,const std::vector<float>& ref) {
+static bool compare_tap(const char* label,const std::vector<float>& got,const std::vector<float>& ref,double bf16_min_cos=0.994) {
     double dot=0,a=0,b=0,err=0;
     for(size_t i=0;i<got.size();++i) {
         if(!std::isfinite(got[i])) throw std::runtime_error(std::string(label)+" nonfinite");
@@ -221,10 +256,10 @@ static bool compare_tap(const char* label,const std::vector<float>& got,const st
     std::printf("%s cosine=%.9f max_abs_err=%.9g\n",label,cosine,err);
     int dev,major,minor;CUDA_CHECK(cudaGetDevice(&dev));CUDA_CHECK(cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,dev));CUDA_CHECK(cudaDeviceGetAttribute(&minor,cudaDevAttrComputeCapabilityMinor,dev));
     const char* env=std::getenv("I2M_DFLY2_FP8_WEIGHTS");bool fp8=major*10+minor>=89 && (!env || std::strcmp(env,"0")!=0);
-    return cosine>(fp8?0.980:0.999);
+    return cosine>(fp8?0.980:bf16_min_cos);
 }
 static void golden_test(const std::string& path,const std::string& directory,const std::string& model_dir) {
-    constexpr int H=2304, K=1024, stride=1056, planes=18, vocab=200058;
+    constexpr int H=2304, K=1024, stride=1056, planes=16, vocab=200058;
     std::ifstream f(path,std::ios::binary);
     if(!f || read_u32(f)!=0x44464c32 || read_u32(f)!=1) throw std::runtime_error("bad golden header");
     uint32_t cases=read_u32(f);
@@ -249,8 +284,8 @@ static void golden_test(const std::string& path,const std::string& directory,con
         std::vector<int32_t> slots(B),lens(B,len),table(size_t(maxslots)*nblk,-1);
         for(int b=0;b<B;++b) { slots[b]=B-b; for(int j=0;j<nblk;++j) table[slots[b]*nblk+j]=physical-1-(b*nblk+j); }
         size_t ring_count=size_t(maxslots)*stride*K;
-        std::vector<__nv_bfloat16> rings[4]; for(auto& r:rings) r.resize(ring_count);
-        std::vector<__nv_bfloat16> pool(size_t(physical)*planes*32*K);
+        std::vector<uint8_t> rings[4]; for(auto& r:rings) r.resize(ring_count);
+        std::vector<uint8_t> pool(size_t(physical)*planes*32*K);
         for(int layer=0;layer<3;++layer) for(int iv=0;iv<2;++iv) {
             auto kv=read_vec<__nv_bfloat16>(f,size_t(B)*len*K);
             for(int b=0;b<B;++b) for(int j=0;j<len;++j) {
@@ -258,16 +293,17 @@ static void golden_test(const std::string& path,const std::string& directory,con
                 if(layer==1) {
                     int blk=table[slots[b]*nblk+j/32];
                     auto* dst=pool.data()+((size_t(blk)*planes+14+iv)*32+j%32)*K;
-                    std::copy_n(src,K,dst);
+                    for(int d=0;d<K;++d) dst[d]=__nv_cvt_float_to_fp8(__bfloat162float(src[d])*(iv ? i2m::kTargetKvVScale : i2m::kTargetKvKScale), __NV_SATFINITE, __NV_E4M3);
                 } else if(j>=len-stride) {
                     auto* dst=rings[(layer==0?0:2)+iv].data()+(size_t(slots[b])*stride+j%stride)*K;
-                    std::copy_n(src,K,dst);
+                    for(int d=0;d<K;++d) dst[d]=__nv_cvt_float_to_fp8(__bfloat162float(src[d])*(iv ? i2m::kTargetKvVScale : i2m::kTargetKvKScale), __NV_SATFINITE, __NV_E4M3);
                 }
             }
         }
         auto refa=read_vec<float>(f,size_t(B)*8*H), refb=read_vec<float>(f,size_t(B)*8*H), refc=read_vec<float>(f,size_t(B)*7*H);
         auto refids=read_vec<int32_t>(f,size_t(B)*7); auto reflog=read_vec<float>(f,size_t(B)*7);
-        DeviceArray<__nv_bfloat16> dprev(prev.size()), r0(ring_count),r1(ring_count),r2(ring_count),r3(ring_count), dp(pool.size());
+        DeviceArray<__nv_bfloat16> dprev(prev.size());
+        DeviceArray<uint8_t> r0(ring_count),r1(ring_count),r2(ring_count),r3(ring_count), dp(pool.size());
         DeviceArray<int32_t> danchors(B),dslots(B),dlens(B),dtable(table.size()),dids(size_t(B)*7),dtop(size_t(B)*7*64);
         DeviceArray<float> temps(B),dprobs(size_t(B)*7*64),ta(refa.size()),tb(refb.size()),tc(refc.size()),tl(reflog.size());
         DeviceArray<uint64_t> seeds(B),steps(B);
@@ -283,7 +319,7 @@ static void golden_test(const std::string& path,const std::string& directory,con
         std::vector<float> gota(refa.size()),gotb(refb.size()),gotc(refc.size()),gotlog(reflog.size()); std::vector<int32_t> gotids(refids.size());
         ta.download(gota.data(),gota.size()); tb.download(gotb.data(),gotb.size()); tc.download(gotc.data(),gotc.size()); tl.download(gotlog.data(),gotlog.size()); dids.download(gotids.data(),gotids.size());
         std::printf("golden case %u B=%d ctx=%d\n",ci,B,len);
-        bool aok=compare_tap("stage A",gota,refa), bok=compare_tap("stage B",gotb,refb);
+        bool aok=compare_tap("stage A",gota,refa,0.999), bok=compare_tap("stage B",gotb,refb,0.994);
         bool cok=true;
         for(int b=0;b<B;++b) {
             bool diverged=false;

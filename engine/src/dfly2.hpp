@@ -36,11 +36,11 @@ private:
 };
 
 struct DFly2TargetKvView {
-    const __nv_bfloat16 *l20_local_k = nullptr, *l20_local_v = nullptr;
-    const __nv_bfloat16 *l22_local_k = nullptr, *l22_local_v = nullptr;
-    const __nv_bfloat16* global_kv_pool = nullptr;
+    const uint8_t *l20_local_k = nullptr, *l20_local_v = nullptr;
+    const uint8_t *l22_local_k = nullptr, *l22_local_v = nullptr;
+    const uint8_t* global_kv_pool = nullptr;
     const int32_t* block_table = nullptr;
-    int local_kv_stride = 1056, global_kv_planes = 18;
+    int local_kv_stride = 1056, global_kv_planes = 16;
     int l23_global_layer_idx = -1, max_blocks_per_seq = 0;
     const __nv_bfloat16 *embed_w = nullptr, *embed_norm_w = nullptr, *lm_head_w = nullptr;
     int local_vocab = 0, vocab_offset = 0, unpadded_vocab = 200058;
@@ -94,6 +94,7 @@ private:
     friend void dfly2_test_fp8_linear(const __nv_bfloat16*,const __nv_bfloat16*,__nv_bfloat16*,int,int,int,cudaStream_t);
     void linear_fp8(int M,const __nv_bfloat16* A,const Fp8Matrix& W,__nv_bfloat16* C,CublasCtx& c,cudaStream_t stream,bool defer_row_scale=false);
     void pack_fp8(Fp8Matrix& dst,const __nv_bfloat16* src,int N,int K,cudaStream_t stream);
+    int sm_count_ = 0;
     bool use_fp8_weights_ = false, fp8_autotune_ = false;
     Fp8Matrix fp8_eh_proj_, fp8_b_qrgkv_[3], fp8_b_wo_[3], fp8_b_gate_up_[3], fp8_b_down_[3], fp8_c_mega_wh_, fp8_c_mega_we_, fp8_c_out_;
     uint8_t* fp8_act_buf_ = nullptr;

@@ -234,14 +234,14 @@ def test_hardware_replica_plans():
     from i2engine.serve import GpuInfo, plan_replicas
     gpu = lambda i, gib, cc, clk=0.0: GpuInfo(i, int(gib * 1024), cc, clk)
     s5090 = plan_replicas([gpu(0, 32, 12, 14001)], 64)
-    assert len(s5090) == 1 and s5090[0]['tp'] == 1 and s5090[0]['max_batch'] == 12
+    assert len(s5090) == 1 and s5090[0]['tp'] == 1 and s5090[0]['max_batch'] == 24
     assert plan_replicas([gpu(0, 24, 8.9)], 64) == []
     rig = [gpu(0, 20, 8.9, 9001), gpu(1, 47.79, 12, 14001), gpu(2, 15.99, 8.6, 7001), gpu(3, 47.79, 12, 14001)]
     specs = plan_replicas(rig, 100)
     assert [(s['devices'], s['tp'], s['max_batch'], s['prefill_chunk']) for s in specs] == [
-        ('1', 1, 24, 4096), ('3', 1, 24, 4096), ('0,2', 2, 10, 2048),
+        ('1', 1, 24, 4096), ('3', 1, 24, 4096), ('0,2', 2, 18, 2048),
     ]
-    assert specs[0]['soft_prompt_cap'] is None and specs[2]['soft_prompt_cap'] == 35840
+    assert specs[0]['soft_prompt_cap'] is None and specs[2]['soft_prompt_cap'] == 65536
     assert 0.40 <= specs[2]['prefill_weight'] <= 0.50 and 0.75 <= specs[2]['decode_weight'] <= 0.90
     assert [(s['cpu_kv_gb'], s['cpu_tail_slots']) for s in specs] == [(12.0, 64), (12.0, 64), (8.0, 96)]
     h100 = plan_replicas([gpu(0, 80, 9), gpu(1, 24, 8.9, 10501), gpu(2, 24, 8.9, 10501)], 128)
@@ -249,16 +249,16 @@ def test_hardware_replica_plans():
         ('0', 1, 32, None), ('1,2', 2, 24, None),
     ]
     h100_5090 = plan_replicas([gpu(0, 80, 9), gpu(1, 32, 12, 14001)], 128)
-    assert h100_5090[0]['soft_prompt_cap'] is None and h100_5090[1]['soft_prompt_cap'] == 47104
+    assert h100_5090[0]['soft_prompt_cap'] is None and h100_5090[1]['soft_prompt_cap'] is None
     assert [s['tp'] for s in plan_replicas([gpu(0, 32, 12), gpu(1, 24, 8.9)])] == [2]
     assert [s['devices'] for s in plan_replicas([gpu(0, 48, 12), gpu(1, 16, 8.6)])] == ['0']
     mixed4 = plan_replicas([gpu(0, 24, 8.6), gpu(1, 24, 8.9), gpu(2, 24, 8.6), gpu(3, 24, 8.9)])
     assert [s['devices'] for s in mixed4] == ['1,3', '0,2']
     explicit = plan_replicas(rig, 100, explicit_groups=[['1', '3'], ['0', '2']])
-    assert [(s['devices'], s['tp'], s['max_batch']) for s in explicit] == [('1,3', 2, 24), ('0,2', 2, 10)]
+    assert [(s['devices'], s['tp'], s['max_batch']) for s in explicit] == [('1,3', 2, 24), ('0,2', 2, 18)]
     constrained = plan_replicas(rig, 24)
     assert all(a['cpu_kv_gb'] < b['cpu_kv_gb'] and a['cpu_tail_slots'] < b['cpu_tail_slots'] for a, b in zip(constrained, specs))
-    assert sum(s['cpu_kv_gb'] + s['cpu_tail_slots'] * 0.185 for s in constrained) <= 18.5
+    assert sum(s['cpu_kv_gb'] + s['cpu_tail_slots'] * 0.093 for s in constrained) <= 18.5
     # Unsupported architectures (< sm_80) and tiny display cards (< 13.5 GiB) never drop eligible TP=1 cards.
     with_v100 = plan_replicas([gpu(0, 48, 8.9), gpu(1, 32, 7.0)], 64)
     assert [(s['devices'], s['tp']) for s in with_v100] == [('0', 1)]
@@ -307,7 +307,7 @@ def test_hardware_replica_plans():
                 GpuInfo(1, 48 * 1024, 12.0, 14001, 'b1', 'GPU-1', free_mib=2 * 1024)]
     assert [s['devices'] for s in plan_replicas(busy_mix, 64)] == ['0']
     tight = plan_replicas([gpu(i, 48, 12.0) for i in range(4)], 8.0)
-    assert sum(s['cpu_kv_gb'] + s['cpu_tail_slots'] * 0.185 for s in tight) <= 6.1
+    assert sum(s['cpu_kv_gb'] + s['cpu_tail_slots'] * 0.093 for s in tight) <= 6.1
     # Best-effort startup keeps healthy replicas serving when one auto-planned replica fails.
     from i2engine.serve import MultiReplicaManager
     class _StubMgr:
@@ -416,10 +416,42 @@ def test_explicit_host_budgets():
     gpus = [GpuInfo(i, 48 * 1024, 12) for i in range(2)]
     for budget in (0, 16, 128, 1000):
         specs = plan_replicas(gpus, 256, host_ram_gb=budget)
-        used = sum(s['cpu_kv_gb'] + .185 * s['cpu_tail_slots'] for s in specs)
+        used = sum(s['cpu_kv_gb'] + .093 * s['cpu_tail_slots'] for s in specs)
         assert used <= budget + 1e-9
         assert budget - used < .03
         assert all(s['cpu_tail_slots'] <= 512 for s in specs)
+
+
+def test_unconditional_fp8_replica_cache_planning_and_engine_args():
+    import i2engine.serve as serve
+
+    gpus = [serve.GpuInfo(i, 48 * 1024, 12) for i in range(2)]
+    specs = serve.plan_replicas(gpus, 256, host_ram_gb=32)
+    assert [(spec['devices'], spec['max_batch']) for spec in specs] == [('0', 24), ('1', 24)]
+    used = sum(spec['cpu_kv_gb'] + .093 * spec['cpu_tail_slots'] for spec in specs)
+    assert used <= 32
+    assert 32 - used < .03
+
+    rig = [serve.GpuInfo(0, int(20 * 1024), 8.9),
+           serve.GpuInfo(1, int(47.79 * 1024), 12),
+           serve.GpuInfo(2, int(15.99 * 1024), 8.6),
+           serve.GpuInfo(3, int(47.79 * 1024), 12)]
+    planned = serve.plan_replicas(rig, 100)
+    assert [(spec['devices'], spec['max_batch']) for spec in planned] == [('1', 24), ('3', 24), ('0,2', 18)]
+
+    manager = serve.EngineSubprocessManager()
+    assert '--kv-fp8' not in manager.args
+    manager.tempdir.cleanup()
+
+
+def test_fp8_host_tail_footprint():
+    from i2engine.serve import _scale_host_cache, HOST_TAIL_GIB, DISK_TAIL_GIB
+    spec = {'cpu_kv_gb': 1.0, 'cpu_tail_slots': 10}
+    assert HOST_TAIL_GIB == .093
+    assert DISK_TAIL_GIB == .094
+    _scale_host_cache([spec], 1.0 + 10 * HOST_TAIL_GIB, explicit=True)
+    assert spec['cpu_tail_slots'] == 10
+    assert spec['cpu_kv_gb'] == 1.0
 
 
 def test_nested_cgroups(monkeypatch):
@@ -444,15 +476,19 @@ def test_nested_cgroups(monkeypatch):
 
 
 def test_disk_planning_and_manager(tmp_path, capsys):
-    from i2engine.serve import plan_disk_cache, EngineSubprocessManager
+    from i2engine.serve import plan_disk_cache, EngineSubprocessManager, DISK_TAIL_GIB
     specs = [{'prefill_weight': 1, 'decode_weight': 1}, {'prefill_weight': 3, 'decode_weight': 3}]
     plan_disk_cache(specs, tmp_path, 100, free_disk_gib=40)
     assert 'capped' in capsys.readouterr().err
-    used = [s['disk_kv_gb'] + s['disk_tail_slots'] * .186 for s in specs]
+    used = [s['disk_kv_gb'] + s['disk_tail_slots'] * DISK_TAIL_GIB for s in specs]
     assert used[0] <= 7.5 and used[1] <= 22.5
     assert abs(used[1] / used[0] - 3) < .01
     plan_disk_cache(specs, tmp_path, 1, explicit_disk_tail_slots=100, free_disk_gib=100)
-    assert sum(s['disk_kv_gb'] + s['disk_tail_slots'] * .186 for s in specs) <= 1
+    assert sum(s['disk_kv_gb'] + s['disk_tail_slots'] * DISK_TAIL_GIB for s in specs) <= 1
+    single = [{'prefill_weight': 1, 'decode_weight': 1}]
+    plan_disk_cache(single, tmp_path, 8, explicit_disk_tail_slots=64, free_disk_gib=100)
+    assert single[0]['disk_tail_slots'] == 64
+    assert single[0]['disk_kv_gb'] + single[0]['disk_tail_slots'] * DISK_TAIL_GIB <= 8
     plan_disk_cache(specs, tmp_path, 0, explicit_disk_tail_slots=10, free_disk_gib=100)
     assert all(s['disk_kv_gb'] == s['disk_tail_slots'] == 0 for s in specs)
     for directory, kv, tails, enabled in [(None, 1, 1, False), (str(tmp_path), 0, 0, False), (str(tmp_path), 1, 0, True), (str(tmp_path), 0, 1, True)]:
@@ -476,8 +512,8 @@ def test_cli_manual_cache_and_validation(monkeypatch, tmp_path):
     args = captured[-1]['manager'].args
     def value(flag):
         return args[args.index(flag) + 1]
-    assert float(value('--cpu-kv-gb')) + int(value('--cpu-tail-slots')) * .185 <= 12
-    assert float(value('--disk-kv-gb')) + int(value('--disk-tail-slots')) * .186 <= 8
+    assert float(value('--cpu-kv-gb')) + int(value('--cpu-tail-slots')) * serve.HOST_TAIL_GIB <= 12
+    assert float(value('--disk-kv-gb')) + int(value('--disk-tail-slots')) * serve.DISK_TAIL_GIB <= 8
     run('--tp', '2', '--host-ram-gb', '0')
     args0 = captured[-1]['manager'].args
     assert float(args0[args0.index('--cpu-kv-gb') + 1]) == 0.0 and int(args0[args0.index('--cpu-tail-slots') + 1]) == 0
@@ -486,7 +522,7 @@ def test_cli_manual_cache_and_validation(monkeypatch, tmp_path):
             run(*args)
 
 
-def test_speculative_flags_forwarded_to_every_replica(monkeypatch):
+def test_speculative_flags_forwarded_to_every_replica(monkeypatch, tmp_path):
     import sys
     import pytest
     import i2engine.serve as serve
@@ -494,28 +530,80 @@ def test_speculative_flags_forwarded_to_every_replica(monkeypatch):
     monkeypatch.setattr(serve.web, 'run_app', lambda app, **kwargs: captured.append(app))
     monkeypatch.setattr(serve, 'create_app', lambda **kwargs: kwargs)
     monkeypatch.setattr(serve, 'auto_replica_specs', lambda *args: [])
+    draft = tmp_path / 'draft'
+    draft.mkdir()
+    (draft / 'config.json').write_text('{}')
+    monkeypatch.setenv('DFLY2_MODEL_DIR', str(draft))
     monkeypatch.setattr(sys, 'argv', ['serve', '--replicas', '0|1', '--speculative', 'dfly2',
-                                      '--draft-model-dir', '/draft', '--gamma', '9'])
+                                      '--draft-model-dir', str(draft), '--gamma', '9'])
     serve.main()
     managers = captured[-1]['manager'].managers
     for manager in managers:
         args = manager.args
         assert args[args.index('--speculative') + 1] == 'dfly2'
-        assert args[args.index('--draft-model-dir') + 1] == '/draft'
+        assert args[args.index('--draft-model-dir') + 1] == str(draft)
         assert args[args.index('--gamma') + 1] == '7'
         manager.tempdir.cleanup()
-    monkeypatch.setattr(sys, 'argv', ['serve', '--tp', '1', '--speculative', 'dflash2',
-                                      '--draft-model-dir', '/tmp/df2', '--gamma', '7'])
+    monkeypatch.setattr(sys, 'argv', ['serve', '--tp', '1', '--speculative', 'none'])
     serve.main()
     manager = captured[-1]['manager']
     args = manager.args
-    assert args[args.index('--speculative') + 1] == 'dflash2'
-    assert args[args.index('--draft-model-dir') + 1] == '/tmp/df2'
-    assert args[args.index('--gamma') + 1] == '7'
+    assert args[args.index('--speculative') + 1] == 'none'
+    assert '--draft-model-dir' not in args
     manager.tempdir.cleanup()
-    monkeypatch.setattr(sys, 'argv', ['serve', '--tp', '1', '--speculative', 'dfly2'])
+
+
+def test_resolve_draft_model_dir_priority(monkeypatch, tmp_path):
+    from i2engine.serve import resolve_draft_model_dir
+    import shutil
+    def model(path):
+        path.mkdir(parents=True)
+        (path / 'config.json').write_text('{}')
+        return path
+    explicit = model(tmp_path / 'explicit')
+    env = model(tmp_path / 'env')
+    local = model(tmp_path / 'target' / 'dfly2')
+    hf = tmp_path / 'hf'
+    root = hf / 'hub' / 'models--shisuiki--Inkling-2-Mini-DFly2' / 'snapshots'
+    old, latest = model(root / 'old'), model(root / 'latest')
+    import os
+    os.utime(old, (10, 10))
+    os.utime(latest, (20, 20))
+    monkeypatch.setenv('HF_HOME', str(hf))
+    monkeypatch.setenv('DFLY2_MODEL_DIR', str(env))
+    assert resolve_draft_model_dir(str(explicit), tmp_path / 'target') == str(explicit)
+    assert resolve_draft_model_dir(None, tmp_path / 'target') == str(env)
+    monkeypatch.delenv('DFLY2_MODEL_DIR')
+    assert resolve_draft_model_dir(None, tmp_path / 'target') == str(local)
+    shutil.rmtree(local)
+    assert resolve_draft_model_dir(None, tmp_path / 'target') == str(latest)
+    monkeypatch.setenv('HF_HOME', str(tmp_path / 'missing'))
+    assert resolve_draft_model_dir(None, tmp_path / 'absent') is None
+
+
+def test_speculative_cli_defaults_and_missing_draft(monkeypatch, tmp_path):
+    import sys
+    import pytest
+    import i2engine.serve as serve
+    captured = []
+    monkeypatch.setattr(serve.web, 'run_app', lambda app, **kwargs: captured.append(app))
+    monkeypatch.setattr(serve, 'create_app', lambda **kwargs: kwargs)
+    monkeypatch.setattr(serve, 'auto_replica_specs', lambda *args: [])
+    monkeypatch.setenv('HF_HOME', str(tmp_path / 'missing'))
+    monkeypatch.delenv('DFLY2_MODEL_DIR', raising=False)
+    monkeypatch.setattr(sys, 'argv', ['serve', '--tp', '1'])
     with pytest.raises(SystemExit):
         serve.main()
+    draft = tmp_path / 'draft'
+    draft.mkdir()
+    (draft / 'config.json').write_text('{}')
+    monkeypatch.setenv('DFLY2_MODEL_DIR', str(draft))
+    monkeypatch.setattr(sys, 'argv', ['serve', '--tp', '1'])
+    serve.main()
+    args = captured[-1]['manager'].args
+    assert args[args.index('--speculative') + 1] == 'dfly2'
+    assert args[args.index('--draft-model-dir') + 1] == str(draft)
+    captured[-1]['manager'].tempdir.cleanup()
 
 
 def test_soft_prompt_cap_spills_under_backlog():
@@ -534,14 +622,14 @@ def test_soft_prompt_cap_spills_under_backlog():
 
 
 def test_disk_tail_allocation_ratios():
-    from i2engine.serve import plan_disk_cache
+    from i2engine.serve import plan_disk_cache, DISK_TAIL_GIB
     specs = [{'soft_prompt_cap': None}, {'soft_prompt_cap': 55000}]
-    plan_disk_cache(specs, '/unused', 40, free_disk_gib=100)
-    assert specs[0]['disk_tail_slots'] == int(20 * .40 / .186)
-    assert specs[1]['disk_tail_slots'] == int(20 * .50 / .186)
+    plan_disk_cache(specs, '/unused', 16, free_disk_gib=100)
+    assert specs[0]['disk_tail_slots'] == int(8 * .40 / DISK_TAIL_GIB)
+    assert specs[1]['disk_tail_slots'] == int(8 * .50 / DISK_TAIL_GIB)
     for spec in specs:
-        assert spec['disk_kv_gb'] + spec['disk_tail_slots'] * .186 <= 20
-    for budget, expected in ((.4, 0), (1.5, 4)):
+        assert spec['disk_kv_gb'] + spec['disk_tail_slots'] * DISK_TAIL_GIB <= 8
+    for budget, expected in ((.4, 0), (1.0, 4)):
         spec = {'soft_prompt_cap': None}
         plan_disk_cache([spec], '/unused', budget, free_disk_gib=100)
         assert spec['disk_tail_slots'] == expected

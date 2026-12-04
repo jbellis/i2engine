@@ -2,7 +2,7 @@
 
 // CPU reference for the linear speculative rejection rule. The caller supplies
 // already normalized target and draft distributions, including any top-p
-// truncation. This is deliberately independent of the DSpark tree verifier.
+// truncation. This is independent of the tree verifier.
 #include "sampling_math.hpp"
 #include <algorithm>
 #include <cstdint>

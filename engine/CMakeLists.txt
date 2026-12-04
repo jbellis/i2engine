@@ -31,9 +31,8 @@ set(ENGINE_SOURCES
     src/kernels_core.cu
     src/kernels_attn.cu
     src/kernels_moe.cu
-    src/dspark_kernels.cu
+    src/tree_kernels.cu
     src/dfly2.cu
-    src/dflash2.cu
     src/model.cu
 )
 
@@ -80,12 +79,7 @@ target_compile_options(test_disk_kv PRIVATE -UNDEBUG)
 target_link_libraries(test_disk_kv PRIVATE pthread)
 target_link_options(test_disk_kv PRIVATE -Wl,--wrap=open)
 
-add_executable(test_dfly2 tests/test_dfly2.cu src/dfly2.cu src/kernels_core.cu src/comm.cu src/dspark_kernels.cu)
+add_executable(test_dfly2 tests/test_dfly2.cu src/dfly2.cu src/kernels_core.cu src/comm.cu src/tree_kernels.cu)
 target_include_directories(test_dfly2 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CUDAToolkit_INCLUDE_DIRS}")
 target_compile_options(test_dfly2 PRIVATE -UNDEBUG)
 target_link_libraries(test_dfly2 PRIVATE CUDA::cudart CUDA::cublas CUDA::cublasLt CUDA::cuda_driver pthread)
-
-add_executable(test_dflash2 tests/test_dflash2.cu src/dflash2.cu src/kernels_core.cu src/comm.cu)
-target_include_directories(test_dflash2 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CUDAToolkit_INCLUDE_DIRS}")
-target_compile_options(test_dflash2 PRIVATE -UNDEBUG)
-target_link_libraries(test_dflash2 PRIVATE CUDA::cudart CUDA::cublas CUDA::cublasLt CUDA::cuda_driver pthread)

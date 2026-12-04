@@ -21,6 +21,29 @@ from aiohttp import web
 from .inkling_format import InklingFormatter, InklingStreamParser, MODEL_DIR
 
 
+def resolve_draft_model_dir(draft_model_dir, model_dir):
+    """Find a local DFly2 model directory without downloading model metadata."""
+    if draft_model_dir:
+        return str(draft_model_dir)
+
+    candidates = []
+    if os.environ.get('DFLY2_MODEL_DIR'):
+        candidates.append(Path(os.environ['DFLY2_MODEL_DIR']))
+    candidates.append(Path(model_dir) / 'dfly2')
+    hf_home = Path(os.environ['HF_HOME']) if os.environ.get('HF_HOME') else Path.home() / '.cache' / 'huggingface'
+    snapshots = hf_home / 'hub' / 'models--shisuiki--Inkling-2-Mini-DFly2' / 'snapshots'
+    try:
+        snapshots_found = [path for path in snapshots.iterdir() if path.is_dir() and (path / 'config.json').is_file()]
+        snapshots_found.sort(key=lambda path: (path.stat().st_mtime_ns, path.name))
+        candidates.extend(reversed(snapshots_found))
+    except OSError:
+        pass
+    for path in candidates:
+        if path.is_dir() and (path / 'config.json').is_file():
+            return str(path)
+    return None
+
+
 class EngineClient:
     def __init__(self, socket):
         self.socket = str(socket)
@@ -815,11 +838,10 @@ def plan_replicas(gpus, avail_ram_gib=None, explicit_groups=None, host_ram_gb=No
         tp = len(group)
         vram = min(usable_mib(g) for g in group) / 1024
         util, reserve = (.95, .35) if vram < 20 else (.94, .60)
-        head = max(.8, vram * util - reserve - (22.4 if tp == 1 else 12.0))
-        slot = .180 if tp == 1 else .093
-        raw = int(head * .30 / slot)
-        batch = max(4, min(32 if head >= 40 else 24, (raw + 1) // 2 * 2))
-        estimates.append(int(max(.5, head - batch * slot) * tp * 1024 / 1.125 * 32))
+        head = max(.8, vram * util - reserve - (22.3 if tp == 1 else 11.9))
+        slot = .097 if tp == 1 else .054
+        batch = max(4, min(32 if head >= 40 else 24, math.ceil(head * .30 / slot / 2) * 2))
+        estimates.append(int(max(.5, head - batch * slot) * tp * 1024 / 0.5 * 32))
         scores = [factors(g) for g in group]
         pw, dw = min(x[0] for x in scores), min(x[1] for x in scores)
         if tp == 2:
@@ -843,8 +865,13 @@ def plan_replicas(gpus, avail_ram_gib=None, explicit_groups=None, host_ram_gb=No
     return specs
 
 
+HOST_TAIL_GIB = .093
+DISK_TAIL_GIB = .094
+
+
 def _scale_host_cache(specs, budget, explicit=False):
-    footprint = sum(s['cpu_kv_gb'] + s['cpu_tail_slots'] * .185 for s in specs)
+    tail_gib = HOST_TAIL_GIB
+    footprint = sum(s['cpu_kv_gb'] + s['cpu_tail_slots'] * tail_gib for s in specs)
     scale = budget / footprint if footprint > 0 else 0.0
     if not explicit:
         scale = min(1.0, scale)
@@ -853,7 +880,7 @@ def _scale_host_cache(specs, budget, explicit=False):
         spec['cpu_tail_slots'] = min(512, int(spec['cpu_tail_slots'] * scale)) if explicit else int(spec['cpu_tail_slots'] * scale)
         spec['cpu_kv_gb'] = round(spec['cpu_kv_gb'] * scale, 2)
     if explicit and footprint > 0:
-        remaining = max(0.0, budget - sum(s['cpu_tail_slots'] * .185 for s in specs))
+        remaining = max(0.0, budget - sum(s['cpu_tail_slots'] * tail_gib for s in specs))
         total = sum(weights)
         for spec, weight in zip(specs, weights):
             spec['cpu_kv_gb'] = math.floor((remaining * weight / total if total else remaining / len(specs)) * 100 + 1e-9) / 100
@@ -872,15 +899,15 @@ def plan_disk_cache(specs, disk_kv_dir, disk_kv_gb=None, explicit_disk_tail_slot
     for spec, weight in zip(specs, weights):
         share = total * weight / weight_total if weight_total else total / len(specs)
         if explicit_disk_tail_slots is not None:
-            tails = min(explicit_disk_tail_slots, int((share + 1e-12) / .186))
+            tails = min(explicit_disk_tail_slots, int((share + 1e-12) / DISK_TAIL_GIB))
         else:
             max_auto_tails = max(48, int(spec.get('max_batch', 24)) * 3)
-            tails = min(max_auto_tails, int(share * (.50 if spec.get('soft_prompt_cap') is not None else .40) / .186))
+            tails = min(max_auto_tails, int(share * (.50 if spec.get('soft_prompt_cap') is not None else .40) / DISK_TAIL_GIB))
             if share < .5:
                 tails = 0
-            elif share >= 1.0 and max(4, tails) * .186 <= share * .55:
+            elif share >= 1.0 and max(4, tails) * DISK_TAIL_GIB <= share * .55:
                 tails = max(4, tails)
-        remaining = max(0.0, share - tails * .186)
+        remaining = max(0.0, share - tails * DISK_TAIL_GIB)
         kv = round(remaining, 2)
         if kv > remaining:
             kv = math.floor(remaining * 100 + 1e-9) / 100
@@ -932,7 +959,7 @@ def main():
     p.add_argument('--disk-tail-slots', type=int)
     p.add_argument('--executable', default=str(DEFAULT_EXECUTABLE))
     p.add_argument('--model-dir', default=str(MODEL_DIR))
-    p.add_argument('--speculative', choices=('none', 'dspark', 'dfly2', 'dflash2'))
+    p.add_argument('--speculative', choices=('dfly2', 'none'), default='dfly2')
     p.add_argument('--draft-model-dir')
     p.add_argument('--gamma', type=int)
     p.add_argument('--served-model-name')
@@ -942,8 +969,12 @@ def main():
     for name, typ, default in [('tp', int, 2), ('devices', str, '1,3'), ('max-batch', int, 24), ('max-context', int, 131072), ('prefill-chunk', int, 2048), ('gpu-mem-util', float, .88), ('cpu-kv-gb', float, 32), ('cpu-tail-slots', int, 128), ('tree-size', int, 5)]:
         p.add_argument('--' + name, type=typ, default=default)
     a = p.parse_args()
-    if a.speculative in ('dfly2', 'dflash2') and not a.draft_model_dir:
-        p.error('--draft-model-dir is required for --speculative dfly2 or dflash2')
+    if a.speculative == 'dfly2' and not a.engine_socket:
+        a.draft_model_dir = resolve_draft_model_dir(a.draft_model_dir, a.model_dir)
+        if not a.draft_model_dir:
+            p.error('DFly2 draft model not found; pass --draft-model-dir /path/to/Inkling-2-Mini-DFly2, set DFLY2_MODEL_DIR, or use --speculative none')
+        if not (Path(a.draft_model_dir).is_dir() and (Path(a.draft_model_dir) / 'config.json').is_file()):
+            p.error(f'DFly2 draft model directory must contain config.json: {a.draft_model_dir}')
     if a.host_ram_gb is not None and (not math.isfinite(a.host_ram_gb) or a.host_ram_gb < 0):
         p.error('--host-ram-gb must be finite and non-negative')
     if not a.disk_kv_dir and (a.disk_kv_gb is not None or a.disk_tail_slots is not None):
