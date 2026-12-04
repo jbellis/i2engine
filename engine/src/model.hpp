@@ -153,6 +153,9 @@ struct Inkling2Worker {
     static constexpr int kSconvRing = 12;
     static constexpr int kSconvStride = kSconvRing + kMaxTreeSize;
 
+    int global_kv_layers() const { return spec_mode == SpecMode::DSpark ? kNumGlobalKvLayers : 8; }
+    int global_kv_planes() const { return global_kv_layers() * 2; }
+
     int markov_top_l = 128;
     SpecMode spec_mode = SpecMode::DSpark;
     std::string draft_model_dir;

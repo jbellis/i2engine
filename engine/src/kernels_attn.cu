@@ -26,7 +26,7 @@ __device__ __forceinline__ void issue_global_tile(const AttentionParams& p, int 
                                                     int n, __nv_bfloat16 (*sk)[136], __nv_bfloat16 (*sv)[136]) {
     int dim=p.local_kv_heads*128;
     int blk=p.block_table[size_t(p.seq_ids[b])*p.max_blocks_per_seq+(base>>5)];
-    const __nv_bfloat16* kp=p.global_kv_pool+((size_t(blk)*18+p.global_layer_idx*2)*32+(base&31))*dim+kvh*128;
+    const __nv_bfloat16* kp=p.global_kv_pool+((size_t(blk)*p.global_kv_planes+p.global_layer_idx*2)*32+(base&31))*dim+kvh*128;
     const __nv_bfloat16* vp=kp+size_t(32)*dim;
     for (int i=threadIdx.x; i<n*16; i+=blockDim.x) {
         int kr=i>>4, col=(i&15)*8;
@@ -51,7 +51,7 @@ __device__ __forceinline__ const __nv_bfloat16* kv_address(const AttentionParams
     const int dim = p.local_kv_heads * 128;
     if (p.global_layer_idx >= 0) {
         int block = p.block_table[size_t(p.seq_ids[b]) * p.max_blocks_per_seq + pos / 32];
-        return p.global_kv_pool + ((size_t(block) * 18 + p.global_layer_idx * 2 + int(value)) * 32 + pos % 32) * dim + head * 128 + col;
+        return p.global_kv_pool + ((size_t(block) * p.global_kv_planes + p.global_layer_idx * 2 + int(value)) * 32 + pos % 32) * dim + head * 128 + col;
     }
     if (p.k_cur && pos >= p.start_pos[b])
         return (value ? p.v_cur : p.k_cur) + size_t(p.cu_seqlens_q[b] + pos - p.start_pos[b]) * dim + head * 128 + col;
@@ -338,7 +338,7 @@ __global__ void attention_tensor(AttentionParams p, int splits, float* tmp, bool
         const __nv_bfloat16* page_k = nullptr;
         if (page_aligned) {
             int blk = p.block_table[size_t(p.seq_ids[b]) * p.max_blocks_per_seq + (base >> 5)];
-            page_k = p.global_kv_pool + ((size_t(blk) * 18 + p.global_layer_idx * 2) * 32 + (base & 31)) * (p.local_kv_heads * 128) + kvh * 128;
+            page_k = p.global_kv_pool + ((size_t(blk) * p.global_kv_planes + p.global_layer_idx * 2) * 32 + (base & 31)) * (p.local_kv_heads * 128) + kvh * 128;
         }
         for (int i = tid; i < 16*16; i += 64) {
             int kr = i/16, col = i%16;
@@ -785,7 +785,7 @@ __global__ void attention_prefill(AttentionParams p, int splits, float* tmp) {
         const __nv_bfloat16* page_k = nullptr;
         if (page_aligned) {
             int blk = p.block_table[size_t(p.seq_ids[b]) * p.max_blocks_per_seq + (base >> 5)];
-            page_k = p.global_kv_pool + ((size_t(blk) * 18 + p.global_layer_idx * 2) * 32 + (base & 31)) * (p.local_kv_heads * 128) + kvh * 128;
+            page_k = p.global_kv_pool + ((size_t(blk) * p.global_kv_planes + p.global_layer_idx * 2) * 32 + (base & 31)) * (p.local_kv_heads * 128) + kvh * 128;
         }
         for (int i = tid; i < 32*16; i += 192) {
             int kr = i/16, col = i%16;

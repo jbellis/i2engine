@@ -251,7 +251,7 @@ static void golden_test(const std::string& path,const std::string& directory,con
         r0.upload(rings[0].data(),ring_count); r1.upload(rings[1].data(),ring_count); r2.upload(rings[2].data(),ring_count); r3.upload(rings[3].data(),ring_count); dp.upload(pool.data(),pool.size());
         CUDA_CHECK(cudaMemset(temps.p,0,B*sizeof(float))); CUDA_CHECK(cudaMemset(seeds.p,0,B*sizeof(uint64_t))); CUDA_CHECK(cudaMemset(steps.p,0,B*sizeof(uint64_t)));
         i2m::DFly2TargetKvView v; v.l20_local_k=r0.p; v.l20_local_v=r1.p; v.l22_local_k=r2.p; v.l22_local_v=r3.p;
-        v.global_kv_pool=dp.p; v.block_table=dtable.p; v.max_blocks_per_seq=nblk; v.l23_global_layer_idx=7;
+        v.global_kv_planes=planes; v.global_kv_pool=dp.p; v.block_table=dtable.p; v.max_blocks_per_seq=nblk; v.l23_global_layer_idx=7;
         v.embed_w=embed.p; v.embed_norm_w=norm.p; v.lm_head_w=head.p; v.local_vocab=201024; v.unpadded_vocab=vocab;
         i2m::DFly2DebugTaps taps{ta.p,tb.p,tc.p,tl.p};
         engine.draft_block(B,7,danchors.p,dprev.p,dslots.p,dlens.p,v,temps.p,seeds.p,steps.p,dids.p,dtop.p,dprobs.p,c,stream,&taps);

@@ -220,10 +220,10 @@ __global__ void sconv_prefill_kernel(
     }
 }
 
-__device__ __forceinline__ bf16* kv_store_address(bf16* cache, bf16* pool, const int32_t* table, int blocks, int layer, int seq, int pos, int heads, int head, int col, bool value) {
+__device__ __forceinline__ bf16* kv_store_address(bf16* cache, bf16* pool, const int32_t* table, int blocks, int layer, int seq, int pos, int heads, int head, int col, bool value, int global_kv_planes) {
     if (layer >= 0) {
         int blk = table[size_t(seq)*blocks + pos/32];
-        return pool + ((size_t(blk)*18 + layer*2 + int(value))*32 + pos%32)*heads*128 + head*128 + col;
+        return pool + ((size_t(blk)*global_kv_planes + layer*2 + int(value))*32 + pos%32)*heads*128 + head*128 + col;
     }
     return cache + ((size_t(seq)*Inkling2Worker::kLocalKvStride + pos%Inkling2Worker::kLocalKvStride)*heads+head)*128+col;
 }
@@ -251,7 +251,7 @@ __global__ void seq_max_positions(const int32_t* ids,const int32_t* pos,int T,in
 }
 
 // Decode/tree path: convolve and normalize one head before storing it.
-__global__ void sconv_kv_store_fused_kernel(const bf16* k,const bf16* v,const bf16* kw,const bf16* vw,bf16* kh,bf16* vh,const int32_t* cu,const int32_t* ids,const int32_t* starts,const int32_t* positions,const int16_t* lag,bf16* kc,bf16* vc,int heads,int hs,int xs,bool dyn,bool verify,bf16* pool,const int32_t* table,int blocks,int layer) {
+__global__ void sconv_kv_store_fused_kernel(const bf16* k,const bf16* v,const bf16* kw,const bf16* vw,bf16* kh,bf16* vh,const int32_t* cu,const int32_t* ids,const int32_t* starts,const int32_t* positions,const int16_t* lag,bf16* kc,bf16* vc,int heads,int hs,int xs,bool dyn,bool verify,bf16* pool,const int32_t* table,int blocks,int layer,int global_kv_planes) {
  int b=blockIdx.x,h2=blockIdx.y,isv=h2>=heads,head=h2%heads,j=threadIdx.x,C=heads*128,c=head*128+j,begin=cu[b],len=cu[b+1]-begin,seq=ids[b],pos0=starts[b];
  const bf16* x=isv?v:k;const bf16* w=isv?vw:kw;bf16* hist=isv?vh:kh;bf16* cache=isv?vc:kc;float sw[4],h[3]={};
  for(int l=0;l<4;l++)sw[l]=__bfloat162float(w[dyn?l*C+c:c*4+3-l]);
@@ -263,14 +263,14 @@ __global__ void sconv_kv_store_fused_kernel(const bf16* k,const bf16* v,const bf
   float z;if(verify){z=0.f;z+=ww[0]*x0;for(int l=0;l<3;l++)if(lag?(lag[t*3+l]>=0||pos0+lag[t*3+l]>=0):pos>=l+1)z+=ww[l+1]*hh[l];z=(z+x0)*(dyn?1.f/3.f:0.4472135955f);}else z=(ww[0]*x0+ww[1]*hh[0]+ww[2]*hh[1]+ww[3]*hh[2]+x0)*(dyn?1.f/3.f:0.4472135955f);
   float val=__bfloat162float(__float2bfloat16_rn(z));hist[(size_t(seq)*hs+(lag?Inkling2Worker::kSconvRing+qi:pos%Inkling2Worker::kSconvRing))*C+c]=xb;if(!lag){h[2]=h[1];h[1]=h[0];h[0]=x0;}
   float ss=val*val;for(int d=16;d;d>>=1)ss+=__shfl_xor_sync(0xffffffffu,ss,d);if((j&31)==0)sm[j/32]=ss;__syncthreads();ss=(j&31)<4?sm[j&31]:0.f;for(int d=16;d;d>>=1)ss+=__shfl_xor_sync(0xffffffffu,ss,d);__syncthreads();
-  int kp=positions?positions[t]:pos; *kv_store_address(cache,pool,table,blocks,layer,seq,kp,heads,head,j,isv)=__float2bfloat16_rn(val*(isv?rsqrtf(ss/128.f+1e-6f):fminf(1.f,22.627416997969522f/(sqrtf(ss)+1e-6f))));
+  int kp=positions?positions[t]:pos; *kv_store_address(cache,pool,table,blocks,layer,seq,kp,heads,head,j,isv,global_kv_planes)=__float2bfloat16_rn(val*(isv?rsqrtf(ss/128.f+1e-6f):fminf(1.f,22.627416997969522f/(sqrtf(ss)+1e-6f))));
  }
 }
 
 // Prefill tiles read initial history before a separate tail-history launch.
 __global__ void sconv_kv_prefill(const bf16* k,const bf16* v,const bf16* kw,const bf16* vw,
     const bf16* kh,const bf16* vh,const int32_t* cu,const int32_t* ids,const int32_t* starts,
-    bf16* kc,bf16* vc,int heads,int hs,int xs,bool dyn,bf16* pool,const int32_t* table,int blocks,int layer) {
+    bf16* kc,bf16* vc,int heads,int hs,int xs,bool dyn,bf16* pool,const int32_t* table,int blocks,int layer,int global_kv_planes) {
     int b=blockIdx.x, h2=blockIdx.y, isv=h2>=heads, head=h2%heads, j=threadIdx.x;
     int C=heads*128,c=head*128+j,begin=cu[b],len=cu[b+1]-begin,seq=ids[b],pos0=starts[b],q0=blockIdx.z*32;
     if(q0>=len) return;
@@ -287,7 +287,7 @@ __global__ void sconv_kv_prefill(const bf16* k,const bf16* v,const bf16* kw,cons
         float ss=val*val;for(int d=16;d;d>>=1)ss+=__shfl_xor_sync(0xffffffffu,ss,d);
         if((j&31)==0)sm[j/32]=ss;__syncthreads();ss=(j&31)<4?sm[j&31]:0.f;
         for(int d=16;d;d>>=1)ss+=__shfl_xor_sync(0xffffffffu,ss,d);__syncthreads();
-        bf16* dst = layer < 0 ? cache + size_t(t)*C+c : kv_store_address(cache,pool,table,blocks,layer,seq,pos,heads,head,j,isv);
+        bf16* dst = layer < 0 ? cache + size_t(t)*C+c : kv_store_address(cache,pool,table,blocks,layer,seq,pos,heads,head,j,isv,global_kv_planes);
         *dst=__float2bfloat16_rn(val*(isv?rsqrtf(ss/128.f+1e-6f):fminf(1.f,22.627416997969522f/(sqrtf(ss)+1e-6f))));
     }
 }
@@ -1076,7 +1076,7 @@ void Inkling2Worker::copy_slot_tail_d2d(int dst_slot, int src_slot) {
 }
 
 size_t Inkling2Worker::kv_block_bytes() const {
-    return size_t(kNumGlobalKvLayers) * 2 * kKvBlockSize * local_kv_heads * 128 * sizeof(bf16);
+    return size_t(global_kv_planes()) * kKvBlockSize * local_kv_heads * 128 * sizeof(bf16);
 }
 
 size_t Inkling2Worker::estimate_free_kv_blocks(float gpu_mem_util, size_t extra_reserve_bytes) const {
@@ -1129,13 +1129,13 @@ void Inkling2Worker::copy_kv_block_partial_d2d(int dst_block_id, int src_block_i
         throw std::out_of_range("invalid partial KV block copy");
     if (!num_tokens || dst_block_id == src_block_id) return;
     CUDA_CHECK(cudaSetDevice(device));
-    const size_t plane_bytes = kv_block_bytes() / (kNumGlobalKvLayers * 2);
+    const size_t plane_bytes = kv_block_bytes() / global_kv_planes();
     char* dst = reinterpret_cast<char*>(global_kv_pool) + size_t(dst_block_id) * kv_block_bytes();
     const char* src = reinterpret_cast<const char*>(global_kv_pool) + size_t(src_block_id) * kv_block_bytes();
     if (num_tokens == kKvBlockSize) {
         CUDA_CHECK(cudaMemcpyAsync(dst, src, kv_block_bytes(), cudaMemcpyDeviceToDevice, stream));
     } else {
-        CUDA_CHECK(cudaMemcpy2DAsync(dst, plane_bytes, src, plane_bytes, plane_bytes * num_tokens / kKvBlockSize, kNumGlobalKvLayers * 2, cudaMemcpyDeviceToDevice, stream));
+        CUDA_CHECK(cudaMemcpy2DAsync(dst, plane_bytes, src, plane_bytes, plane_bytes * num_tokens / kKvBlockSize, global_kv_planes(), cudaMemcpyDeviceToDevice, stream));
     }
 }
 
@@ -1313,10 +1313,10 @@ void Inkling2Worker::enqueue_forward_target_body(int B, int T, int max_q_len, in
         if (do_prof) prof.attn_proj_ms += (pt2 - pt1);
 
         if (fused_kv) {
-            sconv_kv_store_fused_kernel<<<dim3(B,local_kv_heads*2),128,0,stream>>>(buf_k_raw,buf_v_raw,L.k_sconv_w,L.v_sconv_w,k_sconv_hist[visit],v_sconv_hist[visit],d_cu_seqlens_q_ptr,d_req_seq_ids_ptr,d_start_pos_ptr,tree_mode?d_kv_positions:nullptr,tree_mode?d_tree_lag:nullptr,k_cache[visit],v_cache[visit],local_kv_heads,kSconvStride,kv_dim+(L.is_local?0:local_kv_heads*4),!L.is_local,max_q_len<=8||tree_mode,global_kv_pool,d_block_table,max_blocks_per_seq,visit_global_idx[visit]);
+            sconv_kv_store_fused_kernel<<<dim3(B,local_kv_heads*2),128,0,stream>>>(buf_k_raw,buf_v_raw,L.k_sconv_w,L.v_sconv_w,k_sconv_hist[visit],v_sconv_hist[visit],d_cu_seqlens_q_ptr,d_req_seq_ids_ptr,d_start_pos_ptr,tree_mode?d_kv_positions:nullptr,tree_mode?d_tree_lag:nullptr,k_cache[visit],v_cache[visit],local_kv_heads,kSconvStride,kv_dim+(L.is_local?0:local_kv_heads*4),!L.is_local,max_q_len<=8||tree_mode,global_kv_pool,d_block_table,max_blocks_per_seq,visit_global_idx[visit],global_kv_planes());
         } else {
             int xs=kv_dim+(L.is_local?0:local_kv_heads*4);
-            sconv_kv_prefill<<<dim3(B,local_kv_heads*2,(max_q_len+31)/32),128,0,stream>>>(buf_k_raw,buf_v_raw,L.k_sconv_w,L.v_sconv_w,k_sconv_hist[visit],v_sconv_hist[visit],d_cu_seqlens_q_ptr,d_req_seq_ids_ptr,d_start_pos_ptr,L.is_local?buf_k_conv:nullptr,L.is_local?buf_v_conv:nullptr,local_kv_heads,kSconvStride,xs,!L.is_local,global_kv_pool,d_block_table,max_blocks_per_seq,visit_global_idx[visit]);
+            sconv_kv_prefill<<<dim3(B,local_kv_heads*2,(max_q_len+31)/32),128,0,stream>>>(buf_k_raw,buf_v_raw,L.k_sconv_w,L.v_sconv_w,k_sconv_hist[visit],v_sconv_hist[visit],d_cu_seqlens_q_ptr,d_req_seq_ids_ptr,d_start_pos_ptr,L.is_local?buf_k_conv:nullptr,L.is_local?buf_v_conv:nullptr,local_kv_heads,kSconvStride,xs,!L.is_local,global_kv_pool,d_block_table,max_blocks_per_seq,visit_global_idx[visit],global_kv_planes());
             sconv_kv_prefill_history<<<dim3(B,(kv_dim+255)/256),256,0,stream>>>(buf_k_raw,k_sconv_hist[visit],d_cu_seqlens_q_ptr,d_req_seq_ids_ptr,d_start_pos_ptr,kv_dim,kSconvStride,xs);
             sconv_kv_prefill_history<<<dim3(B,(kv_dim+255)/256),256,0,stream>>>(buf_v_raw,v_sconv_hist[visit],d_cu_seqlens_q_ptr,d_req_seq_ids_ptr,d_start_pos_ptr,kv_dim,kSconvStride,xs);
         }
@@ -1325,6 +1325,7 @@ void Inkling2Worker::enqueue_forward_target_body(int B, int T, int max_q_len, in
 
         // Relative-bias GQA attention + sink + sigmoid gate
         AttentionParams ap{};
+        ap.global_kv_planes = global_kv_planes();
         ap.sm_count = sm_count;
         ap.tree_mask = tree_mode ? d_tree_mask : nullptr;
         ap.tree_depth = tree_mode ? d_tree_depth : nullptr;
@@ -1697,6 +1698,7 @@ void Inkling2Worker::enqueue_dspark_propose_body(int B, int block_size, int tree
                                  cfg.mtp_rope_theta, cfg.rms_norm_eps, global_kv_pool,d_block_table,max_blocks_per_seq,i==1?8:-1,stream);
 
         AttentionParams ap{};
+        ap.global_kv_planes = global_kv_planes();
         ap.sm_count = sm_count;
         ap.q = buf_ds_q;
         ap.r = nullptr;
@@ -2052,19 +2054,19 @@ __global__ void compact_tree_caches_kernel(bf16** caches, const int32_t* path, c
     }
 }
 
-__global__ void compact_paged_and_draft(bf16* pool,const int32_t* table,int blocks,bf16* dk0,bf16* dv0,bf16* dk2,bf16* dv2,const int32_t* path,const int32_t* lens,const int32_t* sids,const int32_t* pos0,int dim) {
+__global__ void compact_paged_and_draft(bf16* pool,const int32_t* table,int blocks,bf16* dk0,bf16* dv0,bf16* dk2,bf16* dv2,const int32_t* path,const int32_t* lens,const int32_t* sids,const int32_t* pos0,int dim,int num_global_layers) {
     int layer=blockIdx.x, i=blockIdx.y, seq=sids[i], pos=pos0[i];
     for(int j=0;j<lens[i];++j) {
         int pj=path[i*8+j];
         if(pj!=j) for(int v=0;v<2;++v) {
             bf16 *dst,*src;
-            if(layer<9) {
+            if(layer<num_global_layers) {
                 int dp=pos+j,sp=pos+pj;
                 int db=table[size_t(seq)*blocks+dp/32],sb=table[size_t(seq)*blocks+sp/32];
-                dst=pool+((size_t(db)*18+layer*2+v)*32+dp%32)*dim;
-                src=pool+((size_t(sb)*18+layer*2+v)*32+sp%32)*dim;
+                dst=pool+((size_t(db)*(num_global_layers*2)+layer*2+v)*32+dp%32)*dim;
+                src=pool+((size_t(sb)*(num_global_layers*2)+layer*2+v)*32+sp%32)*dim;
             } else {
-                bf16* cache=layer==9?(v?dv0:dk0):(v?dv2:dk2);
+                bf16* cache=layer==num_global_layers?(v?dv0:dk0):(v?dv2:dk2);
                 dst=cache+(size_t(seq)*Inkling2Worker::kLocalKvStride+(pos+j)%Inkling2Worker::kLocalKvStride)*dim;
                 src=cache+(size_t(seq)*Inkling2Worker::kLocalKvStride+(pos+pj)%Inkling2Worker::kLocalKvStride)*dim;
             }
@@ -2077,15 +2079,15 @@ __global__ void compact_paged_and_draft(bf16* pool,const int32_t* table,int bloc
 // Shared generation loop driving either 1 worker (TP=1) or 2 workers in lockstep (TP=2).
 // Copy one head shard from the TP=1 slot to a TP=2 sequence slot. The
 // destination may be peer memory; the source stream owns all writes.
-__global__ void dp_copy_kv(const bf16* src, bf16* dst, const bf16* sp, bf16* dp, const int32_t* st, const int32_t* dt, int sb, int db, int layer, int value, int start, int count, int sw, int dw, int shard, int dst_seq) {
+__global__ void dp_copy_kv(const bf16* src, bf16* dst, const bf16* sp, bf16* dp, const int32_t* st, const int32_t* dt, int sb, int db, int layer, int value, int start, int count, int sw, int dw, int shard, int dst_seq, int global_kv_planes) {
     size_t n=size_t(count)*(dw/8);
     for(size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;i<n;i+=size_t(blockDim.x)*gridDim.x) {
         int pos=start+int(i/(dw/8)), c=int(i%(dw/8))*8;
         const bf16* a; bf16* b;
         if(layer>=0) {
             int sblk=st[pos/32],dblk=dt[size_t(dst_seq)*db+pos/32];
-            a=sp+((size_t(sblk)*18+layer*2+value)*32+pos%32)*sw+shard*dw+c;
-            b=dp+((size_t(dblk)*18+layer*2+value)*32+pos%32)*dw+c;
+            a=sp+((size_t(sblk)*global_kv_planes+layer*2+value)*32+pos%32)*sw+shard*dw+c;
+            b=dp+((size_t(dblk)*global_kv_planes+layer*2+value)*32+pos%32)*dw+c;
         } else {
             a=src+size_t(pos%Inkling2Worker::kLocalKvStride)*sw+shard*dw+c;
             b=dst+(size_t(dst_seq)*Inkling2Worker::kLocalKvStride+pos%Inkling2Worker::kLocalKvStride)*dw+c;
@@ -2229,7 +2231,7 @@ GenMetrics run_coordinated_generation(
                         for (int kv = 0; kv < 2; ++kv) {
                             const bf16* in = kv ? src->v_cache[visit] : src->k_cache[visit];
                             bf16* outp = kv ? dst->v_cache[visit] : dst->k_cache[visit];
-                            dp_copy_kv<<<128,256,0,src->stream>>>(in,outp,src->global_kv_pool,dst->global_kv_pool,src->d_block_table,dst->d_block_table,src->max_blocks_per_seq,dst->max_blocks_per_seq,src->visit_global_idx[visit],kv,start,L-start,2*width,width,d,b);
+                            dp_copy_kv<<<128,256,0,src->stream>>>(in,outp,src->global_kv_pool,dst->global_kv_pool,src->d_block_table,dst->d_block_table,src->max_blocks_per_seq,dst->max_blocks_per_seq,src->visit_global_idx[visit],kv,start,L-start,2*width,width,d,b,src->global_kv_planes());
                         }
                         for (int h = 0; h < 4; ++h) {
                             const bf16* in = h == 0 ? src->k_sconv_hist[visit] : h == 1 ? src->v_sconv_hist[visit] : h == 2 ? src->attn_sconv_hist[visit] : src->mlp_sconv_hist[visit];
@@ -2256,7 +2258,7 @@ GenMetrics run_coordinated_generation(
                     for (int i = 0; i < 3; ++i) {
                         int start = src->mtp_layers[i].is_local ? std::max(0, L-1025) : 0;
                         for (int kv = 0; kv < 2; ++kv)
-                            dp_copy_kv<<<128,256,0,src->stream>>>(kv ? src->dspark_v_cache[i] : src->dspark_k_cache[i], kv ? dst->dspark_v_cache[i] : dst->dspark_k_cache[i],src->global_kv_pool,dst->global_kv_pool,src->d_block_table,dst->d_block_table,src->max_blocks_per_seq,dst->max_blocks_per_seq,i==1?8:-1,kv,start,L-start,2*width,width,d,b);
+                            dp_copy_kv<<<128,256,0,src->stream>>>(kv ? src->dspark_v_cache[i] : src->dspark_k_cache[i], kv ? dst->dspark_v_cache[i] : dst->dspark_k_cache[i],src->global_kv_pool,dst->global_kv_pool,src->d_block_table,dst->d_block_table,src->max_blocks_per_seq,dst->max_blocks_per_seq,i==1?8:-1,kv,start,L-start,2*width,width,d,b,src->global_kv_planes());
                     }
                     dp_copy_heads<<<32,256,0,src->stream>>>(src->buf_aux_features + size_t(L-1)*4*src->cfg.hidden_size, dst->buf_aux_features, 0, 1, 4*src->cfg.hidden_size, 4*src->cfg.hidden_size, 0, b, 1);
                 }
@@ -2428,7 +2430,7 @@ GenMetrics run_coordinated_generation(
                     DFly2TargetKvView view;
                     view.l20_local_k=w->k_cache[44]; view.l20_local_v=w->v_cache[44];
                     view.l22_local_k=w->k_cache[46]; view.l22_local_v=w->v_cache[46];
-                    view.global_kv_pool=w->global_kv_pool; view.block_table=w->d_block_table;
+                    view.global_kv_planes=w->global_kv_planes(); view.global_kv_pool=w->global_kv_pool; view.block_table=w->d_block_table;
                     view.l23_global_layer_idx=w->visit_global_idx[47]; view.max_blocks_per_seq=w->max_blocks_per_seq;
                     view.embed_w=w->embed_w; view.embed_norm_w=w->embed_norm_w; view.lm_head_w=w->lm_head_w;
                     view.local_vocab=w->weights.local_vocab; view.vocab_offset=w->weights.vocab_offset; view.unpadded_vocab=w->cfg.unpadded_vocab_size;
@@ -2461,7 +2463,7 @@ GenMetrics run_coordinated_generation(
                 CUDA_CHECK(cudaMemcpyAsync(w->d_accept_sids,active.data(),A*sizeof(int32_t),cudaMemcpyHostToDevice,w->stream));
                 CUDA_CHECK(cudaMemcpyAsync(w->d_accept_pos0,positions.data(),A*sizeof(int32_t),cudaMemcpyHostToDevice,w->stream));
                 compact_tree_caches_kernel<<<dim3(Inkling2Worker::kMaxVisits,A),256,0,w->stream>>>(w->d_visit_caches,w->d_accept_path,w->d_accept_len,w->d_accept_sids,w->d_accept_pos0,w->kLocalKvStride,w->local_kv_heads*w->cfg.head_dim,w->cfg.hidden_size);
-                compact_paged_and_draft<<<dim3(9,A),256,0,w->stream>>>(w->global_kv_pool,w->d_block_table,w->max_blocks_per_seq,nullptr,nullptr,nullptr,nullptr,w->d_accept_path,w->d_accept_len,w->d_accept_sids,w->d_accept_pos0,w->local_kv_heads*w->cfg.head_dim);
+                compact_paged_and_draft<<<dim3(w->spec_mode == SpecMode::DSpark ? 11 : w->global_kv_layers(),A),256,0,w->stream>>>(w->global_kv_pool,w->d_block_table,w->max_blocks_per_seq,nullptr,nullptr,nullptr,nullptr,w->d_accept_path,w->d_accept_len,w->d_accept_sids,w->d_accept_pos0,w->local_kv_heads*w->cfg.head_dim,w->global_kv_layers());
                 if (w->spec_mode == SpecMode::DFly2) dfly2_commit_hidden<<<(A*2304+255)/256,256,0,w->stream>>>(A,K,w->d_dfly2_slots,w->d_accept_len,w->buf_inputs_bf16,w->buf_prev_hidden_normed,w->d_accept_path);
                 else {
                     CUDA_CHECK(cudaMemcpyAsync(w->d_seq_ids,ctx_sids.data(),ctx_sids.size()*sizeof(int32_t),cudaMemcpyHostToDevice,w->stream));
@@ -2550,7 +2552,7 @@ GenMetrics run_coordinated_generation(
                         w->enqueue_forward_target_body(A,A*K,K,A*K,bucket,true,true,m,m+stride,m+2*stride,m+3*stride,m+3*stride+ca,m+3*stride+ca+ba,m+3*stride+ca+2*ba,false);
                         verify_and_update_kernel<<<1,32,0,w->stream>>>(A,K,w->max_seq_len,w->d_state_max_tokens,w->d_state_active_sids,w->tp_size>1?w->buf_global_id:w->buf_max_id,w->d_tree_tokens,w->d_tree_parent,w->d_accept_path,w->d_accept_len,w->d_accept_sids,w->d_accept_pos0,w->d_seq_ids,w->d_positions,w->d_logit_indices,w->d_state_cur_tok,w->d_state_cur_pos,w->d_state_last_aux,w->d_state_out_len,w->d_state_out_tokens,w->d_state_accept_total);
                         compact_tree_caches_kernel<<<dim3(Inkling2Worker::kMaxVisits,A),256,0,w->stream>>>(w->d_visit_caches,w->d_accept_path,w->d_accept_len,w->d_accept_sids,w->d_accept_pos0,w->kLocalKvStride,w->local_kv_heads*w->cfg.head_dim,w->cfg.hidden_size);
-                        compact_paged_and_draft<<<dim3(w->spec_mode == SpecMode::DSpark ? 11 : 9,A),256,0,w->stream>>>(w->global_kv_pool,w->d_block_table,w->max_blocks_per_seq,w->dspark_k_cache[0],w->dspark_v_cache[0],w->dspark_k_cache[2],w->dspark_v_cache[2],w->d_accept_path,w->d_accept_len,w->d_accept_sids,w->d_accept_pos0,w->local_kv_heads*w->cfg.head_dim);
+                        compact_paged_and_draft<<<dim3(w->spec_mode == SpecMode::DSpark ? 11 : w->global_kv_layers(),A),256,0,w->stream>>>(w->global_kv_pool,w->d_block_table,w->max_blocks_per_seq,w->dspark_k_cache[0],w->dspark_v_cache[0],w->dspark_k_cache[2],w->dspark_v_cache[2],w->d_accept_path,w->d_accept_len,w->d_accept_sids,w->d_accept_pos0,w->local_kv_heads*w->cfg.head_dim,w->global_kv_layers());
                         w->enqueue_dspark_store_context_device(A*K,w->d_seq_ids,w->d_positions,w->d_logit_indices);
                     };
                     if(it->hits==0) { enqueue(); it->hits=1; }
@@ -2679,7 +2681,7 @@ GenMetrics run_coordinated_generation(
                     CUDA_CHECK(cudaMemcpyAsync(w->d_accept_sids,h+A*9,A*sizeof(int32_t),cudaMemcpyHostToDevice,w->stream));
                     CUDA_CHECK(cudaMemcpyAsync(w->d_accept_pos0,h+A*10,A*sizeof(int32_t),cudaMemcpyHostToDevice,w->stream));
                     compact_tree_caches_kernel<<<dim3(Inkling2Worker::kMaxVisits,A),256,0,w->stream>>>(w->d_visit_caches,w->d_accept_path,w->d_accept_len,w->d_accept_sids,w->d_accept_pos0,w->kLocalKvStride,w->local_kv_heads*w->cfg.head_dim,w->cfg.hidden_size);
-                        compact_paged_and_draft<<<dim3(w->spec_mode == SpecMode::DSpark ? 11 : 9,A),256,0,w->stream>>>(w->global_kv_pool,w->d_block_table,w->max_blocks_per_seq,w->dspark_k_cache[0],w->dspark_v_cache[0],w->dspark_k_cache[2],w->dspark_v_cache[2],w->d_accept_path,w->d_accept_len,w->d_accept_sids,w->d_accept_pos0,w->local_kv_heads*w->cfg.head_dim);
+                        compact_paged_and_draft<<<dim3(w->spec_mode == SpecMode::DSpark ? 11 : w->global_kv_layers(),A),256,0,w->stream>>>(w->global_kv_pool,w->d_block_table,w->max_blocks_per_seq,w->dspark_k_cache[0],w->dspark_v_cache[0],w->dspark_k_cache[2],w->dspark_v_cache[2],w->d_accept_path,w->d_accept_len,w->d_accept_sids,w->d_accept_pos0,w->local_kv_heads*w->cfg.head_dim,w->global_kv_layers());
                     if (11*A > 128) CUDA_CHECK(cudaStreamSynchronize(w->stream));
                 }
                 w->dspark_store_context(ctx_sids, ctx_poss, ctx_aux_idx);
@@ -2862,7 +2864,7 @@ void Inkling2Worker::serving_decode_step(const std::vector<DecodeSlot>& active, 
             DFly2TargetKvView view;
             view.l20_local_k=k_cache[44]; view.l20_local_v=v_cache[44];
             view.l22_local_k=k_cache[46]; view.l22_local_v=v_cache[46];
-            view.global_kv_pool=global_kv_pool; view.block_table=d_block_table;
+            view.global_kv_planes=global_kv_planes(); view.global_kv_pool=global_kv_pool; view.block_table=d_block_table;
             view.l23_global_layer_idx=visit_global_idx[47]; view.max_blocks_per_seq=max_blocks_per_seq;
             view.embed_w=embed_w; view.embed_norm_w=embed_norm_w; view.lm_head_w=lm_head_w;
             view.local_vocab=weights.local_vocab; view.vocab_offset=weights.vocab_offset; view.unpadded_vocab=cfg.unpadded_vocab_size;
@@ -2965,7 +2967,7 @@ void Inkling2Worker::serving_decode_step(const std::vector<DecodeSlot>& active, 
         put(d_accept_path,path.data(),path.size()*sizeof(int32_t)); put(d_accept_len,lens.data(),B*sizeof(int32_t));
         put(d_accept_sids,sids.data(),B*sizeof(int32_t)); put(d_accept_pos0,starts.data(),B*sizeof(int32_t));
         compact_tree_caches_kernel<<<dim3(kMaxVisits,B),256,0,stream>>>(d_visit_caches,d_accept_path,d_accept_len,d_accept_sids,d_accept_pos0,kLocalKvStride,local_kv_heads*cfg.head_dim,cfg.hidden_size);
-        compact_paged_and_draft<<<dim3(9,B),256,0,stream>>>(global_kv_pool,d_block_table,max_blocks_per_seq,nullptr,nullptr,nullptr,nullptr,d_accept_path,d_accept_len,d_accept_sids,d_accept_pos0,local_kv_heads*cfg.head_dim);
+        compact_paged_and_draft<<<dim3(spec_mode == SpecMode::DSpark ? 11 : global_kv_layers(),B),256,0,stream>>>(global_kv_pool,d_block_table,max_blocks_per_seq,nullptr,nullptr,nullptr,nullptr,d_accept_path,d_accept_len,d_accept_sids,d_accept_pos0,local_kv_heads*cfg.head_dim,global_kv_layers());
         if(spec_mode == SpecMode::DFly2) dfly2_commit_hidden<<<(B*2304+255)/256,256,0,stream>>>(B,K,d_accept_sids,d_accept_len,buf_inputs_bf16,buf_prev_hidden_normed,d_accept_path);
         else {
             put(d_seq_ids,ctx_sids.data(),ctx_sids.size()*sizeof(int32_t)); put(d_positions,ctx_pos.data(),ctx_pos.size()*sizeof(int32_t)); put(d_logit_indices,ctx_idx.data(),ctx_idx.size()*sizeof(int32_t));
@@ -3127,7 +3129,7 @@ void Inkling2Worker::serving_decode_step(const std::vector<DecodeSlot>& active, 
     if (spec_mode == SpecMode::DSpark) scatter_aux_rows_kernel<<<B,256,0,stream>>>(buf_aux_features,d_serve_in+3*max_batch,d_accept_sids,buf_last_aux,B,tree_size,cfg.hidden_size);
     if (tree_size > 1) {
         compact_tree_caches_kernel<<<dim3(kMaxVisits,B),256,0,stream>>>(d_visit_caches,d_accept_path,d_accept_len,d_accept_sids,d_accept_pos0,kLocalKvStride,local_kv_heads*cfg.head_dim,cfg.hidden_size);
-        compact_paged_and_draft<<<dim3(spec_mode == SpecMode::DSpark ? 11 : 9,B),256,0,stream>>>(global_kv_pool,d_block_table,max_blocks_per_seq,dspark_k_cache[0],dspark_v_cache[0],dspark_k_cache[2],dspark_v_cache[2],d_accept_path,d_accept_len,d_accept_sids,d_accept_pos0,local_kv_heads*cfg.head_dim);
+        compact_paged_and_draft<<<dim3(spec_mode == SpecMode::DSpark ? 11 : global_kv_layers(),B),256,0,stream>>>(global_kv_pool,d_block_table,max_blocks_per_seq,dspark_k_cache[0],dspark_v_cache[0],dspark_k_cache[2],dspark_v_cache[2],d_accept_path,d_accept_len,d_accept_sids,d_accept_pos0,local_kv_heads*cfg.head_dim,global_kv_layers());
     }
     if (spec_mode == SpecMode::DSpark && !ctx_sids.empty()) enqueue_dspark_store_context_device(static_cast<int>(ctx_sids.size()),d_seq_ids,d_positions,d_logit_indices);
     if (tree_size == 1 && spec_mode == SpecMode::DFly2) for (int i=0;i<B;++i)
