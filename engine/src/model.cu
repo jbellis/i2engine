@@ -693,7 +693,7 @@ void Inkling2Worker::init(const std::string& model_dir, int dev, int tp_sz, int 
         d_dfly2_lengths = dev_alloc<int32_t>(max_batch);
         CUDA_CHECK(cudaStreamSynchronize(stream));
         if (spec_mode == SpecMode::DFly2) {
-            dfly2_.init(draft_model_dir, device, tp_size, tp_rank, max_batch, stream);
+            dfly2_.init(draft_model_dir, device, tp_size, tp_rank, max_batch, stream, comm ? comm->devices[1 - tp_rank] : -1);
             dfly2_.init_fp8_lm_head(lm_head_w, weights.local_vocab, stream);
         }
     }

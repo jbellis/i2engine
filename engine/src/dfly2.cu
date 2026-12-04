@@ -869,15 +869,17 @@ void DFly2DraftEngine::clear() {
     weights_.clear();
 }
 void DFly2DraftEngine::init(const std::string& directory, int device, int tp_size,
-                            int tp_rank, int max_batch, cudaStream_t stream) {
+                            int tp_rank, int max_batch, cudaStream_t stream, int peer_device) {
     if (max_batch <= 0) throw std::invalid_argument("invalid DFly2 max batch");
     clear();
     weights_.load(directory, device, tp_size, tp_rank, stream);
     device_ = device; max_batch_ = max_batch; tp_size_ = tp_size; tp_rank_ = tp_rank;
     CUDA_CHECK(cudaSetDevice(device));
     CUDA_CHECK(cudaDeviceGetAttribute(&sm_count_,cudaDevAttrMultiProcessorCount,device));
-    int cc_major=0,cc_minor=0;CUDA_CHECK(cudaDeviceGetAttribute(&cc_major,cudaDevAttrComputeCapabilityMajor,device));CUDA_CHECK(cudaDeviceGetAttribute(&cc_minor,cudaDevAttrComputeCapabilityMinor,device));
-    const char* fp8_env=std::getenv("I2M_DFLY2_FP8_WEIGHTS");use_fp8_weights_=cc_major*10+cc_minor>=89 && (!fp8_env || std::strcmp(fp8_env,"0")!=0);
+    auto dev_cc=[](int dev){int maj=0,min=0;CUDA_CHECK(cudaDeviceGetAttribute(&maj,cudaDevAttrComputeCapabilityMajor,dev));CUDA_CHECK(cudaDeviceGetAttribute(&min,cudaDevAttrComputeCapabilityMinor,dev));return maj*10+min;};
+    int min_cc=dev_cc(device);
+    if(tp_size>1 && peer_device>=0) min_cc=std::min(min_cc,dev_cc(peer_device));
+    const char* fp8_env=std::getenv("I2M_DFLY2_FP8_WEIGHTS");use_fp8_weights_=min_cc>=89 && (!fp8_env || std::strcmp(fp8_env,"0")!=0);
     const char* tune_env=std::getenv("I2M_DFLY2_FP8_AUTOTUNE");fp8_autotune_=tune_env && std::strcmp(tune_env,"1")==0;
     max_beam_m_ = max_batch<=4 ? max_batch*4 : max_batch*3;
     const char* shortlist_env = std::getenv("I2M_DFLY2_SHORTLIST_K");

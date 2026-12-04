@@ -66,7 +66,7 @@ public:
     DFly2DraftEngine(const DFly2DraftEngine&) = delete;
     DFly2DraftEngine& operator=(const DFly2DraftEngine&) = delete;
     void init(const std::string& directory, int device, int tp_size, int tp_rank,
-              int max_batch, cudaStream_t stream);
+              int max_batch, cudaStream_t stream, int peer_device = -1);
     bool uses_shortlist() const { return shortlist_enabled_ && short_k_local_ > 0; }
     void init_w4_lm_head(const __nv_bfloat16* lm_head_w, int local_vocab, cudaStream_t stream);
     void init_fp8_lm_head(const __nv_bfloat16* lm_head_w, int local_vocab, cudaStream_t stream);
