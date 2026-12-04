@@ -643,6 +643,9 @@ void DFly2DraftEngine::clear() {
         if (attn_split_o_) CUDA_CHECK(cudaFree(attn_split_o_));
         if (attn_split_ml_) CUDA_CHECK(cudaFree(attn_split_ml_));
         if (c_logits_) CUDA_CHECK(cudaFree(c_logits_));
+        if (t_hraw_pack_) CUDA_CHECK(cudaFree(t_hraw_pack_));
+        if (t_short_ids_) CUDA_CHECK(cudaFree(t_short_ids_));
+        if (t_short_logits_) CUDA_CHECK(cudaFree(t_short_logits_));
         if (w4_lm_packed_) CUDA_CHECK(cudaFree(w4_lm_packed_));
         if (w4_lm_scales_) CUDA_CHECK(cudaFree(w4_lm_scales_));
         for(auto p : {c_top_vals_, c_merged_vals_, c_split_vals_}) if(p) CUDA_CHECK(cudaFree(p));
@@ -668,6 +671,8 @@ void DFly2DraftEngine::clear() {
     for (int i=0;i<2;++i) { t_beam_cand_[i]=nullptr; t_beam_anc_[i]=nullptr; t_beam_score_[i]=nullptr; }
     t_beam_tok_=nullptr; t_top4_i_=t_top4_gid_=nullptr; t_split_i4_=nullptr;
     t_top4_v_=t_top4_logp_=t_lse_max_=t_lse_sum_=t_split_v4_=nullptr; t_split_ms_=nullptr; max_beam_m_=0;
+    t_hraw_pack_=nullptr; t_short_ids_=nullptr; t_short_logits_=nullptr;
+    c_logits_bf16_rows_=short_k_local_=0;
     max_batch_ = 0;
     device_ = -1;
     weights_.clear();
@@ -680,6 +685,10 @@ void DFly2DraftEngine::init(const std::string& directory, int device, int tp_siz
     device_ = device; max_batch_ = max_batch; tp_size_ = tp_size; tp_rank_ = tp_rank;
     CUDA_CHECK(cudaSetDevice(device));
     max_beam_m_ = max_batch<=4 ? max_batch*4 : max_batch<=8 ? max_batch*3 : max_batch*2;
+    short_k_local_ = 1024 / tp_size;
+    const char* shortlist_env = std::getenv("I2M_DFLY2_SHORTLIST_K");
+    shortlist_enabled_ = !shortlist_env || std::atoi(shortlist_env) != 0;
+    c_logits_bf16_rows_ = std::max(max_beam_m_*2, std::min(max_batch,12)*7);
     const size_t bytes = size_t(max_batch) * 2304 * sizeof(bf16);
     const size_t beam_bytes = size_t(max_beam_m_) * 2304 * sizeof(bf16);
     CUDA_CHECK(cudaMalloc(&embed_, beam_bytes)); CUDA_CHECK(cudaMalloc(&enorm_, beam_bytes));
@@ -738,7 +747,10 @@ void DFly2DraftEngine::init(const std::string& directory, int device, int tp_siz
         std::string name=l<3?"layers."+std::to_string(l)+".self_attn.rel_logits_proj":"hidden_correction.attention.rel_logits_proj";
         dfly_transpose_rel<<<64,256,0,stream>>>(weights_.at(name).data,rel_proj_t_[l]);
     }
-    CUDA_CHECK(cudaMalloc(&c_logits_, size_t(max_beam_m_)*(201024/tp_size)*sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&c_logits_, std::max(size_t(max_beam_m_)*sizeof(float), size_t(c_logits_bf16_rows_)*sizeof(bf16))*(201024/tp_size)));
+    CUDA_CHECK(cudaMalloc(&t_hraw_pack_, size_t(max_batch)*7*2304*sizeof(bf16)));
+    CUDA_CHECK(cudaMalloc(&t_short_ids_, size_t(max_batch)*7*short_k_local_*sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&t_short_logits_, size_t(max_beam_m_)*short_k_local_*sizeof(float)));
     CUDA_CHECK(cudaMalloc(&c_top_vals_, size_t(max_batch)*64*sizeof(float)));
     CUDA_CHECK(cudaMalloc(&c_merged_vals_, size_t(max_batch)*64*sizeof(float)));
     CUDA_CHECK(cudaMalloc(&c_top_ids_, size_t(max_batch)*64*sizeof(int32_t)));
@@ -1049,15 +1061,71 @@ __device__ void tree_insert(float x,int id,float* v,int* ids) {
   for(int j=3;j>k;--j) {v[j]=v[j-1];ids[j]=ids[j-1];} v[k]=x;ids[k]=id;break;
  }
 }
+
+__global__ void dfly_pack_hraw(const bf16* in, bf16* out, int rows) {
+ int i=blockIdx.x*blockDim.x+threadIdx.x;
+ if(i<rows*288) {int r=i/288, j=i%288; reinterpret_cast<int4*>(out)[i]=reinterpret_cast<const int4*>(in)[(r/7*8+r%7+1)*288+j];}
+}
+__global__ void dfly_shortlist_extract_64(const bf16* logits,int local,int off,int vocab,int K,int32_t* out) {
+ int row=blockIdx.x,stripe=blockIdx.y,t=threadIdx.x,ns=K/64;
+ __shared__ float sm[128]; __shared__ int hist[128],cut,cnt;
+ float mx=-INFINITY;
+ for(int g=0;;++g) {int v=((g*2+t/64)*ns+stripe)*64+t%64;if((g*2*ns+stripe)*64>=local)break;
+  if(v<local && off+v<vocab) {float x=__bfloat162float(logits[size_t(row)*local+v]);if(isfinite(x))mx=fmaxf(mx,x);}}
+ sm[t]=mx;hist[t]=0;__syncthreads();
+ for(int d=64;d;d>>=1){if(t<d)sm[t]=fmaxf(sm[t],sm[t+d]);__syncthreads();} mx=sm[0];
+ for(int g=0;;++g){int v=((g*2+t/64)*ns+stripe)*64+t%64;if((g*2*ns+stripe)*64>=local)break;
+  if(v<local && off+v<vocab){float x=__bfloat162float(logits[size_t(row)*local+v]);if(isfinite(x)){int bin=min(127,max(0,int(fminf((mx-x)*4.f,127.f))));atomicAdd(&hist[bin],1);}}}
+ __syncthreads();if(!t){int n=0;cut=127;for(int j=0;j<128;++j){n+=hist[j];if(n>=64){cut=j;break;}}cnt=0;}__syncthreads();
+ for(int phase=0;phase<2;++phase){for(int g=0;;++g){int v=((g*2+t/64)*ns+stripe)*64+t%64;if((g*2*ns+stripe)*64>=local)break;
+  if(v<local && off+v<vocab){float x=__bfloat162float(logits[size_t(row)*local+v]);if(isfinite(x)){int bin=min(127,max(0,int(fminf((mx-x)*4.f,127.f))));if(phase==0?bin<cut:bin==cut){int p=atomicAdd(&cnt,1);if(p<64)out[size_t(row)*K+stripe*64+p]=v;}}}}
+  __syncthreads();}
+ for(int j=cnt+t;j<64;j+=128)out[size_t(row)*K+stripe*64+j]=-1;
+}
+template<int W> __global__ void dfly_shortlist_lm_head(const bf16* x,const bf16* weights,const int32_t* ids,int K,int slot,float* out) {
+ int b=blockIdx.x, warp=threadIdx.x/32,lane=threadIdx.x%32,k=blockIdx.y*8+warp;
+ __shared__ __align__(16) bf16 sx[W][2304];
+ for(int i=threadIdx.x;i<W*288;i+=256)reinterpret_cast<int4*>(sx)[i]=reinterpret_cast<const int4*>(x+size_t(b)*W*2304)[i];
+ __syncthreads();int id=ids[(size_t(b)*7+slot)*K+k];
+ if(id<0){if(!lane)for(int m=0;m<W;++m)out[size_t(b*W+m)*K+k]=-INFINITY;return;}
+ float acc[W]={};
+ #pragma unroll
+ for(int c=0;c<9;++c){int4 wv=*reinterpret_cast<const int4*>(weights+size_t(id)*2304+c*256+lane*8);const bf16* wp=reinterpret_cast<const bf16*>(&wv);
+  #pragma unroll
+  for(int m=0;m<W;++m){int4 xv=*reinterpret_cast<const int4*>(&sx[m][c*256+lane*8]);const bf16* xp=reinterpret_cast<const bf16*>(&xv);
+   #pragma unroll
+   for(int j=0;j<8;++j)acc[m]=fmaf(__bfloat162float(wp[j]),__bfloat162float(xp[j]),acc[m]);}}
+ #pragma unroll
+ for(int m=0;m<W;++m){for(int d=16;d;d>>=1)acc[m]+=__shfl_down_sync(0xffffffff,acc[m],d);if(!lane)out[size_t(b*W+m)*K+k]=acc[m];}
+}
+__global__ void dfly_shortlist_top4_lse(const int32_t* ids,const float* logits,int K,int width,int slot,int off,float* top,int32_t* ti,float* lm,float* ls,float* lp,int32_t* gid,bool tp){
+ int m=blockIdx.x,t=threadIdx.x,b=m/width;const int32_t* ir=ids+(size_t(b)*7+slot)*K;const float* lr=logits+size_t(m)*K;
+ float zreg[4]={-INFINITY,-INFINITY,-INFINITY,-INFINITY},v[4]={-INFINITY,-INFINITY,-INFINITY,-INFINITY},mx=-INFINITY;int ix[4]={-1,-1,-1,-1};
+ for(int k=t,j=0;k<K;k+=256,++j){int id=ir[k];float x=lr[k];if(id>=0 && isfinite(x)){float z=30.f*tanhf(x/30.f);zreg[j]=z;mx=fmaxf(mx,z);tree_insert(z,off+id,v,ix);}}
+ __shared__ float sm[256],sv[256][4];__shared__ int si[256][4];sm[t]=mx;for(int k=0;k<4;++k){sv[t][k]=v[k];si[t][k]=ix[k];}__syncthreads();
+ for(int d=128;d;d>>=1){if(t<d){sm[t]=fmaxf(sm[t],sm[t+d]);for(int k=0;k<4;++k)tree_insert(sv[t+d][k],si[t+d][k],sv[t],si[t]);}__syncthreads();}
+ mx=sm[0];float sum=0;if(isfinite(mx))for(int j=0;j<4;++j)sum+=expf(zreg[j]-mx);__syncthreads();sm[t]=sum;__syncthreads();
+ for(int d=128;d;d>>=1){if(t<d)sm[t]+=sm[t+d];__syncthreads();}
+ if(!t){lm[m]=mx;ls[m]=sm[0];for(int k=0;k<4;++k){top[m*4+k]=sv[0][k];ti[m*4+k]=si[0][k];if(!tp){lp[m*4+k]=sv[0][k]-(mx+logf(sm[0]));gid[m*4+k]=si[0][k];}}}
+}
 __global__ void tree_top_split(const float* logits,int local,int off,int vocab,float2* ms,float* vs,int32_t* ids) {
  int m=blockIdx.x,part=blockIdx.y,t=threadIdx.x,begin=local*part/16,end=local*(part+1)/16;
  float v[4]={-INFINITY,-INFINITY,-INFINITY,-INFINITY};int ix[4]={-1,-1,-1,-1};float mx=-INFINITY;
- for(int j=begin+t;j<end;j+=256) {int id=off+j;float x=logits[size_t(m)*local+j];if(id<vocab && isfinite(x)) {float z=30.f*tanhf(x/30.f);mx=fmaxf(mx,z);tree_insert(x,id,v,ix);}}
+ if(local%4==0) {
+  for(int j=(begin/4+t)*4;j<end;j+=1024){float4 q=*reinterpret_cast<const float4*>(logits+size_t(m)*local+j);float x[4]={q.x,q.y,q.z,q.w};
+   for(int k=0;k<4;++k){int vj=j+k,id=off+vj;if(vj>=begin && vj<end && id<vocab && isfinite(x[k])){mx=fmaxf(mx,x[k]);tree_insert(x[k],id,v,ix);}}}
+ } else for(int j=begin+t;j<end;j+=256){int id=off+j;float x=logits[size_t(m)*local+j];if(id<vocab && isfinite(x)){mx=fmaxf(mx,x);tree_insert(x,id,v,ix);}}
  __shared__ float sm[256],sv[256][4];__shared__ int si[256][4];sm[t]=mx;
  for(int k=0;k<4;++k) {sv[t][k]=v[k];si[t][k]=ix[k];} __syncthreads();
  for(int d=128;d;d>>=1) {if(t<d) {sm[t]=fmaxf(sm[t],sm[t+d]);for(int k=0;k<4;++k)tree_insert(sv[t+d][k],si[t+d][k],sv[t],si[t]);} __syncthreads();}
- mx=sm[0];float sum=0.f;
- if(isfinite(mx)) for(int j=begin+t;j<end;j+=256) {int id=off+j;float x=logits[size_t(m)*local+j];if(id<vocab && isfinite(x))sum+=expf(30.f*tanhf(x/30.f)-mx);}
+ float raw_mx=sm[0];mx=30.f*tanhf(raw_mx/30.f);float sum=0.f;
+ float cutoff=mx-24.f; float raw_thresh=cutoff<=-30.f?-INFINITY:30.f*atanhf(cutoff/30.f);
+ if(isfinite(raw_mx)) {
+  if(local%4==0){for(int j=(begin/4+t)*4;j<end;j+=1024){float4 q=*reinterpret_cast<const float4*>(logits+size_t(m)*local+j);float x[4]={q.x,q.y,q.z,q.w};
+   for(int k=0;k<4;++k){int vj=j+k;if(vj>=begin && vj<end && off+vj<vocab && isfinite(x[k]) && x[k]>=raw_thresh)sum+=expf(30.f*tanhf(x[k]/30.f)-mx);}}}
+  else for(int j=begin+t;j<end;j+=256){float x=logits[size_t(m)*local+j];if(off+j<vocab && isfinite(x) && x>=raw_thresh)sum+=expf(30.f*tanhf(x/30.f)-mx);}
+ }
+ if(!isfinite(raw_mx))mx=-INFINITY;
  __syncthreads();sm[t]=sum;__syncthreads();for(int d=128;d;d>>=1){if(t<d)sm[t]+=sm[t+d];__syncthreads();}
  if(!t) {int at=m*16+part;ms[at]=make_float2(mx,sm[0]);for(int k=0;k<4;++k){vs[at*4+k]=si[0][k]>=0?30.f*tanhf(sv[0][k]/30.f):-INFINITY;ids[at*4+k]=si[0][k];}}
 }
@@ -1084,6 +1152,14 @@ void DFly2DraftEngine::draft_tree(int batch,int tree_size,const int32_t* anchors
  int nh=24/tp_size_,nk=8/tp_size_,inter=2304/tp_size_,mega=2*inter+nh*145+nk*256,kv_off=2*inter+nh*144,ow=inter+nh*128;
  const std::string base="hidden_correction.",a=base+"attention.";
  stage_a(batch,anchors,prev,target,c_h_,c,stream);stage_b(batch,slots,lengths,target,c_h_,c,stream,comm);
+ if(shortlist_enabled_) {
+  dfly_pack_hraw<<<(batch*7*288+255)/256,256,0,stream>>>(c_h_,t_hraw_pack_,batch*7);
+  int chunk=std::max(1,c_logits_bf16_rows_/7);
+  for(int b0=0;b0<batch;b0+=chunk){int n=std::min(batch-b0,chunk)*7;bf16* raw=reinterpret_cast<bf16*>(c_logits_);
+   c.gemm_bf16_nt(n,target.local_vocab,2304,t_hraw_pack_+size_t(b0)*7*2304,2304,target.lm_head_w,2304,raw,target.local_vocab);
+   dfly_shortlist_extract_64<<<dim3(n,short_k_local_/64),128,0,stream>>>(raw,target.local_vocab,target.vocab_offset,target.unpadded_vocab,short_k_local_,t_short_ids_+size_t(b0)*7*short_k_local_);
+  }
+ }
  launch_rmsnorm(c_h_,weights_.at(base+"hidden_norm.weight").data,b_x_,batch*8,2304,1e-6f,stream);
  c.gemm_bf16_nt(batch*8,mega,2304,b_x_,2304,c_mega_wh_,2304,c_mega_h_,mega);
  launch_rmsnorm(embed_,weights_.at(base+"embed_norm.weight").data,enorm_,batch,2304,1e-6f,stream);
@@ -1106,6 +1182,14 @@ void DFly2DraftEngine::draft_tree(int batch,int tree_size,const int32_t* anchors
   c.gemm_bf16_nt(M,2304,ow,c_out_in_,ow,c_out_w_,ow,b_out_,2304);
   if(tp_size_==2)launch_allreduce_bf16_2gpu(*comm,tp_rank_,b_out_,b_out_,M*2304,stream);
   tree_res<<<(M*2304+255)/256,256,0,stream>>>(c_h_,b_out_,hnorm_,M,w,s);
+  if(shortlist_enabled_) {
+   dim3 grid(batch,short_k_local_/8);
+   if(w==1)dfly_shortlist_lm_head<1><<<grid,256,0,stream>>>(hnorm_,target.lm_head_w,t_short_ids_,short_k_local_,s-1,t_short_logits_);
+   else if(w==2)dfly_shortlist_lm_head<2><<<grid,256,0,stream>>>(hnorm_,target.lm_head_w,t_short_ids_,short_k_local_,s-1,t_short_logits_);
+   else if(w==3)dfly_shortlist_lm_head<3><<<grid,256,0,stream>>>(hnorm_,target.lm_head_w,t_short_ids_,short_k_local_,s-1,t_short_logits_);
+   else dfly_shortlist_lm_head<4><<<grid,256,0,stream>>>(hnorm_,target.lm_head_w,t_short_ids_,short_k_local_,s-1,t_short_logits_);
+   dfly_shortlist_top4_lse<<<M,256,0,stream>>>(t_short_ids_,t_short_logits_,short_k_local_,w,s-1,target.vocab_offset,t_top4_v_,t_top4_i_,t_lse_max_,t_lse_sum_,t_top4_logp_,t_top4_gid_,tp_size_==2);
+  } else {
   if(w4_lm_packed_ && M<=8) {
    if(target.local_vocab!=w4_local_vocab_)throw std::invalid_argument("DFly2 W4 vocabulary mismatch");
    int bm=M==1?1:M==2?2:M<=4?4:8;dim3 grid((target.local_vocab+7)/8,(M+bm-1)/bm);
@@ -1116,6 +1200,7 @@ void DFly2DraftEngine::draft_tree(int batch,int tree_size,const int32_t* anchors
   } else c.gemm_bf16_nt_f32out(M,target.local_vocab,2304,hnorm_,2304,target.lm_head_w,2304,c_logits_,target.local_vocab);
   tree_top_split<<<dim3(M,16),256,0,stream>>>(c_logits_,target.local_vocab,target.vocab_offset,target.unpadded_vocab,t_split_ms_,t_split_v4_,t_split_i4_);
   tree_top_merge<<<M,32,0,stream>>>(t_split_ms_,t_split_v4_,t_split_i4_,t_top4_v_,t_top4_i_,t_lse_max_,t_lse_sum_,t_top4_logp_,t_top4_gid_,tp_size_==2);
+  }
   if(tp_size_==2)launch_top4_lse_reduce_2gpu(*comm,tp_rank_,t_top4_v_,t_top4_i_,t_lse_max_,t_lse_sum_,t_top4_logp_,t_top4_gid_,M,stream);
   tree_expand<<<batch,32,0,stream>>>(t_top4_logp_,t_top4_gid_,t_cand_tok_,t_cand_parent_,t_cand_depth_,t_cand_score_,t_beam_cand_[cur],t_beam_score_[cur],t_beam_anc_[cur],t_beam_cand_[1-cur],t_beam_score_[1-cur],t_beam_anc_[1-cur],t_beam_tok_,w,cs,wn,s,co,bo);
   co+=w*cs;bo+=w;cur=1-cur;

@@ -103,7 +103,11 @@ private:
     float *c_top_vals_ = nullptr, *c_merged_vals_ = nullptr, *c_split_vals_ = nullptr;
     int32_t *c_top_ids_ = nullptr, *c_merged_ids_ = nullptr, *c_split_ids_ = nullptr;
     int32_t* c_tokens_ = nullptr;
-    int max_beam_m_ = 0;
+    int max_beam_m_ = 0, c_logits_bf16_rows_ = 0, short_k_local_ = 0;
+    bool shortlist_enabled_ = true;
+    __nv_bfloat16* t_hraw_pack_ = nullptr;
+    int32_t* t_short_ids_ = nullptr;
+    float* t_short_logits_ = nullptr;
     __nv_bfloat16 *c_tree_blk_k_ = nullptr, *c_tree_blk_v_ = nullptr;
     int32_t *t_cand_tok_ = nullptr, *t_cand_parent_ = nullptr, *t_cand_depth_ = nullptr;
     float* t_cand_score_ = nullptr;

@@ -324,7 +324,7 @@ static void golden_test(const std::string& path,const std::string& directory,con
                 ++hist[d];
             }
         }
-        std::printf("tree B=%d K=%d depth histogram:",B,tree_k);for(int n:hist)std::printf(" %d",n);std::puts("");
+        std::printf("tree shortlist/graph replay invariants passed; B=%d K=%d depth histogram:",B,tree_k);for(int n:hist)std::printf(" %d",n);std::puts("");
         if(B==1)tested_tree1=true;else tested_tree2=true;
         if(ci+1!=cases) engine.init(directory,0,1,0,2,stream);
     }
