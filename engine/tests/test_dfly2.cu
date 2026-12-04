@@ -12,6 +12,37 @@
 #include "../src/safetensors.hpp"
 #include "../src/sampling_math.hpp"
 
+namespace i2m { void dfly2_test_w4_projection(const __nv_bfloat16*,const __nv_bfloat16*,float*,int,int,cudaStream_t); }
+static void w4_projection_test() {
+    constexpr int H=2304, V=31, B=9;
+    std::vector<__nv_bfloat16> w(size_t(V)*H),x(size_t(B)*H);
+    uint32_t state=12345;
+    auto random_value=[&]() { state=state*1664525u+1013904223u; return (float(int(state>>8)%20001)-10000.f)/10000.f; };
+    for(auto& v:w) v=__float2bfloat16(random_value());
+    for(int i=0;i<H;++i) w[i]=__float2bfloat16(0.f);
+    for(auto& v:x) v=__float2bfloat16(random_value());
+    __nv_bfloat16 *dw,*dx; float* out;
+    CUDA_CHECK(cudaMalloc(&dw,w.size()*sizeof(*dw))); CUDA_CHECK(cudaMalloc(&dx,x.size()*sizeof(*dx)));
+    CUDA_CHECK(cudaMalloc(&out,size_t(B)*V*sizeof(float)));
+    CUDA_CHECK(cudaMemcpy(dw,w.data(),w.size()*sizeof(*dw),cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dx,x.data(),x.size()*sizeof(*dx),cudaMemcpyHostToDevice));
+    for(int batch:{1,2,3,4,5,8,9}) {
+        i2m::dfly2_test_w4_projection(dw,dx,out,V,batch,0);
+        std::vector<float> got(size_t(batch)*V);
+        CUDA_CHECK(cudaMemcpy(got.data(),out,got.size()*sizeof(float),cudaMemcpyDeviceToHost));
+        double dot=0,aa=0,bb=0;
+        for(int b=0;b<batch;++b) for(int n=0;n<V;++n) {
+            float ref=0; for(int i=0;i<H;++i) ref+=__bfloat162float(x[size_t(b)*H+i])*__bfloat162float(w[size_t(n)*H+i]);
+            float val=got[b*V+n]; if(!std::isfinite(val) || (n==0 && val!=0)) throw std::runtime_error("W4 zero row or nonfinite output");
+            dot+=double(ref)*val; aa+=double(ref)*ref; bb+=double(val)*val;
+        }
+        double cosine=dot/std::sqrt(aa*bb);
+        std::printf("W4 synthetic batch=%d cosine=%.8f\n",batch,cosine);
+        if(!(cosine>0.995)) throw std::runtime_error("W4 synthetic cosine below tolerance");
+    }
+    CUDA_CHECK(cudaFree(dw)); CUDA_CHECK(cudaFree(dx)); CUDA_CHECK(cudaFree(out));
+}
+
 static void stochastic_test(float temperature, float top_p) {
     constexpr int B = 10000, G = 1, V = 4;
     const float values[V] = {-2.3f, -1.6f, -1.2f, -0.9f};
@@ -93,6 +124,7 @@ static void residual_statistical_test(float temperature,float top_p,int qk) {
 
 static void golden_test(const std::string&, const std::string&, const std::string&);
 int main(int argc, char** argv) {
+    w4_projection_test();
     for(float t : {0.6f,1.0f}) for(float p : {0.9f,1.0f}) for(int qk : {16,64}) residual_statistical_test(t,p,qk);
     std::string golden, dfly, model;
     for (int i=1;i<argc;++i) {
@@ -244,6 +276,27 @@ static void golden_test(const std::string& path,const std::string& directory,con
         for(size_t i=0;i<gotids.size();++i) { matches+=gotids[i]==refids[i]; err=std::max(err,double(std::abs(gotlog[i]-reflog[i]))); if(gotids[i]!=refids[i]) std::printf(" id[%zu] got=%d expected=%d got_logit=%.5f ref_logit=%.5f\n",i,gotids[i],refids[i],gotlog[i],reflog[i]); }
         std::printf("draft ids %d/%zu, top1 logit max_abs_err=%.9g\n",matches,gotids.size(),err);
         if(!aok || !bok || !cok) throw std::runtime_error("golden draft mismatch");
+        if(ci+1==cases) {
+            // Compare the same first-slot hidden state before autoregressive IDs can diverge.
+            engine.draft_block(B,1,danchors.p,dprev.p,dslots.p,dlens.p,v,temps.p,seeds.p,steps.p,dids.p,dtop.p,dprobs.p,c,stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<float> baseline(size_t(B)*v.local_vocab), quantized(baseline.size());
+            CUDA_CHECK(cudaMemcpy(baseline.data(),engine.c_logits_ptr(),baseline.size()*sizeof(float),cudaMemcpyDeviceToHost));
+            std::vector<int32_t> baseline_ids(B), w4_ids(B);
+            dids.download(baseline_ids.data(),B);
+            engine.init_w4_lm_head(head.p,v.local_vocab,stream);
+            engine.draft_block(B,1,danchors.p,dprev.p,dslots.p,dlens.p,v,temps.p,seeds.p,steps.p,dids.p,dtop.p,dprobs.p,c,stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CUDA_CHECK(cudaMemcpy(quantized.data(),engine.c_logits_ptr(),quantized.size()*sizeof(float),cudaMemcpyDeviceToHost));
+            dids.download(w4_ids.data(),B);
+            double dot=0,aa=0,bb=0;
+            for(size_t i=0;i<baseline.size();++i) { dot+=double(baseline[i])*quantized[i]; aa+=double(baseline[i])*baseline[i]; bb+=double(quantized[i])*quantized[i]; }
+            double cosine=dot/std::sqrt(aa*bb);
+            int same=0; for(int i=0;i<B;++i) same+=baseline_ids[i]==w4_ids[i];
+            std::printf("W4 logits cosine=%.9f draft IDs %d/%d\n",cosine,same,B);
+            if(!(cosine>0.995)) throw std::runtime_error("W4 logit cosine below tolerance");
+        }
+
     }
     CUDA_CHECK(cudaStreamSynchronize(stream)); c.destroy(0); CUDA_CHECK(cudaStreamDestroy(stream));
 }

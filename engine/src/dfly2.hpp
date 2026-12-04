@@ -2,6 +2,7 @@
 
 #include "cuda_utils.cuh"
 #include <cstdint>
+#include <cuda_fp16.h>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -58,6 +59,7 @@ public:
     DFly2DraftEngine& operator=(const DFly2DraftEngine&) = delete;
     void init(const std::string& directory, int device, int tp_size, int tp_rank,
               int max_batch, cudaStream_t stream);
+    void init_w4_lm_head(const __nv_bfloat16* lm_head_w, int local_vocab, cudaStream_t stream);
     void stage_a(int batch, const int32_t* anchors, const __nv_bfloat16* previous_hidden,
                  const DFly2TargetKvView& target, __nv_bfloat16* result,
                  CublasCtx& cublas, cudaStream_t stream);
@@ -89,6 +91,9 @@ private:
     __nv_bfloat16 *rel_proj_t_[4] = {}, *b_rel_all_ = nullptr;
     float *attn_split_o_ = nullptr;
     float2 *attn_split_ml_ = nullptr;
+    uint32_t* w4_lm_packed_ = nullptr;
+    __half* w4_lm_scales_ = nullptr;
+    int w4_local_vocab_ = 0;
     float* c_logits_ = nullptr;
     float *c_top_vals_ = nullptr, *c_merged_vals_ = nullptr, *c_split_vals_ = nullptr;
     int32_t *c_top_ids_ = nullptr, *c_merged_ids_ = nullptr, *c_split_ids_ = nullptr;

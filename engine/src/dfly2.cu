@@ -3,6 +3,8 @@
 #include "kernels_core.cuh"
 #include "safetensors.hpp"
 #include <stdexcept>
+#include <cstdlib>
+#include <cstring>
 
 namespace i2m {
 namespace {
@@ -430,6 +432,92 @@ __global__ void fusion_finish(const bf16* embedding, const bf16* delta, const bf
     }
 }
 }
+namespace {
+__global__ void dfly_quantize_w4_lm_head(const bf16* w, uint32_t* packed, __half* scales) {
+    int row=blockIdx.x, c=blockIdx.y, lane=threadIdx.x & 31, group=threadIdx.x >> 5;
+    int i=c*256+group*32+lane;
+    float a=fabsf(__bfloat162float(w[size_t(row)*2304+i]));
+    for(int d=16;d;d>>=1) a=fmaxf(a,__shfl_down_sync(0xffffffff,a,d));
+    float scale=__shfl_sync(0xffffffff,a,0)/7.f;
+    if(lane==0) scales[size_t(row)*72+c*8+group]=__float2half(scale);
+    // Each warp computes one group; its first four lanes pack eight values each.
+    if(lane<4) {
+        uint32_t p=0; float inv=scale>0.f?1.f/scale:0.f;
+        for(int u=0;u<8;++u) {
+            float x=__bfloat162float(w[size_t(row)*2304+c*256+group*32+lane*8+u]);
+            int q=max(-7,min(7,__float2int_rn(x*inv)))+8;
+            p|=uint32_t(q)<<(4*u);
+        }
+        packed[(size_t(row)*9+c)*32+group*4+lane]=p;
+    }
+}
+__device__ __forceinline__ float2 dfly_unpack_w4(uint32_t p) {
+    uint32_t bits=(p & 0x000f000fu)|0x64006400u;
+    __half2 h=__hadd2(*reinterpret_cast<__half2*>(&bits),__float2half2_rn(-1032.f));
+    return __half22float2(h);
+}
+template<int BM> __global__ void dfly_w4_lm_head_kernel(const bf16* x,const uint32_t* packed,
+        const __half* scales,float* logits,int local,int batch) {
+    __shared__ __align__(16) bf16 sx[BM][2304];
+    int b0=blockIdx.y*BM;
+    for(int i=threadIdx.x;i<BM*288;i+=blockDim.x) {
+        int m=i/288, j=i%288;
+        if(b0+m<batch) reinterpret_cast<int4*>(sx[m])[j]=reinterpret_cast<const int4*>(x+size_t(b0+m)*2304)[j];
+    }
+    __syncthreads();
+    int lane=threadIdx.x&31, row=blockIdx.x*8+(threadIdx.x>>5);
+    if(row>=local) return;
+    float acc[BM]={};
+    #pragma unroll
+    for(int c=0;c<9;++c) {
+        uint32_t p=packed[(size_t(row)*9+c)*32+lane];
+        float sc=__half2float(scales[size_t(row)*72+c*8+(lane>>2)]);
+        float2 a=dfly_unpack_w4(p),b=dfly_unpack_w4(p>>4),d=dfly_unpack_w4(p>>8),e=dfly_unpack_w4(p>>12);
+        #pragma unroll
+        for(int m=0;m<BM;++m) if(b0+m<batch) {
+            uint4 v=*reinterpret_cast<const uint4*>(&sx[m][c*256+lane*8]);
+            const bf16* z=reinterpret_cast<const bf16*>(&v);
+            float dot=a.x*__bfloat162float(z[0])+b.x*__bfloat162float(z[1])+d.x*__bfloat162float(z[2])+e.x*__bfloat162float(z[3])
+                     +a.y*__bfloat162float(z[4])+b.y*__bfloat162float(z[5])+d.y*__bfloat162float(z[6])+e.y*__bfloat162float(z[7]);
+            acc[m]+=dot*sc;
+        }
+    }
+    #pragma unroll
+    for(int m=0;m<BM;++m) {
+        for(int d=16;d;d>>=1) acc[m]+=__shfl_down_sync(0xffffffff,acc[m],d);
+        if(!lane && b0+m<batch) logits[size_t(b0+m)*local+row]=acc[m];
+    }
+}
+}
+// Internal test hook: exercises the production quantizer and tiled projection.
+void dfly2_test_w4_projection(const bf16* w,const bf16* x,float* out,int local,int batch,cudaStream_t stream) {
+    uint32_t* p=nullptr; __half* scales=nullptr;
+    CUDA_CHECK(cudaMalloc(&p,size_t(local)*288*sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&scales,size_t(local)*72*sizeof(__half)));
+    dfly_quantize_w4_lm_head<<<dim3(local,9),256,0,stream>>>(w,p,scales);
+    int bm=batch==1?1:batch==2?2:batch<=4?4:8;
+    dim3 grid((local+7)/8,(batch+bm-1)/bm);
+    if(bm==1) dfly_w4_lm_head_kernel<1><<<grid,256,0,stream>>>(x,p,scales,out,local,batch);
+    else if(bm==2) dfly_w4_lm_head_kernel<2><<<grid,256,0,stream>>>(x,p,scales,out,local,batch);
+    else if(bm==4) dfly_w4_lm_head_kernel<4><<<grid,256,0,stream>>>(x,p,scales,out,local,batch);
+    else dfly_w4_lm_head_kernel<8><<<grid,256,0,stream>>>(x,p,scales,out,local,batch);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaFree(p)); CUDA_CHECK(cudaFree(scales));
+}
+void DFly2DraftEngine::init_w4_lm_head(const bf16* w,int local,cudaStream_t stream) {
+    if(device_<0 || !w || local<=0 || local>201024) throw std::invalid_argument("invalid DFly2 W4 lm head");
+    CUDA_CHECK(cudaSetDevice(device_));
+    if(w4_lm_packed_) CUDA_CHECK(cudaFree(w4_lm_packed_));
+    if(w4_lm_scales_) CUDA_CHECK(cudaFree(w4_lm_scales_));
+    w4_lm_packed_=nullptr; w4_lm_scales_=nullptr; w4_local_vocab_=0;
+    const char* disable=std::getenv("I2M_DFLY2_BF16_LMHEAD");
+    if(disable && std::strcmp(disable,"1")==0) return;
+    CUDA_CHECK(cudaMalloc(&w4_lm_packed_,size_t(local)*288*sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&w4_lm_scales_,size_t(local)*72*sizeof(__half)));
+    w4_local_vocab_=local;
+    dfly_quantize_w4_lm_head<<<dim3(local,9),256,0,stream>>>(w,w4_lm_packed_,w4_lm_scales_);
+    CUDA_CHECK(cudaGetLastError());
+}
 DFly2DraftEngine::~DFly2DraftEngine() { clear(); }
 void DFly2DraftEngine::clear() {
     if (device_ >= 0) {
@@ -444,6 +532,8 @@ void DFly2DraftEngine::clear() {
         if (attn_split_o_) CUDA_CHECK(cudaFree(attn_split_o_));
         if (attn_split_ml_) CUDA_CHECK(cudaFree(attn_split_ml_));
         if (c_logits_) CUDA_CHECK(cudaFree(c_logits_));
+        if (w4_lm_packed_) CUDA_CHECK(cudaFree(w4_lm_packed_));
+        if (w4_lm_scales_) CUDA_CHECK(cudaFree(w4_lm_scales_));
         for(auto p : {c_top_vals_, c_merged_vals_, c_split_vals_}) if(p) CUDA_CHECK(cudaFree(p));
         for(auto p : {c_top_ids_, c_merged_ids_, c_split_ids_}) if(p) CUDA_CHECK(cudaFree(p));
         if (c_tokens_) CUDA_CHECK(cudaFree(c_tokens_));
@@ -457,6 +547,7 @@ void DFly2DraftEngine::clear() {
     c_top_vals_ = c_merged_vals_ = c_split_vals_ = nullptr; c_top_ids_ = c_merged_ids_ = c_split_ids_ = nullptr;
     for (auto& p : rel_proj_t_) p = nullptr;
     b_rel_all_ = nullptr; attn_split_o_ = nullptr; attn_split_ml_ = nullptr;
+    w4_lm_packed_=nullptr; w4_lm_scales_=nullptr; w4_local_vocab_=0;
     max_batch_ = 0;
     device_ = -1;
     weights_.clear();
@@ -668,7 +759,7 @@ __global__ void dfly_c_tap(const bf16* src,float* dst,int batch,int gamma,int sl
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i<batch*2304) dst[((i/2304)*gamma+slot-1)*2304+i%2304]=__bfloat162float(src[i]);
 }
-// The capped value, rather than the raw logit, determines ties in v1.
+__device__ bool dfly_better(float x,int id,float best,int bi);
 __global__ void dfly_greedy_split(const float* logits, int local, int offset, int vocab,
                                   const float* temps, float* vals, int32_t* ids) {
     int b=blockIdx.x, split=blockIdx.y, t=threadIdx.x;
@@ -676,10 +767,14 @@ __global__ void dfly_greedy_split(const float* logits, int local, int offset, in
     __shared__ float sv[256]; __shared__ int si[256];
     float best=-INFINITY; int bi=-1;
     int begin=local*split/16, end=local*(split+1)/16;
-    for(int v=begin+t;v<end;v+=256) {
-        int gid=offset+v; if(gid>=vocab) continue;
-        float x=30.f*tanhf(logits[size_t(b)*local+v]/30.f);
-        if(bi<0 || x>best || (x==best && gid<bi)) { best=x; bi=gid; }
+    size_t base=size_t(b)*local, first=(base+begin)&~size_t(3), last=base+end;
+    for(size_t p=first+size_t(t)*4;p<last;p+=1024) {
+        float v[4];
+        if(p+4<=base+local) { float4 q=*reinterpret_cast<const float4*>(logits+p); v[0]=q.x;v[1]=q.y;v[2]=q.z;v[3]=q.w; }
+        else for(int u=0;u<4;++u) v[u]=p+u<base+local?logits[p+u]:-INFINITY;
+        for(int u=0;u<4;++u) { size_t pos=p+u; if(pos<base+begin || pos>=last) continue;
+            int gid=offset+int(pos-base); if(gid<vocab && dfly_better(v[u],gid,best,bi)) {best=v[u];bi=gid;}
+        }
     }
     sv[t]=best; si[t]=bi; __syncthreads();
     for(int d=128;d;d>>=1) {
@@ -698,7 +793,7 @@ __global__ void dfly_greedy_merge(const float* vals, const int32_t* ids, const f
         int oi=__shfl_down_sync(0xffffffff,id,d);
         if(oi>=0 && (id<0 || other>v || (other==v && oi<id))) { v=other; id=oi; }
     }
-    if(!t) { out[b*64]=v; out_ids[b*64]=id; }
+    if(!t) { out[b*64]=30.f*tanhf(v/30.f); out_ids[b*64]=id; }
     if(t>0) { out[b*64+t]=-INFINITY; out_ids[b*64+t]=-1; }
     out[b*64+t+32]=-INFINITY; out_ids[b*64+t+32]=-1;
 }
@@ -824,7 +919,15 @@ void DFly2DraftEngine::draft_block(int batch,int gamma,const int32_t* anchors,co
         if(tp_size_==2) launch_allreduce_bf16_2gpu(*comm,tp_rank_,b_out_,b_out_,batch*2304,stream);
         dfly_c_add_slot_res<<<(batch*2304+255)/256,256,0,stream>>>(c_h_,b_out_,hnorm_,batch,s);
         if(taps && taps->stage_c_h_corr) dfly_c_tap<<<(batch*2304+255)/256,256,0,stream>>>(hnorm_,taps->stage_c_h_corr,batch,gamma,s);
-        c.gemm_bf16_nt_f32out(batch,target.local_vocab,2304,hnorm_,2304,target.lm_head_w,2304,c_logits_,target.local_vocab);
+        if(w4_lm_packed_) {
+            if(target.local_vocab!=w4_local_vocab_) throw std::invalid_argument("DFly2 W4 vocabulary mismatch");
+            int bm=batch==1?1:batch==2?2:batch<=4?4:8;
+            dim3 grid((target.local_vocab+7)/8,(batch+bm-1)/bm);
+            if(bm==1) dfly_w4_lm_head_kernel<1><<<grid,256,0,stream>>>(hnorm_,w4_lm_packed_,w4_lm_scales_,c_logits_,target.local_vocab,batch);
+            else if(bm==2) dfly_w4_lm_head_kernel<2><<<grid,256,0,stream>>>(hnorm_,w4_lm_packed_,w4_lm_scales_,c_logits_,target.local_vocab,batch);
+            else if(bm==4) dfly_w4_lm_head_kernel<4><<<grid,256,0,stream>>>(hnorm_,w4_lm_packed_,w4_lm_scales_,c_logits_,target.local_vocab,batch);
+            else dfly_w4_lm_head_kernel<8><<<grid,256,0,stream>>>(hnorm_,w4_lm_packed_,w4_lm_scales_,c_logits_,target.local_vocab,batch);
+        } else c.gemm_bf16_nt_f32out(batch,target.local_vocab,2304,hnorm_,2304,target.lm_head_w,2304,c_logits_,target.local_vocab);
         dfly_greedy_split<<<dim3(batch,16),256,0,stream>>>(c_logits_,target.local_vocab,target.vocab_offset,target.unpadded_vocab,temps,c_split_vals_,c_split_ids_);
         dfly_greedy_merge<<<batch,32,0,stream>>>(c_split_vals_,c_split_ids_,temps,c_top_vals_,c_top_ids_);
         dfly_top64_stochastic_split<<<dim3(batch,16),256,0,stream>>>(c_logits_,target.local_vocab,target.vocab_offset,target.unpadded_vocab,temps,c_split_vals_,c_split_ids_);

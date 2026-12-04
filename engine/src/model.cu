@@ -886,7 +886,10 @@ void Inkling2Worker::init(const std::string& model_dir, int dev, int tp_sz, int 
         std::vector<float> ones(max_batch, 1.f);
         CUDA_CHECK(cudaMemcpyAsync(d_dfly2_top_ps, ones.data(), size_t(max_batch) * sizeof(float), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
-        if (spec_mode == SpecMode::DFly2) dfly2_.init(draft_model_dir, device, tp_size, tp_rank, max_batch, stream);
+        if (spec_mode == SpecMode::DFly2) {
+            dfly2_.init(draft_model_dir, device, tp_size, tp_rank, max_batch, stream);
+            dfly2_.init_w4_lm_head(lm_head_w, weights.local_vocab, stream);
+        }
         else if (!dflash2_.init(draft_model_dir, device, tp_size, tp_rank, max_batch, max_batch, stream)) throw std::runtime_error("DFlash2 init failed");
     }
 
