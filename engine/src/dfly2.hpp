@@ -28,6 +28,8 @@ public:
     void clear();
     const DFly2Tensor& at(const std::string& name) const { return tensors_.at(name); }
 private:
+    friend class DFly2DraftEngine;
+    void erase(const std::string& name);
     int device_ = -1;
     std::unordered_map<std::string, DFly2Tensor> tensors_;
 };
@@ -76,13 +78,20 @@ private:
     int device_ = -1, max_batch_ = 0, tp_size_ = 1, tp_rank_ = 0;
     __nv_bfloat16 *embed_ = nullptr, *enorm_ = nullptr, *hnorm_ = nullptr;
     __nv_bfloat16 *concat_ = nullptr, *projected_ = nullptr;
-    __nv_bfloat16 *b_x_ = nullptr, *b_q_ = nullptr, *b_r_ = nullptr, *b_gate_ = nullptr;
+    __nv_bfloat16 *b_x_ = nullptr, *b_q_ = nullptr, *b_r_ = nullptr;
     __nv_bfloat16 *b_sink_ = nullptr, *b_k_ = nullptr, *b_v_ = nullptr, *b_ao_ = nullptr;
-    __nv_bfloat16 *b_up_ = nullptr, *b_mgate_ = nullptr, *b_out_ = nullptr;
+    __nv_bfloat16 *b_mgate_ = nullptr, *b_out_ = nullptr;
+    __nv_bfloat16 *b_qrgkv_w_[3] = {}, *b_gate_up_w_[3] = {};
+    __nv_bfloat16 *b_qrgkv_ = nullptr, *b_gu_ = nullptr;
+    __nv_bfloat16 *c_mega_wh_ = nullptr, *c_mega_we_ = nullptr, *c_out_w_ = nullptr;
+    __nv_bfloat16 *c_mega_h_ = nullptr, *c_mega_e_ = nullptr, *c_out_in_ = nullptr;
     __nv_bfloat16 *c_h_ = nullptr, *c_blk_k_ = nullptr, *c_blk_v_ = nullptr;
+    __nv_bfloat16 *rel_proj_t_[4] = {}, *b_rel_all_ = nullptr;
+    float *attn_split_o_ = nullptr;
+    float2 *attn_split_ml_ = nullptr;
     float* c_logits_ = nullptr;
-    float *c_top_vals_ = nullptr, *c_merged_vals_ = nullptr;
-    int32_t *c_top_ids_ = nullptr, *c_merged_ids_ = nullptr;
+    float *c_top_vals_ = nullptr, *c_merged_vals_ = nullptr, *c_split_vals_ = nullptr;
+    int32_t *c_top_ids_ = nullptr, *c_merged_ids_ = nullptr, *c_split_ids_ = nullptr;
     int32_t* c_tokens_ = nullptr;
 };
 
