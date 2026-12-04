@@ -1498,7 +1498,7 @@ __global__ void dp_copy_heads(const bf16* src, bf16* dst, int start, int count,
 __global__ void prep_target_meta_kernel(int32_t* m, int32_t* kv, int stride, int ca, int ba, int A, int K, const int32_t* active, const int32_t* tokens, const int32_t* depth, const int32_t* pos) {
     int t=threadIdx.x;
     for (int j=t;j<A*K;j+=blockDim.x) { int sid=active[j/K]; m[j]=tokens[j]; m[stride+j]=sid; m[2*stride+j]=pos[sid]+depth[j]; kv[j]=pos[sid]+j%K; m[3*stride+ca+2*ba+j]=j; }
-    if (t<A) { int sid=active[t]; m[3*stride+t]=t*K; m[3*stride+ca+t]=sid; m[3*stride+ca+ba+t]=pos[sid]; }
+    for (int b=t;b<A;b+=blockDim.x) { int sid=active[b]; m[3*stride+b]=b*K; m[3*stride+ca+b]=sid; m[3*stride+ca+ba+b]=pos[sid]; }
     if (t==0) m[3*stride+A]=A*K;
 }
 __global__ void dfly2_gather_previous(int A, const int32_t* slots, const bf16* previous, bf16* packed) {

@@ -383,6 +383,18 @@ int run_server(const ServerConfig& config) {
     std::signal(SIGINT, stop_signal); std::signal(SIGTERM, stop_signal); std::signal(SIGPIPE, SIG_IGN);
     try {
         const SpecMode spec_mode = config.speculative == "dfly2" ? SpecMode::DFly2 : SpecMode::None;
+        int dfly2_fixed_k = 0;
+        float dfly2_serving_tau = config.tree_tau;
+        if (spec_mode == SpecMode::DFly2) {
+            if (const char* fixed = std::getenv("I2M_DFLY2_SERVE_FIXED_K"); fixed && *fixed) {
+                dfly2_fixed_k = parse_int(fixed);
+                if (dfly2_fixed_k < 0 || dfly2_fixed_k > 8) throw std::runtime_error("invalid I2M_DFLY2_SERVE_FIXED_K");
+            }
+            if (const char* override_tau = std::getenv("I2M_DFLY2_SERVE_TAU"); override_tau && *override_tau) {
+                dfly2_serving_tau = parse_float(override_tau);
+                if (dfly2_serving_tau <= 0.f) throw std::runtime_error("invalid I2M_DFLY2_SERVE_TAU");
+            }
+        }
         const std::string draft_dir = spec_mode == SpecMode::DFly2 && config.draft_model_dir.empty() ? resolve_dfly2_model_dir(config.model) : config.draft_model_dir;
         const int max_tok = std::max(config.prefill_chunk, config.max_batch * Inkling2Worker::kMaxTreeSize);
         DualGpuComm comm;
@@ -751,9 +763,7 @@ int run_server(const ServerConfig& config) {
                 if (spec_mode == SpecMode::DFly2) {
                     int active_dec = 0;
                     for (auto& r : dec) if (r->slot >= 0 && r->in_decode) ++active_dec;
-                    const char* fixed = std::getenv("I2M_DFLY2_SERVE_FIXED_K");
-                    int fixed_k = fixed ? std::atoi(fixed) : 0;
-                    int dfly_k = fixed_k > 0 ? fixed_k
+                    int dfly_k = dfly2_fixed_k > 0 ? dfly2_fixed_k
                                : config.tree_size > 0 ? config.tree_size
                                : (config.devices.size() > 1 ? (active_dec <= 2 ? 7 : 6)
                                                             : (active_dec <= 6 ? 8 : active_dec <= 16 ? 7 : 6));
@@ -765,12 +775,7 @@ int run_server(const ServerConfig& config) {
                 for (auto& r:dec) if (r->slot>=0 && r->in_decode) { slots.push_back({r->slot,r->cur_token,r->cur_pos,r->sampling}); live.push_back(r); }
                 if (slots.empty()) break;
                 std::vector<std::vector<int32_t>> out; int64_t sum=0;
-                float serving_tau=config.tree_tau;
-                if(spec_mode==SpecMode::DFly2) {
-                    const char* override_tau=std::getenv("I2M_DFLY2_SERVE_TAU");
-                    serving_tau=override_tau ? parse_float(override_tau) : config.tree_tau;
-                    if(serving_tau<=0.f) throw std::runtime_error("invalid I2M_DFLY2_SERVE_TAU");
-                }
+                float serving_tau = spec_mode == SpecMode::DFly2 ? dfly2_serving_tau : config.tree_tau;
                 float dec_ms = 0.0f;
                 double tdc0 = prof_on ? Prof::now_ms() : 0;
                 pool.run_all([&](int rank, Inkling2Worker& w) {
