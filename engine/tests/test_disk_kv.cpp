@@ -92,4 +92,17 @@ static void bounded(const char* dir) {
  for(int s:blocks) store.free_block_slot(s);
  for(int s:tails) store.free_tail_slot(s);
 }
-int main() { const char* base=std::getenv("TMPDIR"); std::string tmpl=std::string(base&&*base?base:"/tmp")+"/i2m-disk-test-XXXXXX"; std::vector<char> tmp(tmpl.begin(),tmpl.end()); tmp.push_back('\0'); assert(mkdtemp(tmp.data())); run(tmp.data()); bounded(tmp.data()); striped(tmp.data(),false); striped(tmp.data(),true); force_buffered=true; run(tmp.data(),false,true); striped(tmp.data(),false); force_buffered=false; assert(rmdir(tmp.data())==0); if(access("/mnt/optane/tmp",W_OK)==0) { char path[]="/mnt/optane/tmp/i2m-disk-test-XXXXXX"; assert(mkdtemp(path)); run(path,true); striped(path,false); striped(path,true); assert(rmdir(path)==0); std::cout<<"optane I/O passed\n"; } }
+static bool probe_direct(const char* dir) {
+ if(access(dir,W_OK|X_OK)!=0) { int e=errno; assert(e==ENOENT||e==EACCES||e==EROFS||e==ENOTDIR); return false; }
+ std::string t=std::string(dir)+"/i2m-direct-probe-XXXXXX";
+ std::vector<char> path(t.begin(),t.end()); path.push_back('\0');
+ assert(mkdtemp(path.data()));
+ std::string file=std::string(path.data())+"/probe";
+ int fd=::open(file.c_str(),O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC|O_DIRECT,0600);
+ int err=fd<0?errno:0;
+ if(fd>=0) { assert(::unlink(file.c_str())==0); assert(::close(fd)==0); }
+ assert(rmdir(path.data())==0);
+ assert(fd>=0||err==EINVAL);
+ return fd>=0;
+}
+int main() { const char* base=std::getenv("TMPDIR"); std::string tmpl=std::string(base&&*base?base:"/tmp")+"/i2m-disk-test-XXXXXX"; std::vector<char> tmp(tmpl.begin(),tmpl.end()); tmp.push_back('\0'); assert(mkdtemp(tmp.data())); run(tmp.data()); bounded(tmp.data()); striped(tmp.data(),false); striped(tmp.data(),true); force_buffered=true; run(tmp.data(),false,true); striped(tmp.data(),false); force_buffered=false; assert(rmdir(tmp.data())==0); const char* optane=probe_direct("/mnt/optane/kv")?"/mnt/optane/kv":(probe_direct("/mnt/optane/tmp")?"/mnt/optane/tmp":nullptr); if(optane) { std::string t=std::string(optane)+"/i2m-disk-test-XXXXXX"; std::vector<char> path(t.begin(),t.end()); path.push_back('\0'); assert(mkdtemp(path.data())); run(path.data(),true); striped(path.data(),false); striped(path.data(),true); assert(rmdir(path.data())==0); std::cout<<"optane I/O passed ("<<optane<<")\n"; } }
