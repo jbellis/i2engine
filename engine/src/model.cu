@@ -1633,7 +1633,7 @@ GenMetrics run_coordinated_generation(
                 for (int p = 0; p < src->cfg.num_passes; ++p)
                     for (int i = src->cfg.core_start; i < src->cfg.core_end; ++i) copy_visit(i);
                 for (int i = src->cfg.core_end; i < src->cfg.num_hidden_layers; ++i) copy_visit(i);
-                if (src->spec_mode == SpecMode::DFly2) for (int d = 0; d < 2; ++d) {
+                if (workers[0]->spec_mode == SpecMode::DFly2) for (int d = 0; d < 2; ++d) {
                     auto* dst = workers[d];
                     CUDA_CHECK(cudaMemcpyAsync(dst->buf_prev_hidden_normed + size_t(b) * src->cfg.hidden_size, src->buf_inputs_bf16 + size_t(L - 1) * src->cfg.hidden_size, size_t(src->cfg.hidden_size) * sizeof(bf16), cudaMemcpyDefault, src->stream));
                 }

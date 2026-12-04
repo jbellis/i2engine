@@ -28,7 +28,10 @@ float parse_float(const std::string& s) {
 
 std::string resolve_dfly2_model_dir(const std::string& model_dir) {
     namespace fs = std::filesystem;
-    auto valid = [](const fs::path& p) { std::error_code ec; return fs::is_regular_file(p / "config.json", ec); };
+    auto valid = [](const fs::path& p) {
+        std::error_code ec;
+        return fs::is_regular_file(p / "config.json", ec) && !ec && fs::is_regular_file(p / "model.safetensors", ec) && !ec;
+    };
     if (const char* env = std::getenv("DFLY2_MODEL_DIR"); env && *env && valid(env)) return env;
     fs::path local = fs::path(model_dir) / "dfly2";
     if (valid(local)) return local.string();
@@ -46,7 +49,7 @@ std::string resolve_dfly2_model_dir(const std::string& model_dir) {
         }
         if (found) return latest.string();
     }
-    throw std::runtime_error("DFly2 model not found; provide --draft-model-dir or set DFLY2_MODEL_DIR to a directory containing config.json");
+    throw std::runtime_error("DFly2 model not found; provide --draft-model-dir or set DFLY2_MODEL_DIR to a directory containing config.json and model.safetensors");
 }
 
 ServerConfig parse_server_args(int argc, char** argv) {

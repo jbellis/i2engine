@@ -168,9 +168,10 @@ int main(int argc, char** argv) {
     i2m::DualGpuComm comm, comm23;
     comm.ar_blocks = comm23.ar_blocks = ar_blocks;
     i2m::Inkling2Worker w0, w1, w2, w3, dp0, dp1;
-    for (auto* w : {&w0, &w1, &w2, &w3, &dp0, &dp1}) {
+    for (auto* w : {&w0, &w1, &w2, &w3}) {
         w->spec_mode=spec_mode; w->draft_model_dir=draft_model_dir; w->dfly2_gamma=dfly2_gamma;
     }
+    dp0.spec_mode = dp1.spec_mode = i2m::SpecMode::None;
     w0.short_splits = w1.short_splits = w2.short_splits = w3.short_splits = short_splits;
     w0.tail_max_a = w1.tail_max_a = w2.tail_max_a = w3.tail_max_a = tail_max_a;
     w0.sconv_vec4 = w1.sconv_vec4 = w2.sconv_vec4 = w3.sconv_vec4 = sconv_vec4;

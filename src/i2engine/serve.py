@@ -21,6 +21,10 @@ from aiohttp import web
 from .inkling_format import InklingFormatter, InklingStreamParser, MODEL_DIR
 
 
+def _is_complete_draft_dir(path):
+    return path.is_dir() and (path / 'config.json').is_file() and (path / 'model.safetensors').is_file()
+
+
 def resolve_draft_model_dir(draft_model_dir, model_dir):
     """Find a local DFly2 model directory without downloading model metadata."""
     if draft_model_dir:
@@ -33,13 +37,13 @@ def resolve_draft_model_dir(draft_model_dir, model_dir):
     hf_home = Path(os.environ['HF_HOME']) if os.environ.get('HF_HOME') else Path.home() / '.cache' / 'huggingface'
     snapshots = hf_home / 'hub' / 'models--shisuiki--Inkling-2-Mini-DFly2' / 'snapshots'
     try:
-        snapshots_found = [path for path in snapshots.iterdir() if path.is_dir() and (path / 'config.json').is_file()]
+        snapshots_found = [path for path in snapshots.iterdir() if _is_complete_draft_dir(path)]
         snapshots_found.sort(key=lambda path: (path.stat().st_mtime_ns, path.name))
         candidates.extend(reversed(snapshots_found))
     except OSError:
         pass
     for path in candidates:
-        if path.is_dir() and (path / 'config.json').is_file():
+        if _is_complete_draft_dir(path):
             return str(path)
     return None
 
@@ -147,7 +151,9 @@ class EngineSubprocessManager:
         if draft_model_dir is not None:
             self.args += ['--draft-model-dir', str(draft_model_dir)]
         if gamma is not None:
-            self.args += ['--gamma', str(max(1, min(7, gamma)))]
+            if not (1 <= gamma <= 7):
+                raise ValueError(f'gamma must be between 1 and 7, got {gamma}')
+            self.args += ['--gamma', str(gamma)]
         if disk_kv_dir and (disk_kv_gb > 0 or disk_tail_slots > 0):
             self.args += ['--disk-kv-dir', str(disk_kv_dir), '--disk-kv-gb', str(disk_kv_gb), '--disk-tail-slots', str(disk_tail_slots)]
         if gpu_reserve_gb is not None:
@@ -972,12 +978,14 @@ def main():
     for name, typ, default in [('tp', int, 2), ('devices', str, '1,3'), ('max-batch', int, 24), ('max-context', int, 131072), ('prefill-chunk', int, 2048), ('gpu-mem-util', float, .88), ('cpu-kv-gb', float, 32), ('cpu-tail-slots', int, 128), ('tree-size', int, None)]:
         p.add_argument('--' + name, type=typ, default=default)
     a = p.parse_args()
+    if a.gamma is not None and not (1 <= a.gamma <= 7):
+        p.error('--gamma must be between 1 and 7')
     if a.speculative == 'dfly2' and not a.engine_socket:
         a.draft_model_dir = resolve_draft_model_dir(a.draft_model_dir, a.model_dir)
         if not a.draft_model_dir:
             p.error('DFly2 draft model not found; pass --draft-model-dir /path/to/Inkling-2-Mini-DFly2, set DFLY2_MODEL_DIR, or use --speculative none')
-        if not (Path(a.draft_model_dir).is_dir() and (Path(a.draft_model_dir) / 'config.json').is_file()):
-            p.error(f'DFly2 draft model directory must contain config.json: {a.draft_model_dir}')
+        if not _is_complete_draft_dir(Path(a.draft_model_dir)):
+            p.error(f'DFly2 draft model directory must contain config.json and model.safetensors: {a.draft_model_dir}')
     if a.host_ram_gb is not None and (not math.isfinite(a.host_ram_gb) or a.host_ram_gb < 0):
         p.error('--host-ram-gb must be finite and non-negative')
     if not a.disk_kv_dir and (a.disk_kv_gb is not None or a.disk_tail_slots is not None):

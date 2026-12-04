@@ -533,17 +533,23 @@ def test_speculative_flags_forwarded_to_every_replica(monkeypatch, tmp_path):
     draft = tmp_path / 'draft'
     draft.mkdir()
     (draft / 'config.json').write_text('{}')
+    (draft / 'model.safetensors').write_bytes(b'')
     monkeypatch.setenv('DFLY2_MODEL_DIR', str(draft))
     monkeypatch.setattr(sys, 'argv', ['serve', '--replicas', '0|1', '--speculative', 'dfly2',
-                                      '--draft-model-dir', str(draft), '--gamma', '9'])
+                                      '--draft-model-dir', str(draft), '--gamma', '6'])
     serve.main()
     managers = captured[-1]['manager'].managers
     for manager in managers:
         args = manager.args
         assert args[args.index('--speculative') + 1] == 'dfly2'
         assert args[args.index('--draft-model-dir') + 1] == str(draft)
-        assert args[args.index('--gamma') + 1] == '7'
+        assert args[args.index('--gamma') + 1] == '6'
         manager.tempdir.cleanup()
+    for bad_gamma in ('0', '8'):
+        monkeypatch.setattr(sys, 'argv', ['serve', '--tp', '1', '--speculative', 'dfly2',
+                                          '--draft-model-dir', str(draft), '--gamma', bad_gamma])
+        with pytest.raises(SystemExit):
+            serve.main()
     monkeypatch.setattr(sys, 'argv', ['serve', '--tp', '1', '--speculative', 'none'])
     serve.main()
     manager = captured[-1]['manager']
@@ -556,19 +562,22 @@ def test_speculative_flags_forwarded_to_every_replica(monkeypatch, tmp_path):
 def test_resolve_draft_model_dir_priority(monkeypatch, tmp_path):
     from i2engine.serve import resolve_draft_model_dir
     import shutil
-    def model(path):
+    def model(path, complete=True):
         path.mkdir(parents=True)
         (path / 'config.json').write_text('{}')
+        if complete:
+            (path / 'model.safetensors').write_bytes(b'')
         return path
     explicit = model(tmp_path / 'explicit')
     env = model(tmp_path / 'env')
     local = model(tmp_path / 'target' / 'dfly2')
     hf = tmp_path / 'hf'
     root = hf / 'hub' / 'models--shisuiki--Inkling-2-Mini-DFly2' / 'snapshots'
-    old, latest = model(root / 'old'), model(root / 'latest')
+    old, latest, incomplete = model(root / 'old'), model(root / 'latest'), model(root / 'incomplete', complete=False)
     import os
     os.utime(old, (10, 10))
     os.utime(latest, (20, 20))
+    os.utime(incomplete, (30, 30))
     monkeypatch.setenv('HF_HOME', str(hf))
     monkeypatch.setenv('DFLY2_MODEL_DIR', str(env))
     assert resolve_draft_model_dir(str(explicit), tmp_path / 'target') == str(explicit)
@@ -597,6 +606,7 @@ def test_speculative_cli_defaults_and_missing_draft(monkeypatch, tmp_path):
     draft = tmp_path / 'draft'
     draft.mkdir()
     (draft / 'config.json').write_text('{}')
+    (draft / 'model.safetensors').write_bytes(b'')
     monkeypatch.setenv('DFLY2_MODEL_DIR', str(draft))
     monkeypatch.setattr(sys, 'argv', ['serve', '--tp', '1'])
     serve.main()
