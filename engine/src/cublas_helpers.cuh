@@ -161,15 +161,17 @@ struct CublasCtx {
                     cublasLtMatmulPreference_t pref=nullptr;
                     CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&pref));
                     CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(pref,CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,&workspace_size,sizeof(workspace_size)));
+                    cudaStreamCaptureStatus cap=cudaStreamCaptureStatusNone;
+                    CUDA_CHECK(cudaStreamIsCapturing(stream,&cap));
+                    bool hot=M==16||M==32||M==48||M==64||M==80||M==96||M==128;
+                    bool want_tune=enable_autotune && allow_tune && hot && cap==cudaStreamCaptureStatusNone;
+                    int req_algos=want_tune?64:1;
                     cublasLtMatmulHeuristicResult_t results[64]{}; int count=0;
-                    ok=cublasLtMatmulAlgoGetHeuristic(lt_handle,p.op_desc,p.a_desc,p.b_desc,p.c_desc,p.c_desc,pref,64,results,&count)==CUBLAS_STATUS_SUCCESS && count>0 && results[0].state==CUBLAS_STATUS_SUCCESS;
+                    ok=cublasLtMatmulAlgoGetHeuristic(lt_handle,p.op_desc,p.a_desc,p.b_desc,p.c_desc,p.c_desc,pref,req_algos,results,&count)==CUBLAS_STATUS_SUCCESS && count>0 && results[0].state==CUBLAS_STATUS_SUCCESS;
                     cublasLtMatmulPreferenceDestroy(pref);
                     if(ok) {
                         p.algo=results[0].algo;p.valid=true;
-                        cudaStreamCaptureStatus cap=cudaStreamCaptureStatusNone;
-                        CUDA_CHECK(cudaStreamIsCapturing(stream,&cap));
-                        bool hot=M==16||M==32||M==48||M==64||M==80||M==96||M==128;
-                        if(enable_autotune && allow_tune && hot && cap==cudaStreamCaptureStatusNone) {
+                        if(want_tune) {
                             std::vector<cublasLtMatmulAlgo_t> candidates;
                             for(int i=0;i<count;++i) if(results[i].state==CUBLAS_STATUS_SUCCESS && results[i].workspaceSize<=workspace_size) candidates.push_back(results[i].algo);
                             for(int i=0;i<std::min(count,12);++i) {

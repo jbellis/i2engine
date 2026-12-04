@@ -477,7 +477,7 @@ template<bool StageB> __global__ void dfly_ctx_attn_shared(const bf16* q,const b
                 for(int d=16;d;d>>=1) dot+=__shfl_xor_sync(0xffffffff,dot,d);
                 dot*=0.08838834764831845f;
                 if(dist>=0 && dist<1024) dot+=__bfloat162float(rel[size_t(item[g])*1024+dist]);
-                float nm=fmaxf(mx[g],dot),a=expf(mx[g]-nm),w=expf(dot-nm);
+                float nm=fmaxf(mx[g],dot),a=__expf(mx[g]-nm),w=__expf(dot-nm);
                 z[g]=z[g]*a+w; mx[g]=nm;
                 #pragma unroll
                 for(int u=0;u<4;++u) acc[g][u]=acc[g][u]*a+w*vv[u];
@@ -520,7 +520,7 @@ template<bool Shared> __global__ void dfly_tree_ctx(const bf16* q,const bf16* re
    for(int g=0;g<3;++g) { float dot=0; for(int u=0;u<4;++u) dot+=qv[g][u]*kv[u];
     for(int d=16;d;d>>=1) dot+=__shfl_xor_sync(0xffffffff,dot,d);
     dot*=0.08838834764831845f; if(dist>=0) dot+=__bfloat162float(rel[size_t(item[g])*1024+dist]);
-    float nm=fmaxf(mx[g],dot),a=expf(mx[g]-nm),v=expf(dot-nm);z[g]=z[g]*a+v;mx[g]=nm;
+    float nm=fmaxf(mx[g],dot),a=__expf(mx[g]-nm),v=__expf(dot-nm);z[g]=z[g]*a+v;mx[g]=nm;
     for(int u=0;u<4;++u) acc[g][u]=acc[g][u]*a+v*vv[u]; }
   }
   if constexpr (Shared) __syncthreads();
@@ -807,7 +807,7 @@ void DFly2DraftEngine::init(const std::string& directory, int device, int tp_siz
     int cc_major=0,cc_minor=0;CUDA_CHECK(cudaDeviceGetAttribute(&cc_major,cudaDevAttrComputeCapabilityMajor,device));CUDA_CHECK(cudaDeviceGetAttribute(&cc_minor,cudaDevAttrComputeCapabilityMinor,device));
     const char* fp8_env=std::getenv("I2M_DFLY2_FP8_WEIGHTS");use_fp8_weights_=cc_major*10+cc_minor>=89 && (!fp8_env || std::strcmp(fp8_env,"0")!=0);
     const char* tune_env=std::getenv("I2M_DFLY2_FP8_AUTOTUNE");fp8_autotune_=tune_env && std::strcmp(tune_env,"1")==0;
-    max_beam_m_ = max_batch<=8 ? max_batch*4 : max_batch*2;
+    max_beam_m_ = max_batch<=4 ? max_batch*4 : max_batch<=8 ? max_batch*3 : max_batch*2;
     const char* shortlist_env = std::getenv("I2M_DFLY2_SHORTLIST_K");
     long shortlist_global=1024;
     if(shortlist_env) {
@@ -1299,7 +1299,7 @@ __global__ void tree_expand(const float* lp,const int32_t* ids,int32_t* tok,int3
 __global__ void tree_res(const bf16* h,const bf16* delta,bf16* out,int M,int width,int slot) {int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<M*2304){int m=i/2304,b=m/width;out[i]=__float2bfloat16(__bfloat162float(h[(size_t(b)*8+slot)*2304+i%2304])+__bfloat162float(delta[i]));}}
 }
 void DFly2DraftEngine::draft_tree(int batch,int tree_size,const int32_t* anchors,const bf16* prev,
- const int32_t* slots,const int32_t* lengths,const DFly2TargetKvView& target,int32_t* tokens,int32_t* parent,int32_t* depth,CublasCtx& c,cudaStream_t stream,DualGpuComm* comm,float tau_rank) {
+ const int32_t* slots,const int32_t* lengths,const DFly2TargetKvView& target,int32_t* tokens,int32_t* parent,int32_t* depth,CublasCtx& c,cudaStream_t stream,DualGpuComm* comm,float tau_rank,bool allow_draft_graph) {
  static const float env_tau=[] { const char* v=std::getenv("I2M_DFLY2_TREE_TAU"); return v ? std::strtof(v,nullptr) : 0.f; }();
  const float eff_tau=env_tau>0.f ? env_tau : tau_rank;
  if(!(eff_tau>0.f) || !std::isfinite(eff_tau)) throw std::invalid_argument("invalid DFly2 tree temperature");
@@ -1309,7 +1309,7 @@ void DFly2DraftEngine::draft_tree(int batch,int tree_size,const int32_t* anchors
  const char* graph_env = std::getenv("I2M_DFLY2_DRAFT_GRAPH");
  cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
  CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
- if ((!graph_env || std::strcmp(graph_env,"0") != 0) && tp_size_ == 1 && capture == cudaStreamCaptureStatusNone) {
+ if (allow_draft_graph && (!graph_env || std::strcmp(graph_env,"0") != 0) && tp_size_ == 1 && capture == cudaStreamCaptureStatusNone) {
   uint32_t tau_bits; std::memcpy(&tau_bits, &eff_tau, sizeof(tau_bits));
   auto ptr = [](const void* p) { return reinterpret_cast<uintptr_t>(p); };
   std::vector<uintptr_t> key = {uintptr_t(batch), uintptr_t(tree_size), uintptr_t(tau_bits),
@@ -1334,7 +1334,7 @@ void DFly2DraftEngine::draft_tree(int batch,int tree_size,const int32_t* anchors
      it->warmup_hits=-1;
     } else {
     CUDA_CHECK(begin_status);
-    try { draft_tree(batch,tree_size,anchors,prev,slots,lengths,target,tokens,parent,depth,c,stream,comm,tau_rank); }
+    try { draft_tree(batch,tree_size,anchors,prev,slots,lengths,target,tokens,parent,depth,c,stream,comm,tau_rank,allow_draft_graph); }
     catch (...) { cudaGraph_t abandoned=nullptr; cudaStreamEndCapture(stream,&abandoned); if (abandoned) cudaGraphDestroy(abandoned); throw; }
     cudaGraph_t graph=nullptr;
     CUDA_CHECK(cudaStreamEndCapture(stream,&graph));
@@ -1367,7 +1367,7 @@ void DFly2DraftEngine::draft_tree(int batch,int tree_size,const int32_t* anchors
  tree_init<<<(batch+255)/256,256,0,stream>>>(anchors,t_cand_tok_,t_cand_parent_,t_cand_depth_,t_cand_score_,t_beam_cand_[0],t_beam_score_[0],t_beam_anc_[0],batch);
  if(use_fp8_weights_) linear_fp8(batch,enorm_,fp8_c_mega_we_.slice_rows(kv_off,2*nk*128),c_mega_e_,c,stream); else c.gemm_bf16_nt(batch,2*nk*128,2304,enorm_,2304,c_mega_we_+size_t(kv_off)*2304,2304,c_mega_e_,2*nk*128);
  dfly_c_prep_tree<<<batch,256,0,stream>>>(c_mega_h_,c_mega_e_,weights_.at(a+"q_scale").data,weights_.at(a+"r_scale").data,nh,nk,inter,mega,0,true,1,0,b_q_,b_r_,c_tree_blk_k_,c_tree_blk_v_,b_sink_,c_out_in_);
- int widths16[8]={0,1,4,4,3,2,1,1},widths8[8]={0,1,4,3,2,2,1,1};int children16[8]={0,4,4,4,4,4,4,3};
+ int widths16[8]={0,1,4,4,3,2,1,1},widths8[8]={0,1,3,2,2,1,1,1};int children16[8]={0,4,4,4,4,4,4,3};
  int widths[8]={};for(int s=1;s<=7;++s) widths[s]=std::min(tree_size>8?widths16[s]:widths8[s],max_beam_m_/batch);
  int co=1,bo=1,cur=0;
  for(int s=1;s<=max_s;++s) {

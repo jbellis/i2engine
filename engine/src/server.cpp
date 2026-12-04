@@ -742,7 +742,7 @@ int run_server(const ServerConfig& config) {
                 float serving_tau=config.tree_tau;
                 if(spec_mode==SpecMode::DFly2) {
                     const char* override_tau=std::getenv("I2M_DFLY2_SERVE_TAU");
-                    serving_tau=override_tau ? parse_float(override_tau) : 1.20f;
+                    serving_tau=override_tau ? parse_float(override_tau) : 1.0f;
                     if(serving_tau<=0.f) throw std::runtime_error("invalid I2M_DFLY2_SERVE_TAU");
                 }
                 float dec_ms = 0.0f;

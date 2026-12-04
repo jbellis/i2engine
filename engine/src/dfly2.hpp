@@ -86,7 +86,8 @@ public:
                     const __nv_bfloat16* previous_hidden, const int32_t* slot_ids,
                     const int32_t* ctx_lens, const DFly2TargetKvView& target,
                     int32_t* out_tokens, int32_t* out_parent, int32_t* out_depth,
-                    CublasCtx& cublas, cudaStream_t stream, DualGpuComm* comm = nullptr, float tau_rank = 1.0f);
+                    CublasCtx& cublas, cudaStream_t stream, DualGpuComm* comm = nullptr, float tau_rank = 1.0f,
+                    bool allow_draft_graph = true);
     void clear();
     const float* c_logits_ptr() const { return c_logits_; }
 private:
