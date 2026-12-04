@@ -944,6 +944,9 @@ def main():
     if a.disk_kv_dir and (not Path(a.disk_kv_dir).is_dir() or not os.access(a.disk_kv_dir, os.W_OK | os.X_OK)):
         p.error('--disk-kv-dir must be an existing writable directory')
     names = ('tp', 'devices', 'max-batch', 'max-context', 'prefill-chunk', 'gpu-mem-util', 'gpu-reserve-gb', 'cpu-kv-gb', 'cpu-tail-slots', 'tree-size')
+    explicit_flags = {name.replace('-', '_') for name in names if any(arg == '--' + name or arg.startswith('--' + name + '=') for arg in sys.argv[1:])}
+    if a.host_ram_gb is not None and ({'cpu_kv_gb', 'cpu_tail_slots'} & explicit_flags):
+        p.error('--host-ram-gb cannot be combined with --cpu-kv-gb or --cpu-tail-slots')
     defaults = {n.replace('-', '_'): getattr(a, n.replace('-', '_')) for n in names}
     common = dict(model_dir=a.model_dir, executable=a.executable)
     explicit_single = any(arg == flag or arg.startswith(flag + '=') for arg in sys.argv[1:] for flag in ('--tp', '--devices', '--engine-socket'))
@@ -970,11 +973,10 @@ def main():
             for spec in specs:
                 spec.update(cpu_kv_gb=defaults['cpu_kv_gb'], cpu_tail_slots=defaults['cpu_tail_slots'])
             _scale_host_cache(specs, a.host_ram_gb, explicit=True)
-    explicit_flags = {name.replace('-', '_') for name in names if any(arg == '--' + name or arg.startswith('--' + name + '=') for arg in sys.argv[1:])}
     for spec in specs:
         for key in explicit_flags - {'tp', 'devices'}:
             spec[key] = defaults[key]
-    if not specs and not a.engine_socket and a.host_ram_gb is not None and not ({'cpu_kv_gb', 'cpu_tail_slots'} & explicit_flags):
+    if not specs and not a.engine_socket and a.host_ram_gb is not None:
         _scale_host_cache([defaults], a.host_ram_gb, explicit=True)
     if a.disk_kv_dir and not a.engine_socket:
         try:

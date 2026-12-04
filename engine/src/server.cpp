@@ -239,6 +239,8 @@ struct HostBlockPool {
     std::unordered_map<size_t, std::vector<void*>> free_pageable;
     std::unordered_map<void*, std::pair<size_t, bool>> meta;
     std::unordered_map<size_t, size_t> allocated;
+    std::unordered_map<size_t, size_t> max_retained;
+    void set_max_retained(size_t n,size_t cap) { std::lock_guard lock(mutex); max_retained[n]=cap; }
     std::condition_variable prewarm_cv;
     std::thread prewarm_thread;
     bool prewarm_stop = false;
@@ -314,7 +316,11 @@ struct HostBlockPool {
     void release(void* p) {
         std::lock_guard<std::mutex> lock(mutex);
         auto [n, is_pinned] = meta.at(p);
-        (is_pinned ? free_pinned[n] : free_pageable[n]).push_back(p);
+        auto cap=max_retained.find(n);
+        if(cap!=max_retained.end() && allocated[n]>cap->second) {
+            if(is_pinned) { cudaFreeHost(p); pinned_bytes-=n; } else std::free(p);
+            meta.erase(p); --allocated[n];
+        } else (is_pinned ? free_pinned[n] : free_pageable[n]).push_back(p);
     }
     ~HostBlockPool() {
         stop_prewarm();
@@ -386,12 +392,18 @@ int run_server(const ServerConfig& config) {
         AsyncTailCopier tail_copier(host_copy);
         size_t bbytes=block_bytes*static_cast<size_t>(config.tp), tbytes=tail_bytes*static_cast<size_t>(config.tp);
         size_t disk_blocks=static_cast<size_t>((double(config.disk_kv_gb)*1073741824.0)/double(bbytes));
+        size_t raw_cpu_blocks=static_cast<size_t>((double(config.cpu_kv_gb)*1024*1024*1024)/double(bbytes));
+        size_t raw_cpu_tails=static_cast<size_t>(config.cpu_tail_slots);
+        size_t inflight_blocks=0,inflight_tails=0;
         std::unique_ptr<DiskKvStore> disk_store;
         if(disk_blocks || config.disk_tail_slots) {
-            disk_store=std::make_unique<DiskKvStore>(config.disk_kv_dir,bbytes,disk_blocks,tbytes,config.disk_tail_slots);
+            if(disk_blocks) inflight_blocks=raw_cpu_blocks>=2?std::clamp<size_t>(raw_cpu_blocks/5,1,512):1;
+            if(config.disk_tail_slots) inflight_tails=raw_cpu_tails>=2?std::clamp<size_t>(raw_cpu_tails/5,1,4):1;
+            disk_store=std::make_unique<DiskKvStore>(config.disk_kv_dir,bbytes,disk_blocks,tbytes,config.disk_tail_slots,8,inflight_blocks,inflight_tails);
             CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&guard.part_stage),bbytes,cudaHostAllocPortable));
         }
-        size_t cpu_blocks=static_cast<size_t>((double(config.cpu_kv_gb)*1024*1024*1024)/double(bbytes));
+        size_t cpu_blocks=raw_cpu_blocks>=2?raw_cpu_blocks-inflight_blocks:raw_cpu_blocks;
+        size_t cpu_tails=raw_cpu_tails>=2?raw_cpu_tails-inflight_tails:raw_cpu_tails;
         if(cpu_blocks || disk_blocks) for(auto& p:guard.disk_stage) CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&p),32*bbytes,cudaHostAllocPortable));
         KvTransferOps ops;
         const bool prof_on = std::getenv("I2M_PROFILE") != nullptr;
@@ -468,8 +480,10 @@ int run_server(const ServerConfig& config) {
         }
         const int max_ctx = std::min(config.max_context, blocks * 32);
         KvCacheConfig kc; kc.tp_size=config.tp; kc.max_batch=config.max_batch; kc.max_context=max_ctx; kc.num_gpu_blocks=blocks; kc.kv_block_bytes=block_bytes; kc.tail_snapshot_bytes=tail_bytes;
-        kc.max_cpu_blocks=cpu_blocks; kc.max_cpu_tail_slots=config.cpu_tail_slots; kc.max_disk_blocks=disk_blocks; kc.max_disk_tail_slots=config.disk_tail_slots;
-        host_pool.start_prewarm(block_bytes * static_cast<size_t>(config.tp), 64, kc.max_cpu_blocks);
+        kc.max_cpu_blocks=cpu_blocks; kc.max_cpu_tail_slots=cpu_tails; kc.max_disk_blocks=disk_blocks; kc.max_disk_tail_slots=config.disk_tail_slots;
+        if(bbytes==tbytes) host_pool.set_max_retained(bbytes,raw_cpu_blocks+raw_cpu_tails);
+        else { host_pool.set_max_retained(bbytes,raw_cpu_blocks); host_pool.set_max_retained(tbytes,raw_cpu_tails); }
+        if(kc.max_cpu_blocks) host_pool.start_prewarm(bbytes,64,kc.max_cpu_blocks);
         KvPrefixCacheManager kv(kc, ops);
         ServerIpc ipc;
         IpcReadyInfo ready; ready.model=config.model; ready.max_batch=config.max_batch; ready.max_context=max_ctx; ready.gpu_kv_blocks=blocks; ready.gpu_kv_tokens=int64_t(blocks)*32; ready.cpu_kv_blocks=kc.max_cpu_blocks;

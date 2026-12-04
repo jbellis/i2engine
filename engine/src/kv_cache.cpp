@@ -227,7 +227,11 @@ AcquireResult KvPrefixCacheManager::acquire_slot_for_prompt_hashed(const std::ve
    for(int n:q.nodes) if(p.nodes[n].gpu>=0) p.unref(n);
    for(int b:reserved) p.free_block(b);
    p.protected_cp=-1; p.protected_nodes.clear(); p.remove_cp(match); p.gc(); p.gc_dirty=false;
-   s.state=1; s.checkpoint=-1; p.op.reset_slot(slot); std::vector<int> cold; p.alloc_batch(need,cold); for(int b:cold) { s.blocks.push_back(b); s.nodes.push_back(-1); }
+   int cold_need=p.blocks(initial);
+   int reclaimable=0; for(auto& candidate:p.slots) if(candidate.state==2 && p.checkpoints[candidate.checkpoint].partial>=0) ++reclaimable;
+   if(cold_need>p.available()+reclaimable) { s=Impl::Slot{}; return out; }
+   while(cold_need>p.available()) { int victim=-1; for(int i=0;i<(int)p.slots.size();++i) if(p.slots[i].state==2 && p.checkpoints[p.slots[i].checkpoint].partial>=0 && (victim<0||p.checkpoints[p.slots[i].checkpoint].used<p.checkpoints[p.slots[victim].checkpoint].used)) victim=i; p.offload_idle(p.slots[victim].checkpoint); }
+   s.state=1; s.checkpoint=-1; p.op.reset_slot(slot); std::vector<int> cold; p.alloc_batch(cold_need,cold); for(int b:cold) { s.blocks.push_back(b); s.nodes.push_back(-1); }
    p.table(slot); if(p.gc_dirty) {p.gc();p.gc_dirty=false;} out.ok=true; out.slot=slot; out.gpu_blocks=s.blocks; ++p.counters.prefix_misses; p.counters.total_prompt_tokens+=prompt.size(); return out;
   }
   next=0;

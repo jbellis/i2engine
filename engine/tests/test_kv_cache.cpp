@@ -116,6 +116,22 @@ void disk_idle_failure() {
  }
  assert(disk.allocs==disk.frees); assert(disk.host_allocs==disk.host_frees);
 }
+void disk_shared_prefix_cold_oom() {
+ Fake f(4,2); FakeDisk disk(f); auto c=config(4,2,0,0); c.max_disk_blocks=4; c.max_disk_tail_slots=2;
+ {
+  KvPrefixCacheManager cache(c,disk.ops()); std::vector<int32_t> t(97,19);
+  auto a=cache.acquire_slot_for_prompt(t,96); assert(a.ok); f.write(a.slot,t,0,96); assert(cache.preempt_slot_to_cpu(a.slot,t,96));
+  auto b=cache.acquire_slot_for_prompt(t,96); assert(b.ok&&b.matched_tokens==96); assert(cache.stats().gpu_blocks_active==3);
+  disk.fail_tail=true;
+  auto fail=cache.acquire_slot_for_prompt(t,96);
+  assert(!fail.ok);
+  auto st=cache.stats(); assert(st.active_slots==1&&st.gpu_blocks_active==3&&st.gpu_blocks_free==1);
+  cache.release_slot(b.slot,t,96,false);
+  auto retry=cache.acquire_slot_for_prompt(t,96); assert(retry.ok&&retry.matched_tokens==0);
+  cache.release_slot(retry.slot,t,0,false);
+ }
+ assert(disk.allocs==disk.frees); assert(disk.host_allocs==disk.host_frees);
+}
 void disk_pressure() {
  Fake f(4,1); FakeDisk disk(f); auto c=config(4,1,1,1); c.max_disk_blocks=2; c.max_disk_tail_slots=2;
  {
@@ -138,7 +154,7 @@ void disk_commit() {
  assert(disk.allocs==disk.frees); assert(disk.host_allocs==disk.host_frees);
 }
 int main() {
- superseded_tail_eviction(); superseded_disk_tail_eviction(); disk_pressure(); disk_commit(); disk_idle_failure(); disk_tail_cascade(); disk_randomized();
+ superseded_tail_eviction(); superseded_disk_tail_eviction(); disk_pressure(); disk_commit(); disk_idle_failure(); disk_shared_prefix_cold_oom(); disk_tail_cascade(); disk_randomized();
  disk_roundtrip(0,0,false,false); disk_roundtrip(1,1,false,false); disk_roundtrip(0,0,true,false); disk_roundtrip(0,0,false,true);
  Fake f(128,4); KvPrefixCacheManager m(config(128,4,256,16),f.ops()); std::vector<int32_t> a(550); for(int i=0;i<550;++i) a[i]=i+100;
  auto r=m.acquire_slot_for_prompt(a,550); assert(r.ok&&!r.matched_tokens); f.write(r.slot,a,0,500); m.save_prefill_checkpoint(r.slot,{a.begin(),a.begin()+500}); f.write(r.slot,a,500,550); m.release_slot(r.slot,a,550,true);

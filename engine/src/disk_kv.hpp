@@ -11,7 +11,8 @@ namespace i2m {
 class DiskKvStore {
 public:
  DiskKvStore(const std::string& dir, size_t block_bytes, size_t max_blocks,
-             size_t tail_bytes, size_t max_tails, int num_threads = 8);
+             size_t tail_bytes, size_t max_tails, int num_threads = 8,
+             size_t max_inflight_blocks = 0, size_t max_inflight_tails = 0);
  ~DiskKvStore();
  DiskKvStore(const DiskKvStore&) = delete;
  DiskKvStore& operator=(const DiskKvStore&) = delete;

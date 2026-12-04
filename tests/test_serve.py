@@ -478,9 +478,10 @@ def test_cli_manual_cache_and_validation(monkeypatch, tmp_path):
         return args[args.index(flag) + 1]
     assert float(value('--cpu-kv-gb')) + int(value('--cpu-tail-slots')) * .185 <= 12
     assert float(value('--disk-kv-gb')) + int(value('--disk-tail-slots')) * .186 <= 8
-    run('--tp', '2', '--host-ram-gb', '0', '--cpu-kv-gb', '5')
-    assert captured[-1]['manager'].args[captured[-1]['manager'].args.index('--cpu-kv-gb') + 1] == '5.0'
-    for args in [('--host-ram-gb', 'nan'), ('--host-ram-gb', '-1'), ('--disk-kv-gb', '2'), ('--disk-tail-slots', '-1', '--disk-kv-dir', str(tmp_path)), ('--disk-kv-gb', 'inf', '--disk-kv-dir', str(tmp_path)), ('--disk-kv-dir', str(tmp_path / 'missing'))]:
+    run('--tp', '2', '--host-ram-gb', '0')
+    args0 = captured[-1]['manager'].args
+    assert float(args0[args0.index('--cpu-kv-gb') + 1]) == 0.0 and int(args0[args0.index('--cpu-tail-slots') + 1]) == 0
+    for args in [('--tp', '2', '--host-ram-gb', '0', '--cpu-kv-gb', '5'), ('--tp', '2', '--host-ram-gb', '12', '--cpu-tail-slots', '16'), ('--host-ram-gb', 'nan'), ('--host-ram-gb', '-1'), ('--disk-kv-gb', '2'), ('--disk-tail-slots', '-1', '--disk-kv-dir', str(tmp_path)), ('--disk-kv-gb', 'inf', '--disk-kv-dir', str(tmp_path)), ('--disk-kv-dir', str(tmp_path / 'missing'))]:
         with pytest.raises(SystemExit):
             run(*args)
 

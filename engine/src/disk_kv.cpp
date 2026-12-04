@@ -9,7 +9,6 @@
 #include <deque>
 #include <fcntl.h>
 #include <limits>
-#include <future>
 #include <cstdint>
 #include <mutex>
 #include <stdexcept>
@@ -27,7 +26,7 @@ struct Buffer { void* p=nullptr; explicit Buffer(size_t n) { if(posix_memalign(&
 }
 struct DiskKvStore::Impl {
  struct Slab { int fd=-1; bool direct=false; size_t stride=0; std::vector<int> free; std::vector<bool> allocated, pending, failed; size_t active=0; };
- size_t block_bytes,tail_bytes; Slab blocks,tails;
+ size_t block_bytes,tail_bytes,max_inflight_blocks_,max_inflight_tails_; Slab blocks,tails;
  std::mutex mu; std::condition_variable cv; std::deque<std::function<void()>> read_queue, write_queue; bool stopping=false; std::vector<std::thread> workers;
  static void open_slab(Slab& s,const std::string& dir,const char* name,size_t count,size_t stride) {
   s.stride=stride; if(!count) return;
@@ -48,7 +47,7 @@ struct DiskKvStore::Impl {
   }
   throw std::runtime_error("disk KV could not create unique slab");
  }
- Impl(const std::string& dir,size_t bb,size_t nb,size_t tb,size_t nt,int threads):block_bytes(bb),tail_bytes(tb) {
+ Impl(const std::string& dir,size_t bb,size_t nb,size_t tb,size_t nt,int threads,size_t inflight_blocks,size_t inflight_tails):block_bytes(bb),tail_bytes(tb),max_inflight_blocks_(inflight_blocks?inflight_blocks:std::min<size_t>(512,std::max<size_t>(1,nb/4))),max_inflight_tails_(inflight_tails?inflight_tails:4) {
   if(threads<=0 || (nb&&!bb) || (nt&&!tb) || tb>std::numeric_limits<size_t>::max()-bb) throw std::invalid_argument("invalid disk KV dimensions");
   size_t ta=aligned(tb), ba=aligned(bb); if(ta>std::numeric_limits<size_t>::max()-ba) throw std::overflow_error("disk KV tail stride overflow");
   try { open_slab(blocks,dir,"blocks",nb,ba); open_slab(tails,dir,"tails",nt,ta+ba);
@@ -84,58 +83,70 @@ struct DiskKvStore::Impl {
   if(part) v.push_back({part,block_bytes,aligned(tail_bytes)});
   return v;
  }
+ struct BatchState {
+  std::atomic<size_t> left; std::atomic<bool> ok{true}; std::mutex done_mu; std::condition_variable done_cv;
+  explicit BatchState(size_t n):left(n) {}
+  void finish(bool success) { std::lock_guard lock(done_mu); if(!success) ok=false; if(--left==0) done_cv.notify_one(); }
+  bool wait() { std::unique_lock lock(done_mu); done_cv.wait(lock,[&]{return left==0;}); return ok; }
+ };
+ static void publish(std::deque<std::function<void()>>& queue,std::vector<std::function<void()>>& tasks) {
+  size_t orig=queue.size(); try { for(auto& task:tasks) queue.push_back(std::move(task)); } catch(...) { queue.resize(orig); throw; }
+ }
  void write_tail(int id,void* tail,void* part,std::function<void(void*)> release_fn) {
   auto v=pieces(tail,part);
   struct State { std::atomic<size_t> left; std::atomic<bool> ok{true}; std::function<void(void*)> release; void* tail; void* part; State(size_t n,std::function<void(void*)> f,void* a,void* b):left(n),release(std::move(f)),tail(a),part(b){} };
   auto state=std::make_shared<State>(v.size(),std::move(release_fn),tail,part);
-  std::unique_lock lock(mu); if(!valid(tails,id)||tails.pending[id]) throw std::invalid_argument("invalid or busy disk KV slot"); cv.wait(lock,[&]{return tails.active<6;}); if(!valid(tails,id)||tails.pending[id]) throw std::invalid_argument("invalid or busy disk KV slot"); tails.pending[id]=true; ++tails.active;
-  for(auto piece:v) write_queue.emplace_back([this,id,piece,state] {
+  std::vector<std::function<void()>> tasks; tasks.reserve(v.size());
+  for(auto piece:v) tasks.emplace_back([this,id,piece,state] {
    try { if(!region(tails,true,id,piece.ptr,piece.size,piece.offset)) state->ok=false; } catch(...) {state->ok=false;}
    if(state->left.fetch_sub(1)==1) {
     try { state->release(state->tail); } catch(...) { std::fprintf(stderr,"disk KV release callback failed\n"); }
     if(state->part) try { state->release(state->part); } catch(...) { std::fprintf(stderr,"disk KV release callback failed\n"); }
     {std::lock_guard lock(mu); tails.failed[id]=!state->ok; tails.pending[id]=false; --tails.active;} cv.notify_all();
    }
-  }); lock.unlock(); cv.notify_all();
+  });
+  std::unique_lock lock(mu); if(!valid(tails,id)||tails.pending[id]) throw std::invalid_argument("invalid or busy disk KV slot"); cv.wait(lock,[&]{return tails.active<max_inflight_tails_;}); if(!valid(tails,id)||tails.pending[id]) throw std::invalid_argument("invalid or busy disk KV slot");
+  publish(write_queue,tasks); tails.pending[id]=true; ++tails.active; lock.unlock(); cv.notify_all();
  }
  bool read_tail(int id,void* tail,void* part) {
-  {std::unique_lock lock(mu); if(!valid(tails,id)) return false; cv.wait(lock,[&]{return !tails.pending[id];}); if(tails.failed[id]) return false;}
-  auto v=pieces(tail,part); std::vector<std::future<bool>> futures;
-  for(auto piece:v) { auto task=std::make_shared<std::packaged_task<bool()>>([this,id,piece]{try{return region(tails,false,id,piece.ptr,piece.size,piece.offset);}catch(...){return false;}}); futures.push_back(task->get_future()); {std::lock_guard lock(mu); read_queue.emplace_back([task]{(*task)();});} }
-  cv.notify_all(); bool ok=true; for(auto& f:futures) ok=f.get()&&ok; return ok;
+  auto v=pieces(tail,part); auto state=std::make_shared<BatchState>(v.size());
+  std::vector<std::function<void()>> tasks; tasks.reserve(v.size());
+  for(auto piece:v) tasks.emplace_back([this,id,piece,state]{bool ok=false; try {ok=region(tails,false,id,piece.ptr,piece.size,piece.offset);}catch(...) {} state->finish(ok);});
+  {std::unique_lock lock(mu); if(!valid(tails,id)) return false; cv.wait(lock,[&]{return !tails.pending[id];}); if(tails.failed[id]) return false; publish(read_queue,tasks);}
+  cv.notify_all(); return state->wait();
  }
  void enqueue_write(Slab& s,int id,void* a,void* b,std::function<void(void*)> release,size_t limit,bool tail) {
-  std::unique_lock lock(mu); if(!valid(s,id)||s.pending[id]) throw std::invalid_argument("invalid or busy disk KV slot"); cv.wait(lock,[&]{return s.active<limit;}); if(!valid(s,id)||s.pending[id]) throw std::invalid_argument("invalid or busy disk KV slot"); s.pending[id]=true; ++s.active;
-  write_queue.emplace_back([this,&s,id,a,b,release=std::move(release),tail] {
+  std::vector<std::function<void()>> tasks;
+  tasks.emplace_back([this,&s,id,a,b,release=std::move(release),tail] {
    bool ok=false; try { size_t data=tail?tail_bytes+(b?block_bytes:0):block_bytes; size_t bytes=aligned(data); bool direct_ptr=!tail && bytes==block_bytes && reinterpret_cast<uintptr_t>(a)%alignment==0; if(direct_ptr) ok=io(s,true,id,a,bytes); else { Buffer tmp(bytes); std::memset(tmp.p,0,bytes); std::memcpy(tmp.p,a,tail?tail_bytes:block_bytes); if(tail&&b) std::memcpy(static_cast<char*>(tmp.p)+tail_bytes,b,block_bytes); ok=io(s,true,id,tmp.p,bytes); } } catch(...) { std::fprintf(stderr,"disk KV write buffer allocation failed\n"); }
    try { release(a); if(b) release(b); } catch(...) { std::fprintf(stderr,"disk KV release callback failed\n"); }
    {std::lock_guard lock(mu); s.failed[id]=!ok; s.pending[id]=false; --s.active;} cv.notify_all();
-  }); lock.unlock(); cv.notify_one();
+  });
+  std::unique_lock lock(mu); if(!valid(s,id)||s.pending[id]) throw std::invalid_argument("invalid or busy disk KV slot"); cv.wait(lock,[&]{return s.active<limit;}); if(!valid(s,id)||s.pending[id]) throw std::invalid_argument("invalid or busy disk KV slot");
+  publish(write_queue,tasks); s.pending[id]=true; ++s.active; lock.unlock(); cv.notify_one();
  }
  bool read(Slab& s,int id,void* a,void* b,bool tail) {
   {std::unique_lock lock(mu); if(!valid(s,id))return false; cv.wait(lock,[&]{return !s.pending[id];}); if(s.failed[id])return false;}
   try { size_t data=tail?tail_bytes+(b?block_bytes:0):block_bytes; size_t bytes=aligned(data); if(!tail&&bytes==block_bytes&&reinterpret_cast<uintptr_t>(a)%alignment==0) return io(s,false,id,a,bytes); Buffer tmp(bytes); if(!io(s,false,id,tmp.p,bytes))return false; std::memcpy(a,tmp.p,tail?tail_bytes:block_bytes); if(tail&&b) std::memcpy(b,static_cast<char*>(tmp.p)+tail_bytes,block_bytes); return true; } catch(...) {return false;}
  }
 };
-DiskKvStore::DiskKvStore(const std::string& d,size_t b,size_t nb,size_t t,size_t nt,int n):p_(std::make_unique<Impl>(d,b,nb,t,nt,n)) {}
+DiskKvStore::DiskKvStore(const std::string& d,size_t b,size_t nb,size_t t,size_t nt,int n,size_t ib,size_t it):p_(std::make_unique<Impl>(d,b,nb,t,nt,n,ib,it)) {}
 DiskKvStore::~DiskKvStore()=default;
 int DiskKvStore::alloc_block_slot(){return p_->alloc(p_->blocks);} void DiskKvStore::free_block_slot(int s){p_->release(p_->blocks,s);}
 int DiskKvStore::alloc_tail_slot(){return p_->alloc(p_->tails);} void DiskKvStore::free_tail_slot(int s){p_->release(p_->tails,s);}
-void DiskKvStore::write_block_async(int s,void* b,std::function<void(void*)> f){p_->enqueue_write(p_->blocks,s,b,nullptr,std::move(f),std::min<size_t>(1024,std::max<size_t>(256,p_->blocks.allocated.size()/4)),false);}
+void DiskKvStore::write_block_async(int s,void* b,std::function<void(void*)> f){p_->enqueue_write(p_->blocks,s,b,nullptr,std::move(f),p_->max_inflight_blocks_,false);}
 void DiskKvStore::write_tail_async(int s,void* t,void* b,std::function<void(void*)> f){p_->write_tail(s,t,b,std::move(f));}
 bool DiskKvStore::read_blocks_batch(const std::vector<std::pair<int,void*>>& jobs){
- std::unique_lock lock(p_->mu);
- for(auto [slot,dst]:jobs) { (void)dst; if(!p_->valid(p_->blocks,slot)) return false; }
- p_->cv.wait(lock,[&]{for(auto [slot,dst]:jobs) { (void)dst; if(p_->blocks.pending[slot]) return false; } return true;});
- size_t remaining=jobs.size(); bool ok=true;
- for(auto [slot,dst]:jobs) {
-  if(p_->blocks.failed[slot]) {ok=false; --remaining; continue;}
-  p_->read_queue.emplace_back([this,slot,dst,&remaining,&ok] {
-   bool result=p_->read(p_->blocks,slot,dst,nullptr,false);
-   {std::lock_guard guard(p_->mu); ok=ok&&result; --remaining;} p_->cv.notify_all();
-  });
+ auto state=std::make_shared<Impl::BatchState>(jobs.size());
+ std::vector<std::function<void()>> tasks; tasks.reserve(jobs.size());
+ for(auto [slot,dst]:jobs) tasks.emplace_back([this,slot,dst,state] { bool ok=p_->read(p_->blocks,slot,dst,nullptr,false); state->finish(ok); });
+ {std::unique_lock lock(p_->mu);
+  for(auto [slot,dst]:jobs) { (void)dst; if(!p_->valid(p_->blocks,slot)) return false; }
+  p_->cv.wait(lock,[&]{for(auto [slot,dst]:jobs) { (void)dst; if(p_->blocks.pending[slot]) return false; } return true;});
+  for(auto [slot,dst]:jobs) { (void)dst; if(p_->blocks.failed[slot]) return false; }
+  Impl::publish(p_->read_queue,tasks);
  }
- p_->cv.notify_all(); p_->cv.wait(lock,[&]{return remaining==0;}); return ok;
+ p_->cv.notify_all(); return state->wait();
 }
 bool DiskKvStore::read_tail(int s,void* t,void* b){return p_->read_tail(s,t,b);}
 }

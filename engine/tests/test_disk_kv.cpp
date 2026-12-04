@@ -10,6 +10,10 @@
 #include <fcntl.h>
 #include <cstdarg>
 #include <cerrno>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <chrono>
 static bool force_buffered=false;
 extern "C" int __real_open(const char*,int,...);
 extern "C" int __wrap_open(const char* path,int flags,...) {
@@ -66,4 +70,26 @@ static void striped(const char* dir,bool unaligned) {
  assert(released==2); for(size_t i=0;i<tail_size;++i) assert(out[i+1]==71); for(size_t i=0;i<block_size;++i) assert(pout[i+1]==72);
  store.free_tail_slot(slot); std::free(raw); std::free(part);
 }
-int main() { const char* base=std::getenv("TMPDIR"); std::string tmpl=std::string(base&&*base?base:"/tmp")+"/i2m-disk-test-XXXXXX"; std::vector<char> tmp(tmpl.begin(),tmpl.end()); tmp.push_back('\0'); assert(mkdtemp(tmp.data())); run(tmp.data()); striped(tmp.data(),false); striped(tmp.data(),true); force_buffered=true; run(tmp.data(),false,true); striped(tmp.data(),false); force_buffered=false; assert(rmdir(tmp.data())==0); if(access("/mnt/optane/tmp",W_OK)==0) { char path[]="/mnt/optane/tmp/i2m-disk-test-XXXXXX"; assert(mkdtemp(path)); run(path,true); striped(path,false); striped(path,true); assert(rmdir(path)==0); std::cout<<"optane I/O passed\n"; } }
+static void bounded(const char* dir) {
+ DiskKvStore store(dir,4096,2,8192,2,4,1,1);
+ int blocks[2]={store.alloc_block_slot(),store.alloc_block_slot()}; int tails[2]={store.alloc_tail_slot(),store.alloc_tail_slot()};
+ auto make=[](size_t n,int value){void* p=std::malloc(n); assert(p); std::memset(p,value,n); return p;};
+ for(bool tail:{false,true}) {
+  std::mutex mu; std::condition_variable cv; bool entered=false,allow=false; std::atomic<bool> submitted=false;
+  auto slow=[&](void* p){ {std::unique_lock lock(mu); entered=true; cv.notify_all(); cv.wait(lock,[&]{return allow;});} std::free(p); };
+  auto release=[](void* p){std::free(p);};
+  if(tail) store.write_tail_async(tails[0],make(8192,11),nullptr,slow); else store.write_block_async(blocks[0],make(4096,11),slow);
+  {std::unique_lock lock(mu); assert(cv.wait_for(lock,std::chrono::seconds(10),[&]{return entered;}));}
+  std::thread writer([&]{if(tail) store.write_tail_async(tails[1],make(8192,12),nullptr,release); else store.write_block_async(blocks[1],make(4096,12),release); submitted=true;});
+  std::vector<char> first(tail?8192:4096),second(tail?8192:4096);
+  std::thread reader([&]{if(tail) assert(store.read_tail(tails[0],first.data(),nullptr)); else assert(store.read_blocks_batch({{blocks[0],first.data()}}));});
+  std::this_thread::sleep_for(std::chrono::milliseconds(10)); assert(!submitted);
+  {std::lock_guard lock(mu); allow=true;} cv.notify_all(); writer.join(); reader.join(); assert(submitted);
+  if(tail) assert(store.read_tail(tails[1],second.data(),nullptr)); else assert(store.read_blocks_batch({{blocks[0],first.data()},{blocks[1],second.data()}}));
+  for(char c:first) assert(c==11);
+  for(char c:second) assert(c==12);
+ }
+ for(int s:blocks) store.free_block_slot(s);
+ for(int s:tails) store.free_tail_slot(s);
+}
+int main() { const char* base=std::getenv("TMPDIR"); std::string tmpl=std::string(base&&*base?base:"/tmp")+"/i2m-disk-test-XXXXXX"; std::vector<char> tmp(tmpl.begin(),tmpl.end()); tmp.push_back('\0'); assert(mkdtemp(tmp.data())); run(tmp.data()); bounded(tmp.data()); striped(tmp.data(),false); striped(tmp.data(),true); force_buffered=true; run(tmp.data(),false,true); striped(tmp.data(),false); force_buffered=false; assert(rmdir(tmp.data())==0); if(access("/mnt/optane/tmp",W_OK)==0) { char path[]="/mnt/optane/tmp/i2m-disk-test-XXXXXX"; assert(mkdtemp(path)); run(path,true); striped(path,false); striped(path,true); assert(rmdir(path)==0); std::cout<<"optane I/O passed\n"; } }
