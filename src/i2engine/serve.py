@@ -357,6 +357,36 @@ class ReplicaRouter:
             for r, value in zip(self.endpoints, weights):
                 setattr(r, phase + '_weight', max(.15, value / scale))
 
+    def _prefill_rates(self, connected):
+        base_rates = []
+        max_samples = 0
+        for _, r in connected:
+            if r.prefill_samples >= 4:
+                obs = self._obs_rate(r, 'prefill', 'ema_prefill_work')
+                if obs > 0.0:
+                    base_rates.append(obs / max(.15, r.prefill_weight))
+                    max_samples = max(max_samples, r.prefill_samples)
+        ref_base = 10000.0
+        if base_rates:
+            base_rates.sort()
+            mid = len(base_rates) // 2
+            med_base = base_rates[mid] if len(base_rates) % 2 else (base_rates[mid - 1] + base_rates[mid]) / 2.0
+            clamped_base = max(2000.0, min(50000.0, med_base))
+            alpha_base = min(.7, max_samples / 16.0)
+            ref_base = (1.0 - alpha_base) * 10000.0 + alpha_base * clamped_base
+        rates = {}
+        for i, r in connected:
+            prior = ref_base * r.prefill_weight
+            rate = prior
+            if r.prefill_samples >= 4:
+                obs = self._obs_rate(r, 'prefill', 'ema_prefill_work')
+                if obs > 0.0:
+                    alpha = min(.7, r.prefill_samples / 16.0)
+                    clamped = max(.35 * prior, min(3.0 * prior, obs))
+                    rate = (1.0 - alpha) * prior + alpha * clamped
+            rates[i] = max(500.0, rate)
+        return rates
+
     def select(self, tokens, hashes, max_tokens=512, require_max_tokens=False):
         connected = [(i, r) for i, r in enumerate(self.endpoints)
                      if r.client.connected and len(tokens) < r.client.ready['max_context']]
@@ -382,69 +412,70 @@ class ReplicaRouter:
                          if int((r.client.ready or {}).get('gpu_kv_tokens') or 0) >= max_kv]
         matches = {i: 0 for i, _ in connected}
         remaining = set(matches)
+        matched_hash = None
         # Only prompt/completion endpoints are indexed, so shared system prefixes
         # never trigger false stickiness while true Turn 2+ continuations always match.
         for k in range(len(hashes) - 1, -1, -1):
-            for i in self.hash_to_replicas.get(hashes[k], set()) & remaining:
-                matches[i] = (k + 1) * 32
-                remaining.remove(i)
+            hits = self.hash_to_replicas.get(hashes[k], set()) & remaining
+            if hits:
+                if matched_hash is None:
+                    matched_hash = hashes[k]
+                for i in hits:
+                    matches[i] = (k + 1) * 32
+                    remaining.remove(i)
             if not remaining:
                 break
-        ranked = sorted(connected, key=lambda item: (-matches[item[0]], item[1].in_flight_reqs, item[0]))
-        best_i, best = ranked[0]
         now = time.monotonic()
-        cold = matches[best_i] < 64
-        if cold:
-            def score(item):
-                i, r = item
-                length = len(tokens)
-                uncached = max(32, length - matches[i])
-                est_work = uncached * (1.0 + length / 524288.0)
-                capacity = int((r.client.ready or {}).get('gpu_kv_tokens') or 1000000)
-                max_batch = max(1, int((r.client.ready or {}).get('max_batch') or 24))
-                batch_scale = 24.0 / max_batch
+        length = len(tokens)
+        max_match = max(matches.values())
+        has_warm_home = max_match >= 256
+        prefill_rates = self._prefill_rates(connected)
+
+        def score(item):
+            i, r = item
+            m = matches[i]
+            uncached = max(32, length - m)
+            est_work = uncached * (1.0 + length / 524288.0)
+            capacity = int((r.client.ready or {}).get('gpu_kv_tokens') or 1000000)
+            max_batch = max(1, int((r.client.ready or {}).get('max_batch') or 24))
+            batch_scale = 24.0 / max_batch
+            ttft_s = (max(0.0, r.in_flight_prefill_tokens) + est_work) / prefill_rates[i]
+            active_n = min(r.in_flight_reqs, max_batch)
+            queued_n = max(0, r.in_flight_reqs - max_batch)
+            decode_s = (
+                (active_n + 1) * 1.20 * batch_scale / r.decode_weight
+                + queued_n * 3.0 * batch_scale / r.decode_weight
+            )
+            is_warm_here = m >= 256 and m >= max_match * .5
+            sticky_s = 0.0
+            if not is_warm_here:
                 decayed = r.sticky_work * math.exp(-max(0.0, now - r.sticky_ts) / 180.0) if r.sticky_ts > 0.0 else 0.0
-                value = (
-                    (r.in_flight_prefill_tokens + est_work) / (10000.0 * r.prefill_weight)
-                    + (r.in_flight_reqs + 1) * 1.20 * batch_scale / r.decode_weight
-                    + 0.50 * decayed
-                )
-                cap = r.soft_prompt_cap if r.soft_prompt_cap is not None else int(capacity * .55)
-                if length > cap:
-                    value += 8.0 * (length / max(1, cap)) ** 2
-                kv_waves = (r.in_flight_tokens + length) / max(1, capacity)
-                if kv_waves > .85:
-                    value += 10.0 * (kv_waves - .85) ** 2
-                return value, r.in_flight_reqs, i
-            best_i, best = min(connected, key=score)
-        else:
-            best_cap = int((best.client.ready or {}).get('gpu_kv_tokens') or 1000000)
-            best_batch = max(1, int((best.client.ready or {}).get('max_batch') or 24))
-            best_waves = (best.in_flight_tokens + len(tokens)) / max(1, best_cap)
-            if best_waves > 1.25 or best.in_flight_reqs > best_batch:
-                alternatives = []
-                for i, r in connected:
-                    if i == best_i:
-                        continue
-                    alt_cap = int((r.client.ready or {}).get('gpu_kv_tokens') or 1000000)
-                    alt_waves = (r.in_flight_tokens + len(tokens)) / max(1, alt_cap)
-                    if (alt_cap >= best_cap and alt_waves <= .75 and
-                        (r.in_flight_reqs == 0 or
-                         (best.soft_prompt_cap is not None and len(tokens) > best.soft_prompt_cap and r.soft_prompt_cap is None))):
-                        alternatives.append((alt_waves, r.in_flight_reqs, i, r))
-                if alternatives:
-                    _, _, best_i, best = min(alternatives, key=lambda item: item[:3])
-        uncached = max(32, len(tokens) - matches[best_i])
-        prefill_work = uncached * (1.0 + len(tokens) / 524288.0)
+                sticky_s = 0.50 * decayed
+            hysteresis_s = (1.50 * min(1.0, max_match / max(1, length))) if (has_warm_home and not is_warm_here) else 0.0
+            kv_s = 0.0
+            cap = r.soft_prompt_cap if r.soft_prompt_cap is not None else int(capacity * .55)
+            if length > cap:
+                kv_s += 8.0 * (length / max(1, cap)) ** 2
+            kv_waves = (r.in_flight_tokens + length) / max(1, capacity)
+            if kv_waves > .85:
+                kv_s += 12.0 * (kv_waves - .85) ** 2
+            return ttft_s + decode_s + sticky_s + hysteresis_s + kv_s, -m, r.in_flight_reqs, i
+
+        best_i, best = min(connected, key=score)
+        uncached = max(32, length - matches[best_i])
+        prefill_work = uncached * (1.0 + length / 524288.0)
         if hashes:
             self._record_hash(hashes[-1], best_i)
+        if matched_hash is not None and matches[best_i] < max_match and (not hashes or matched_hash != hashes[-1]):
+            self._record_hash(matched_hash, best_i)
         if best.sticky_ts > 0.0:
             best.sticky_work *= math.exp(-max(0.0, now - best.sticky_ts) / 180.0)
         best.sticky_ts = now
         best_batch = max(1, int((best.client.ready or {}).get('max_batch') or 24))
-        best.sticky_work += prefill_work / (10000.0 * best.prefill_weight) + (1.20 * (24.0 / best_batch) / best.decode_weight if cold else 0.0)
+        is_new_resident = not (matches[best_i] >= 256 and matches[best_i] >= max_match * .5)
+        best.sticky_work += prefill_work / prefill_rates[best_i] + (1.20 * (24.0 / best_batch) / best.decode_weight if is_new_resident else 0.0)
         best.in_flight_reqs += 1
-        best.in_flight_tokens += len(tokens)
+        best.in_flight_tokens += length
         best.in_flight_prefill_tokens += prefill_work
         self.on_prefill_start(best)
         return best, prefill_work

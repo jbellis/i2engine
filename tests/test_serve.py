@@ -659,36 +659,57 @@ def test_cold_continuous_vram_pressure():
 def test_warm_spillover_and_graduation():
     from types import SimpleNamespace
     from i2engine.serve import ReplicaEndpoint, ReplicaRouter
+    def client(cap, max_batch=24):
+        return SimpleNamespace(connected=True, ready={'max_context': 300000, 'gpu_kv_tokens': cap, 'max_batch': max_batch})
+    def warm_hashes(match_tokens, total_tokens):
+        # Build synthetic block hashes with a warm match at block (match_tokens // 32 - 1).
+        n_blocks = max(1, total_tokens // 32)
+        match_block = max(1, min(n_blocks, match_tokens // 32))
+        hashes = list(range(1, n_blocks + 1))
+        return hashes, hashes[match_block - 1]
     def choose(best_cap=100000, alt_cap=200000, best_tokens=90000, alt_tokens=0,
-               alt_reqs=0, best_soft=35000, alt_soft=None, length=40000):
-        def client(cap):
-            return SimpleNamespace(connected=True, ready={'max_context': 300000, 'gpu_kv_tokens': cap})
-        best = ReplicaEndpoint('best', client(best_cap), soft_prompt_cap=best_soft, in_flight_tokens=best_tokens)
-        alt = ReplicaEndpoint('alt', client(alt_cap), soft_prompt_cap=alt_soft, in_flight_tokens=alt_tokens, in_flight_reqs=alt_reqs)
+               best_reqs=0, alt_reqs=0, best_prefill=0.0, best_soft=35000, alt_soft=None,
+               length=40000, match_tokens=36000, best_batch=24, alt_batch=24):
+        best = ReplicaEndpoint('best', client(best_cap, best_batch), soft_prompt_cap=best_soft,
+                               in_flight_tokens=best_tokens, in_flight_reqs=best_reqs,
+                               in_flight_prefill_tokens=best_prefill)
+        alt = ReplicaEndpoint('alt', client(alt_cap, alt_batch), soft_prompt_cap=alt_soft,
+                              in_flight_tokens=alt_tokens, in_flight_reqs=alt_reqs)
         router = ReplicaRouter([best, alt])
-        router._record_hash(2, 0)
-        selected, work = router.select([0] * length, [1, 2])
-        return selected.name, work
-    # Graduation may use a non-idle full-size replica with sufficient headroom.
-    name, work = choose(alt_reqs=1)
+        hashes, mh = warm_hashes(match_tokens, length)
+        router._record_hash(mh, 0)
+        selected, work = router.select([0] * length, hashes)
+        return selected.name, work, router, mh
+
+    # Graduation off a small-KV replica works smoothly even when alt is non-idle.
+    name, work, _, _ = choose(alt_reqs=1)
     assert name == 'alt' and work == 40000 * (1 + 40000 / 524288)
-    # Idle equal-size replicas can drain a backlog regardless of cap.
-    assert choose(alt_cap=100000, best_soft=None)[0] == 'alt'
-    assert choose(best_tokens=85000)[0] == 'best'  # exactly 1.25 waves
-    assert choose(best_cap=200000, alt_cap=100000, best_tokens=220000)[0] == 'best'
-    assert choose(alt_tokens=120000)[0] == 'best'  # no immediate headroom
-    assert choose(alt_reqs=1, best_soft=None)[0] == 'best'
-    # Batch-queue oversubscription (in_flight_reqs > max_batch) also spills to an idle equal/larger replica.
-    c_small = SimpleNamespace(connected=True, ready={'max_context': 200000, 'gpu_kv_tokens': 110000, 'max_batch': 10})
-    c_big = SimpleNamespace(connected=True, ready={'max_context': 200000, 'gpu_kv_tokens': 512000, 'max_batch': 24})
-    ep_s = ReplicaEndpoint('small', c_small, soft_prompt_cap=36000, in_flight_reqs=11, in_flight_tokens=60000)
-    ep_b = ReplicaEndpoint('big', c_big, in_flight_reqs=0, in_flight_tokens=0)
+    # Long warm prompt stays sticky on a healthy home replica when reprefill outweighs contention.
+    assert choose(best_cap=500000, alt_cap=500000, best_tokens=120000, best_reqs=4,
+                  alt_reqs=0, best_soft=None, length=80000, match_tokens=76000)[0] == 'best'
+    # Moderate contention well below max_batch spills medium warm prompts to a busier-than-0 peer (no idle-only cliff).
+    assert choose(best_cap=500000, alt_cap=500000, best_tokens=60000, best_reqs=8,
+                  alt_reqs=2, best_soft=None, length=10000, match_tokens=8000)[0] == 'alt'
+    # Head-of-line prefill stall on home replica spills medium warm prompt to idle peer immediately.
+    assert choose(best_cap=500000, alt_cap=500000, best_tokens=100000, best_reqs=1,
+                  best_prefill=100000.0, alt_reqs=0, best_soft=None, length=16000, match_tokens=14000)[0] == 'alt'
+    # Short warm prompt can spill from an overloaded large replica onto an idle smaller replica if within cap.
+    assert choose(best_cap=500000, alt_cap=120000, best_tokens=200000, best_reqs=10,
+                  alt_reqs=0, best_soft=None, alt_soft=32768, length=8000, match_tokens=6000)[0] == 'alt'
+    # Spilling a shared prefix records matched_hash on the destination so subsequent fan-out sees both warm.
+    name, _, router, mh = choose(best_cap=500000, alt_cap=500000, best_tokens=40000, best_reqs=6,
+                                 alt_reqs=0, best_soft=None, length=8000, match_tokens=4096)
+    assert name == 'alt' and router.hash_to_replicas[mh] == {0, 1}
+    # Batch-queue oversubscription spills to a less-loaded replica.
+    ep_s = ReplicaEndpoint('small', client(110000, 10), soft_prompt_cap=36000, in_flight_reqs=11, in_flight_tokens=60000)
+    ep_b = ReplicaEndpoint('big', client(512000, 24), in_flight_reqs=0, in_flight_tokens=0)
     r_batch = ReplicaRouter([ep_s, ep_b])
-    r_batch._record_hash(2, 0)
-    assert r_batch.select([0] * 10000, [1, 2])[0] is ep_b
+    hashes, mh = warm_hashes(8000, 10000)
+    r_batch._record_hash(mh, 0)
+    assert r_batch.select([0] * 10000, hashes)[0] is ep_b
     # Cold routing scales per-request decode pressure by 24 / max_batch.
-    ep_s2 = ReplicaEndpoint('small', c_small, prefill_weight=1.0, decode_weight=1.0, in_flight_reqs=5)
-    ep_b2 = ReplicaEndpoint('big', c_big, prefill_weight=1.0, decode_weight=1.0, in_flight_reqs=8)
+    ep_s2 = ReplicaEndpoint('small', client(110000, 10), prefill_weight=1.0, decode_weight=1.0, in_flight_reqs=5)
+    ep_b2 = ReplicaEndpoint('big', client(512000, 24), prefill_weight=1.0, decode_weight=1.0, in_flight_reqs=8)
     assert ReplicaRouter([ep_s2, ep_b2]).select([0] * 2000, [])[0] is ep_b2
     # Large disk budgets cap auto-allocated disk_tail_slots at max(48, max_batch * 3) to favor KV blocks.
     from i2engine.serve import plan_disk_cache
@@ -696,6 +717,30 @@ def test_warm_spillover_and_graduation():
     plan_disk_cache(large_specs, '/unused', 200, free_disk_gib=400)
     assert large_specs[0]['disk_tail_slots'] == 72 and large_specs[1]['disk_tail_slots'] == 48
     assert large_specs[0]['disk_kv_gb'] > 85.0 and large_specs[1]['disk_kv_gb'] > 90.0
+
+
+def test_unified_router_blends_obs_prefill_rate():
+    from types import SimpleNamespace
+    from i2engine.serve import ReplicaEndpoint, ReplicaRouter
+    def client():
+        return SimpleNamespace(connected=True, ready={'max_context': 300000, 'gpu_kv_tokens': 500000, 'max_batch': 24})
+    def pick(obs_rate):
+        a = ReplicaEndpoint('a', client(), in_flight_reqs=5, obs_prefill_rate=obs_rate, prefill_samples=16)
+        b = ReplicaEndpoint('b', client(), in_flight_reqs=0, obs_prefill_rate=obs_rate, prefill_samples=16)
+        router = ReplicaRouter([a, b])
+        hashes = list(range(1, 30000 // 32 + 1))
+        router._record_hash(hashes[-1], 0)
+        return router.select([0] * 30000, hashes)[0].name
+    # Slow prefill (3k tok/s) -> 30k reprefill costs ~7.5s, beats 5-req contention (~6s) -> stays sticky.
+    assert pick(3000.0) == 'a'
+    # Fast prefill (20k tok/s) -> 30k reprefill costs ~1.8s, far less than 5-req contention (~6s) -> spills to idle b.
+    assert pick(20000.0) == 'b'
+    # Unmeasured peer inherits cluster scale so fast obs_prefill_rate on replica 0 doesn't bias against cold peer 1.
+    measured = ReplicaEndpoint('m', client(), obs_prefill_rate=20000.0, prefill_samples=16)
+    unmeasured = ReplicaEndpoint('u', client())
+    router = ReplicaRouter([measured, unmeasured])
+    rates = router._prefill_rates([(0, measured), (1, unmeasured)])
+    assert abs(rates[0] - rates[1]) / rates[0] < 0.25
 
 
 def test_engine_tree_size_forwarding():
