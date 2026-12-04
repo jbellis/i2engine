@@ -136,10 +136,12 @@ STATE_KEY = web.AppKey('state', _AppState)
 
 
 class EngineSubprocessManager:
-    def __init__(self, model_dir=MODEL_DIR, tp=2, devices='1,3', max_batch=24, max_context=131072, prefill_chunk=2048, gpu_mem_util=0.88, cpu_kv_gb=32, cpu_tail_slots=128, tree_size=5, executable=DEFAULT_EXECUTABLE, timeout=180, gpu_reserve_gb=None, name=None, speed_weight=1.0, prefill_weight=None, decode_weight=None, soft_prompt_cap=None, disk_kv_dir=None, disk_kv_gb=0.0, disk_tail_slots=0, speculative=None, draft_model_dir=None, gamma=None):
+    def __init__(self, model_dir=MODEL_DIR, tp=2, devices='1,3', max_batch=24, max_context=131072, prefill_chunk=2048, gpu_mem_util=0.88, cpu_kv_gb=32, cpu_tail_slots=128, tree_size=None, executable=DEFAULT_EXECUTABLE, timeout=180, gpu_reserve_gb=None, name=None, speed_weight=1.0, prefill_weight=None, decode_weight=None, soft_prompt_cap=None, disk_kv_dir=None, disk_kv_gb=0.0, disk_tail_slots=0, speculative=None, draft_model_dir=None, gamma=None):
         self.tempdir = tempfile.TemporaryDirectory(prefix='i2m-engine-')
         self.socket = str(Path(self.tempdir.name) / 'engine.sock')
-        self.args = [str(executable), '--serve', '--socket', self.socket, '--model', str(model_dir), '--tp', str(tp), '--devices', str(devices), '--max-batch', str(max_batch), '--max-context', str(max_context), '--prefill-chunk', str(prefill_chunk), '--gpu-mem-util', str(gpu_mem_util), '--cpu-kv-gb', str(cpu_kv_gb), '--cpu-tail-slots', str(cpu_tail_slots), '--tree-size', str(tree_size)]
+        self.args = [str(executable), '--serve', '--socket', self.socket, '--model', str(model_dir), '--tp', str(tp), '--devices', str(devices), '--max-batch', str(max_batch), '--max-context', str(max_context), '--prefill-chunk', str(prefill_chunk), '--gpu-mem-util', str(gpu_mem_util), '--cpu-kv-gb', str(cpu_kv_gb), '--cpu-tail-slots', str(cpu_tail_slots)]
+        if tree_size is not None:
+            self.args += ['--tree-size', str(tree_size)]
         if speculative is not None:
             self.args += ['--speculative', speculative]
         if draft_model_dir is not None:
@@ -967,7 +969,7 @@ def main():
     p.add_argument('--api-key')
     p.add_argument('--host', default='0.0.0.0')
     p.add_argument('--port', type=int, default=8000)
-    for name, typ, default in [('tp', int, 2), ('devices', str, '1,3'), ('max-batch', int, 24), ('max-context', int, 131072), ('prefill-chunk', int, 2048), ('gpu-mem-util', float, .88), ('cpu-kv-gb', float, 32), ('cpu-tail-slots', int, 128), ('tree-size', int, 5)]:
+    for name, typ, default in [('tp', int, 2), ('devices', str, '1,3'), ('max-batch', int, 24), ('max-context', int, 131072), ('prefill-chunk', int, 2048), ('gpu-mem-util', float, .88), ('cpu-kv-gb', float, 32), ('cpu-tail-slots', int, 128), ('tree-size', int, None)]:
         p.add_argument('--' + name, type=typ, default=default)
     a = p.parse_args()
     if a.speculative == 'dfly2' and not a.engine_socket:

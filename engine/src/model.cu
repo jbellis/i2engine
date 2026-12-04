@@ -1721,7 +1721,18 @@ GenMetrics run_coordinated_generation(
     int64_t total_accepted_steps = 0;
     int64_t total_accepted_tokens = 0;
 
-    if (workers[0]->spec_mode == SpecMode::DFly2) {
+    if (workers[0]->spec_mode == SpecMode::DFly2 && (tree_size != 1 || dfly2_env_tree_size() > 0)) {
+        const auto resolve_dfly2_k = [&](int A, int room) {
+            const int env_k = dfly2_env_tree_size();
+            const int gamma_cap = workers[0]->dfly2_gamma < 7 ? workers[0]->dfly2_gamma + 1 : 16;
+            const int target_k = std::min(gamma_cap, env_k > 0 ? env_k :
+                (A <= 2 ? (tail_tree_size > 0 ? tail_tree_size : (tree_size > 0 ? tree_size : 16))
+                        : (tree_size > 0 ? tree_size : 7)));
+            return std::max(2, std::min({target_k, 16, room, workers[0]->max_tokens / A}));
+        };
+        const auto resolve_dfly2_tau = [&](int A) {
+            return tree_tau > 0.0f ? tree_tau : (A == 1 ? 1.5f : 1.25f);
+        };
         std::vector<int32_t> active(B);
         std::iota(active.begin(), active.end(), 0);
         const char* dfly2_gpu_env=std::getenv("I2M_DFLY2_GPU_LOOP");
@@ -1750,10 +1761,8 @@ GenMetrics run_coordinated_generation(
                 for(int sid:active) {min_rem=std::min(min_rem,max_new_tokens-lengths[sid]);max_pos=std::max(max_pos,positions[sid]);}
                 const int room=workers[0]->max_seq_len-max_pos;
                 if(room<2 || workers[0]->max_tokens/A<2) break;
-                const int env_k=dfly2_env_tree_size();
-                const int target_k=env_k>0?env_k:(A<=2?16:7);
-                const int K=std::max(2,std::min({target_k,16,room,workers[0]->max_tokens/A}));
-                const float step_tau=A==1?1.5f:1.25f;
+                const int K=resolve_dfly2_k(A, room);
+                const float step_tau=resolve_dfly2_tau(A);
                 const int bucket=attention_kv_bucket(max_pos+K),edge=attention_kv_bucket_end(bucket);
                 const int max_step=std::min(8,K);
                 int chunk=std::max(1,std::min({workers[0]->gpu_chunk,std::max(1,min_rem/max_step),
@@ -1840,10 +1849,8 @@ GenMetrics run_coordinated_generation(
                 ++gm.decode_steps; total_accepted_steps+=A; total_accepted_tokens+=A;
                 continue;
             }
-            const int env_k=dfly2_env_tree_size();
-            const int target_k=env_k>0 ? env_k : (A<=2 ? 16 : 7);
             if(workers[0]->max_tokens/A<2) throw std::runtime_error("DFly2 tree exceeds token capacity");
-            const int K=std::max(2,std::min({target_k,16,room,workers[0]->max_tokens/A}));
+            const int K=resolve_dfly2_k(A, room);
             std::vector<std::vector<int32_t>> accepted(n_workers,std::vector<int32_t>(A));
             std::vector<std::vector<int32_t>> emitted(n_workers,std::vector<int32_t>(size_t(A)*K));
             run_all([&](int, Inkling2Worker* w) {
@@ -1863,7 +1870,7 @@ GenMetrics run_coordinated_generation(
                     view.l23_global_layer_idx=w->visit_global_idx[47]; view.max_blocks_per_seq=w->max_blocks_per_seq;
                     view.embed_w=w->embed_w; view.embed_norm_w=w->embed_norm_w; view.lm_head_w=w->lm_head_w;
                     view.local_vocab=w->weights.local_vocab; view.vocab_offset=w->weights.vocab_offset; view.unpadded_vocab=w->cfg.unpadded_vocab_size;
-                    w->dfly2_.draft_tree(A,K,w->d_dfly2_anchors,w->buf_dfly2_previous,w->d_dfly2_slots,w->d_dfly2_lengths,view,w->d_tree_tokens,w->d_tree_parent,w->d_tree_depth,w->cublas,w->stream,w->comm,A==1?1.5f:1.25f);
+                    w->dfly2_.draft_tree(A,K,w->d_dfly2_anchors,w->buf_dfly2_previous,w->d_dfly2_slots,w->d_dfly2_lengths,view,w->d_tree_tokens,w->d_tree_parent,w->d_tree_depth,w->cublas,w->stream,w->comm,resolve_dfly2_tau(A));
                 }
                 if(w->prof.enabled) { CUDA_CHECK(cudaEventRecord(stop,w->stream)); CUDA_CHECK(cudaEventSynchronize(stop)); float ms=0; CUDA_CHECK(cudaEventElapsedTime(&ms,start,stop)); if(w->spec_mode == SpecMode::DFly2) w->prof.dfly2_draft_ms+=ms; CUDA_CHECK(cudaEventDestroy(start)); CUDA_CHECK(cudaEventDestroy(stop)); }
                 launch_build_tree_meta(w->d_tree_parent,w->d_tree_mask,w->d_tree_lag,A,K,w->stream);

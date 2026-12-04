@@ -338,7 +338,7 @@ struct Inkling2Worker {
     GenMetrics generate_batch(
         const std::vector<BenchPrompt>& prompts,
         int max_new_tokens,
-        int tree_size = 8, int tail_tree_size = 16, float tree_tau = 1.0f);
+        int tree_size = 0, int tail_tree_size = 0, float tree_tau = 0.0f);
 
 private:
     template <typename T>
@@ -374,7 +374,7 @@ GenMetrics generate_batch_tp2(
     Inkling2Worker& w1,
     const std::vector<BenchPrompt>& prompts,
     int max_new_tokens,
-    int tree_size = 8, int tail_tree_size = 16, float tree_tau = 1.0f,
+    int tree_size = 0, int tail_tree_size = 0, float tree_tau = 0.0f,
     Inkling2Worker* dp0 = nullptr, Inkling2Worker* dp1 = nullptr);
 
 // Multi-GPU independent DP=2 generation (splits 8 prompts 4+4 across 2 workers).
@@ -383,6 +383,6 @@ GenMetrics generate_batch_dp2(
     Inkling2Worker& w1,
     const std::vector<BenchPrompt>& prompts,
     int max_new_tokens,
-    int tree_size = 8, int tail_tree_size = 16, float tree_tau = 1.0f);
+    int tree_size = 0, int tail_tree_size = 0, float tree_tau = 0.0f);
 
 } // namespace i2m

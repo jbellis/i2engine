@@ -60,9 +60,9 @@ int main(int argc, char** argv) {
     int dev0 = 0, dev1 = 1, dev2 = 2, dev3 = 0;
     int het_split = 7, pair2_tree_size = 0;
     int max_tokens = 512;
-    int tree_size = 5;
-    int tail_tree_size = 16;
-    float tree_tau = 1.0f;
+    int tree_size = 0;
+    int tail_tree_size = 0;
+    float tree_tau = 0.0f;
     bool gpu_loop = true;
     int gpu_chunk = 8;
     int warmup = 1;
@@ -124,7 +124,7 @@ int main(int argc, char** argv) {
             else { std::cerr << "--speculative expects none or dfly2\n"; return 2; }
         }
         else if (a == "--draft-model-dir") draft_model_dir=next();
-        else if (a == "--gamma") dfly2_gamma=std::clamp(std::stoi(next()),1,7);
+        else if (a == "--gamma") dfly2_gamma=std::stoi(next());
         else if (a == "--dump-out") dump_out = next();
         else if (a == "--also-long0") also_long0_check = true;
         else if (a == "--profile") profile = true;
@@ -134,6 +134,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (dfly2_gamma < 1 || dfly2_gamma > 7) { std::cerr << "Invalid gamma (expected 1..7)\n"; return 2; }
     if (spec_mode == i2m::SpecMode::DFly2) {
         if(draft_model_dir.empty()) { try { draft_model_dir=i2m::resolve_dfly2_model_dir(model_dir); } catch (const std::exception& e) { std::cerr << e.what() << "\n"; return 2; } }
         if(mode!="single" && mode!="tp2") { std::cerr << "DFly2 requires --mode single or tp2\n"; return 2; }
@@ -141,7 +142,7 @@ int main(int argc, char** argv) {
     if (gpu_chunk < 1 || gpu_chunk > 16) { std::cerr << "Invalid gpu chunk\n"; return 2; }
     if ((ar_blocks != 16 && ar_blocks != 24 && ar_blocks != 32) || (short_splits != 0 && short_splits != 3 && short_splits != 4) || tail_max_a < 0) { std::cerr << "Invalid short splits or tail threshold\n"; return 2; }
     if (dp_prefill == "1" && mode != "tp2") throw std::runtime_error("--dp-prefill requires --mode tp2");
-    if ((tree_size != 1 && (tree_size < 2 || tree_size > 16)) || tail_tree_size < 2 || tail_tree_size > 16 || !std::isfinite(tree_tau) || tree_tau <= 0) { std::cerr << "Invalid tree size or temperature\n"; return 2; }
+    if ((tree_size < 0 || tree_size > 16) || (tail_tree_size != 0 && (tail_tree_size < 2 || tail_tree_size > 16)) || (tree_tau != 0.0f && (!std::isfinite(tree_tau) || tree_tau <= 0.0f))) { std::cerr << "Invalid tree size or temperature\n"; return 2; }
 
 
     auto suite = i2m::load_bench_prompts(prompts_path);

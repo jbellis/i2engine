@@ -90,7 +90,6 @@ ServerConfig parse_server_args(int argc, char** argv) {
         else if (arg == "--tree-tau") c.tree_tau = parse_float(value);
         else throw std::runtime_error("unknown server argument: " + arg);
     }
-    if (c.tree_size == 0) c.tree_size = 5;
     if (c.speculative != "dfly2" && c.speculative != "none") throw std::runtime_error("invalid speculative mode");
     if (c.speculative == "dfly2" && (c.gamma < 1 || c.gamma > 7)) throw std::runtime_error("invalid linear draft configuration");
     if (c.speculative == "none") c.tree_size = 1;
@@ -103,7 +102,7 @@ ServerConfig parse_server_args(int argc, char** argv) {
         c.disk_kv_gb < 0 || c.disk_tail_slots < 0 ||
         double(c.disk_kv_gb)*1073741824.0 >= double(std::numeric_limits<size_t>::max()) ||
         ((c.disk_kv_gb > 0 || c.disk_tail_slots > 0) && c.disk_kv_dir.empty()) ||
-        c.tree_size < 1 || c.tree_size > 16 || c.tree_tau <= 0)
+        c.tree_size < 0 || c.tree_size > 8 || c.tree_tau <= 0)
         throw std::runtime_error("invalid server configuration");
     return c;
 }
@@ -755,6 +754,7 @@ int run_server(const ServerConfig& config) {
                     const char* fixed = std::getenv("I2M_DFLY2_SERVE_FIXED_K");
                     int fixed_k = fixed ? std::atoi(fixed) : 0;
                     int dfly_k = fixed_k > 0 ? fixed_k
+                               : config.tree_size > 0 ? config.tree_size
                                : (config.devices.size() > 1 ? (active_dec <= 2 ? 7 : 6)
                                                             : (active_dec <= 6 ? 8 : active_dec <= 16 ? 7 : 6));
                     tree = std::min(config.gamma + 1, dfly_k);
@@ -768,7 +768,7 @@ int run_server(const ServerConfig& config) {
                 float serving_tau=config.tree_tau;
                 if(spec_mode==SpecMode::DFly2) {
                     const char* override_tau=std::getenv("I2M_DFLY2_SERVE_TAU");
-                    serving_tau=override_tau ? parse_float(override_tau) : 1.0f;
+                    serving_tau=override_tau ? parse_float(override_tau) : config.tree_tau;
                     if(serving_tau<=0.f) throw std::runtime_error("invalid I2M_DFLY2_SERVE_TAU");
                 }
                 float dec_ms = 0.0f;

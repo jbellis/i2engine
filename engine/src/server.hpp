@@ -22,7 +22,7 @@ struct ServerConfig {
     std::string speculative = "dfly2";
     std::string draft_model_dir;
     int gamma = 7;
-    int tree_size = 5;
+    int tree_size = 0;
     float tree_tau = 1.0f;
 };
 

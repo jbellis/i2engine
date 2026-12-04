@@ -335,7 +335,7 @@ __global__ void verify_kernel(int gamma, int local_vocab, int vocab,
             float x = logit_at(logits, peer, row, d, local_vocab, raw);
             double p = (x > cutoff || (x == cutoff && d <= tie_id)) ? exp(double(x - mx) / temp[b]) / nucleus : 0;
             float q = draft_prob(topids, topq, b * gamma + k, d);
-            if (q > 0 && rng_u01(seeds[b], steps[b], k) < p / q) {
+            if (q > 0 && rng_u01(seeds[b], steps[b], 32 + k) < p / q) {
                 emitted[b * (gamma + 1) + accepted++] = d;
                 continue;
             }

@@ -686,3 +686,18 @@ def test_warm_spillover_and_graduation():
     plan_disk_cache(large_specs, '/unused', 200, free_disk_gib=400)
     assert large_specs[0]['disk_tail_slots'] == 72 and large_specs[1]['disk_tail_slots'] == 48
     assert large_specs[0]['disk_kv_gb'] > 85.0 and large_specs[1]['disk_kv_gb'] > 90.0
+
+
+def test_engine_tree_size_forwarding():
+    from i2engine.serve import EngineSubprocessManager
+
+    for value in (None, 1, 6):
+        manager = EngineSubprocessManager(tree_size=value)
+        try:
+            if value is None:
+                assert '--tree-size' not in manager.args
+            else:
+                index = manager.args.index('--tree-size')
+                assert manager.args[index + 1] == str(value)
+        finally:
+            manager.tempdir.cleanup()
