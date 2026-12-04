@@ -1,4 +1,5 @@
 #include "dspark_kernels.cuh"
+#include "fp4_fp8_ptx.cuh"
 
 #include <cmath>
 #include <climits>
@@ -174,7 +175,7 @@ __global__ void dspark_qk_norm_rope_kernel(
 
 __global__ void dspark_qkv_packed_kernel(
     const __nv_bfloat16* __restrict__ packed, __nv_bfloat16* __restrict__ Q,
-    const int32_t* seq_ids, __nv_bfloat16* kc, __nv_bfloat16* vc, int stride, bool ring,
+    const int32_t* seq_ids, uint8_t* kc, uint8_t* vc, int stride, bool ring,
     const __nv_bfloat16* __restrict__ q_gamma,
     const __nv_bfloat16* __restrict__ k_gamma,
     const int32_t* __restrict__ positions,
@@ -182,7 +183,7 @@ __global__ void dspark_qkv_packed_kernel(
     int nkv,
     int head_dim,
     float rope_theta,
-    float eps, __nv_bfloat16* pool, const int32_t* table, int blocks, int layer) {
+    float eps, uint8_t* pool, const int32_t* table, int blocks, int layer) {
     const int t = blockIdx.x;
     const int h = blockIdx.y;
     const bool is_q = (h < nq);
@@ -191,16 +192,30 @@ __global__ void dspark_qkv_packed_kernel(
     const __nv_bfloat16* ptr = packed + static_cast<int64_t>(t)*row_width + (is_q ? local_h*head_dim : (nq+local_h)*head_dim);
     int posi = positions[t];
     int64_t dst = ((static_cast<int64_t>(seq_ids[t])*stride + (ring ? posi%stride : posi))*nkv+local_h)*head_dim;
-    __nv_bfloat16* kd = nullptr; __nv_bfloat16* vd = nullptr;
+    uint8_t* kd = nullptr; uint8_t* vd = nullptr;
     if (!is_q) {
         if (layer >= 0) {
             int blk = table[size_t(seq_ids[t])*blocks + posi/32];
             size_t off = ((size_t(blk)*18 + layer*2)*32 + posi%32)*nkv*head_dim + local_h*head_dim;
-            kd = pool + off; vd = kd + size_t(32)*nkv*head_dim;
-        } else { kd = kc+dst; vd = vc+dst; }
+            {
+                kd = pool + off;
+                vd = pool + off + size_t(32)*nkv*head_dim;
+            }
+        } else {
+            kd = kc + dst;
+            vd = vc + dst;
+        }
     }
-    __nv_bfloat16* output = is_q ? Q+(static_cast<int64_t>(t)*nq+local_h)*head_dim : kd;
-    if (!is_q && threadIdx.x < head_dim/8) reinterpret_cast<int4*>(vd)[threadIdx.x] = reinterpret_cast<const int4*>(packed+static_cast<int64_t>(t)*row_width+(nq+nkv+local_h)*head_dim)[threadIdx.x];
+    __nv_bfloat16* output = is_q ? Q+(static_cast<int64_t>(t)*nq+local_h)*head_dim : nullptr;
+    if (!is_q) {
+        const auto* vin = packed+static_cast<int64_t>(t)*row_width+(nq+nkv+local_h)*head_dim;
+        {
+            int d = threadIdx.x, half = head_dim / 2;
+            auto* v = reinterpret_cast<uint8_t*>(vd);
+            v[d] = quantize_f32_to_fp8_e4m3(__bfloat162float(vin[d]));
+            v[d+half] = quantize_f32_to_fp8_e4m3(__bfloat162float(vin[d+half]));
+        }
+    }
     const __nv_bfloat16* gamma = is_q ? q_gamma : k_gamma;
     const int half = head_dim >> 1; // 64
     const int d = threadIdx.x;      // 0..63 (64 threads per block)
@@ -228,8 +243,16 @@ __global__ void dspark_qkv_packed_kernel(
     float c, s;
     __sincosf(angle, &s, &c);
 
-    output[d] = __float2bfloat16_rn(n1 * c - n2 * s);
-    output[d + half] = __float2bfloat16_rn(n2 * c + n1 * s);
+    {
+        if (!is_q) {
+            auto* out8 = reinterpret_cast<uint8_t*>(kd);
+            out8[d] = quantize_f32_to_fp8_e4m3(n1 * c - n2 * s);
+            out8[d+half] = quantize_f32_to_fp8_e4m3(n2 * c + n1 * s);
+        } else {
+            output[d] = __float2bfloat16_rn(n1 * c - n2 * s);
+            output[d+half] = __float2bfloat16_rn(n2 * c + n1 * s);
+        }
+    }
 }
 
 __global__ void dspark_ctx_kv_store_kernel(
@@ -238,8 +261,8 @@ __global__ void dspark_ctx_kv_store_kernel(
     const __nv_bfloat16* __restrict__ k_gamma,
     const int32_t* __restrict__ seq_ids,
     const int32_t* __restrict__ positions,
-    __nv_bfloat16* __restrict__ k_cache,
-    __nv_bfloat16* __restrict__ v_cache,
+    uint8_t* __restrict__ k_cache,
+    uint8_t* __restrict__ v_cache,
     int nkv,
     int head_dim,
     int kv_stride,
@@ -255,8 +278,8 @@ __global__ void dspark_ctx_kv_store_kernel(
     const __nv_bfloat16* kin = K_in + (static_cast<int64_t>(t) * nkv + h) * head_dim;
     const __nv_bfloat16* vin = V_in + (static_cast<int64_t>(t) * nkv + h) * head_dim;
     int64_t dst_off = ((static_cast<int64_t>(seq) * kv_stride + cache_pos) * nkv + h) * head_dim;
-    __nv_bfloat16* kdst = k_cache + dst_off;
-    __nv_bfloat16* vdst = v_cache + dst_off;
+    uint8_t* kdst = k_cache + dst_off;
+    uint8_t* vdst = v_cache + dst_off;
 
     const int half = head_dim >> 1;
     const int d = threadIdx.x; // 0..63
@@ -280,10 +303,10 @@ __global__ void dspark_ctx_kv_store_kernel(
     float c, s;
     __sincosf(angle, &s, &c);
 
-    kdst[d] = __float2bfloat16_rn(n1 * c - n2 * s);
-    kdst[d + half] = __float2bfloat16_rn(n2 * c + n1 * s);
-    vdst[d] = vin[d];
-    vdst[d + half] = vin[d + half];
+    kdst[d] = quantize_f32_to_fp8_e4m3(n1 * c - n2 * s);
+    kdst[d + half] = quantize_f32_to_fp8_e4m3(n2 * c + n1 * s);
+    vdst[d] = quantize_f32_to_fp8_e4m3(__bfloat162float(vin[d]));
+    vdst[d + half] = quantize_f32_to_fp8_e4m3(__bfloat162float(vin[d + half]));
 }
 
 __global__ void dspark_ctx_packed_kernel(
@@ -291,14 +314,14 @@ __global__ void dspark_ctx_packed_kernel(
     const __nv_bfloat16* __restrict__ k_gamma,
     const int32_t* __restrict__ seq_ids,
     const int32_t* __restrict__ positions,
-    __nv_bfloat16* __restrict__ k_cache,
-    __nv_bfloat16* __restrict__ v_cache,
+    uint8_t* __restrict__ k_cache,
+    uint8_t* __restrict__ v_cache,
     int nkv,
     int head_dim,
     int kv_stride,
     bool is_ring,
     float rope_theta,
-    float eps, __nv_bfloat16* pool, const int32_t* table, int blocks, int layer, const int32_t* seq_end_pos) {
+    float eps, uint8_t* pool, const int32_t* table, int blocks, int layer, const int32_t* seq_end_pos) {
     const int t = blockIdx.x;
     const int h = blockIdx.y;
     const int seq = seq_ids[t];
@@ -310,12 +333,18 @@ __global__ void dspark_ctx_packed_kernel(
     const __nv_bfloat16* kin = packed + (static_cast<int64_t>(t) * 2 * nkv + h) * head_dim;
     const __nv_bfloat16* vin = packed + (static_cast<int64_t>(t) * 2 * nkv + nkv + h) * head_dim;
     int64_t dst_off = ((static_cast<int64_t>(seq) * kv_stride + cache_pos) * nkv + h) * head_dim;
-    __nv_bfloat16* kdst; __nv_bfloat16* vdst;
+    uint8_t* kdst; uint8_t* vdst;
     if (layer >= 0) {
         int blk = table[size_t(seq)*blocks + pos/32];
         size_t off = ((size_t(blk)*18 + layer*2)*32 + pos%32)*nkv*head_dim + h*head_dim;
-        kdst = pool + off; vdst = kdst + size_t(32)*nkv*head_dim;
-    } else { kdst = k_cache + dst_off; vdst = v_cache + dst_off; }
+        {
+            kdst = pool + off;
+            vdst = pool + off + size_t(32)*nkv*head_dim;
+        }
+    } else {
+        kdst = k_cache + dst_off;
+        vdst = v_cache + dst_off;
+    }
 
     const int half = head_dim >> 1;
     const int d = threadIdx.x; // 0..63
@@ -339,9 +368,13 @@ __global__ void dspark_ctx_packed_kernel(
     float c, s;
     __sincosf(angle, &s, &c);
 
-    kdst[d] = __float2bfloat16_rn(n1 * c - n2 * s);
-    kdst[d + half] = __float2bfloat16_rn(n2 * c + n1 * s);
-    if (d < head_dim / 8) reinterpret_cast<int4*>(vdst)[d] = reinterpret_cast<const int4*>(vin)[d];
+    {
+        auto* k = reinterpret_cast<uint8_t*>(kdst); auto* v = reinterpret_cast<uint8_t*>(vdst);
+        k[d] = quantize_f32_to_fp8_e4m3(n1 * c - n2 * s);
+        k[d+half] = quantize_f32_to_fp8_e4m3(n2 * c + n1 * s);
+        v[d] = quantize_f32_to_fp8_e4m3(__bfloat162float(vin[d]));
+        v[d+half] = quantize_f32_to_fp8_e4m3(__bfloat162float(vin[d+half]));
+    }
 }
 
 __global__ void dspark_self_kv_store_kernel(
@@ -349,8 +382,8 @@ __global__ void dspark_self_kv_store_kernel(
     const __nv_bfloat16* __restrict__ V_in,
     const int32_t* __restrict__ seq_ids,
     const int32_t* __restrict__ positions,
-    __nv_bfloat16* __restrict__ k_cache,
-    __nv_bfloat16* __restrict__ v_cache,
+    uint8_t* __restrict__ k_cache,
+    uint8_t* __restrict__ v_cache,
     int nkv,
     int head_dim,
     int kv_stride,
@@ -361,16 +394,16 @@ __global__ void dspark_self_kv_store_kernel(
     const int pos = positions[t];
     const int cache_pos = is_ring ? (pos % kv_stride) : pos;
 
-    const int4* kin = reinterpret_cast<const int4*>(K_in + (static_cast<int64_t>(t) * nkv + h) * head_dim);
-    const int4* vin = reinterpret_cast<const int4*>(V_in + (static_cast<int64_t>(t) * nkv + h) * head_dim);
     int64_t dst_off = ((static_cast<int64_t>(seq) * kv_stride + cache_pos) * nkv + h) * head_dim;
-    int4* kdst = reinterpret_cast<int4*>(k_cache + dst_off);
-    int4* vdst = reinterpret_cast<int4*>(v_cache + dst_off);
-
-    int d = threadIdx.x; // 16 threads handle 128 BF16 = 16 int4
-    if (d < (head_dim >> 3)) {
-        kdst[d] = kin[d];
-        vdst[d] = vin[d];
+    int64_t src_off = (static_cast<int64_t>(t) * nkv + h) * head_dim;
+    int d = threadIdx.x;
+    {
+        auto* kdst = reinterpret_cast<uint8_t*>(k_cache) + dst_off;
+        auto* vdst = reinterpret_cast<uint8_t*>(v_cache) + dst_off;
+        for (int i = d; i < head_dim; i += blockDim.x) {
+            kdst[i] = quantize_f32_to_fp8_e4m3(__bfloat162float(K_in[src_off+i]));
+            vdst[i] = quantize_f32_to_fp8_e4m3(__bfloat162float(V_in[src_off+i]));
+        }
     }
 }
 
@@ -536,7 +569,7 @@ void launch_dspark_qk_norm_rope(
 void launch_dspark_ctx_kv_store(
     const __nv_bfloat16* K_in, const __nv_bfloat16* V_in, const __nv_bfloat16* k_norm_ctx_gamma,
     const int32_t* seq_ids, const int32_t* positions,
-    __nv_bfloat16* k_cache, __nv_bfloat16* v_cache,
+    uint8_t* k_cache, uint8_t* v_cache,
     int T, int nkv, int head_dim, int kv_stride, bool is_ring, float rope_theta, float eps,
     cudaStream_t stream) {
     if (T <= 0) return;
@@ -549,12 +582,11 @@ void launch_dspark_ctx_kv_store(
 void launch_dspark_self_kv_store(
     const __nv_bfloat16* K_in, const __nv_bfloat16* V_in,
     const int32_t* seq_ids, const int32_t* positions,
-    __nv_bfloat16* k_cache, __nv_bfloat16* v_cache,
+    uint8_t* k_cache, uint8_t* v_cache,
     int T, int nkv, int head_dim, int kv_stride, bool is_ring, cudaStream_t stream) {
     if (T <= 0) return;
     dim3 grid(T, nkv);
-    dspark_self_kv_store_kernel<<<grid, 32, 0, stream>>>(
-        K_in, V_in, seq_ids, positions, k_cache, v_cache, nkv, head_dim, kv_stride, is_ring);
+    dspark_self_kv_store_kernel<<<grid, 32, 0, stream>>>(K_in, V_in, seq_ids, positions, k_cache, v_cache, nkv, head_dim, kv_stride, is_ring);
 }
 
 void launch_dspark_silu_mul(
@@ -591,11 +623,15 @@ void launch_dspark_markov_build_ctx_in(
         head_hidden, f_rnn, ctx_in, sample_hidden, B, block_size, H);
 }
 
-void launch_dspark_qkv_packed(const __nv_bfloat16* p, __nv_bfloat16* q, const __nv_bfloat16* qg, const __nv_bfloat16* kg, const int32_t* seq, const int32_t* pos, __nv_bfloat16* kc, __nv_bfloat16* vc, int T, int nq, int nkv, int dim, int stride, bool ring, float theta, float eps, __nv_bfloat16* pool, const int32_t* table, int blocks, int layer, cudaStream_t stream) {
- if(T>0) dspark_qkv_packed_kernel<<<dim3(T,nq+nkv),dim/2,0,stream>>>(p,q,seq,kc,vc,stride,ring,qg,kg,pos,nq,nkv,dim,theta,eps,pool,table,blocks,layer);
+void launch_dspark_qkv_packed(const __nv_bfloat16* p, __nv_bfloat16* q, const __nv_bfloat16* qg, const __nv_bfloat16* kg, const int32_t* seq, const int32_t* pos, uint8_t* kc, uint8_t* vc, int T, int nq, int nkv, int dim, int stride, bool ring, float theta, float eps, uint8_t* pool, const int32_t* table, int blocks, int layer, cudaStream_t stream) {
+ if(T>0) {
+  dspark_qkv_packed_kernel<<<dim3(T,nq+nkv),dim/2,0,stream>>>(p,q,seq,kc,vc,stride,ring,qg,kg,pos,nq,nkv,dim,theta,eps,pool,table,blocks,layer);
+ }
 }
-void launch_dspark_ctx_packed(const __nv_bfloat16* p, const __nv_bfloat16* kg, const int32_t* seq, const int32_t* pos, __nv_bfloat16* kc, __nv_bfloat16* vc, int T, int nkv, int dim, int stride, bool ring, float theta, float eps, __nv_bfloat16* pool, const int32_t* table, int blocks, int layer, const int32_t* seq_end_pos, cudaStream_t stream) {
- if(T>0) dspark_ctx_packed_kernel<<<dim3(T,nkv),dim/2,0,stream>>>(p,kg,seq,pos,kc,vc,nkv,dim,stride,ring,theta,eps,pool,table,blocks,layer,seq_end_pos);
+void launch_dspark_ctx_packed(const __nv_bfloat16* p, const __nv_bfloat16* kg, const int32_t* seq, const int32_t* pos, uint8_t* kc, uint8_t* vc, int T, int nkv, int dim, int stride, bool ring, float theta, float eps, uint8_t* pool, const int32_t* table, int blocks, int layer, const int32_t* seq_end_pos, cudaStream_t stream) {
+ if(T>0) {
+  dspark_ctx_packed_kernel<<<dim3(T,nkv),dim/2,0,stream>>>(p,kg,seq,pos,kc,vc,nkv,dim,stride,ring,theta,eps,pool,table,blocks,layer,seq_end_pos);
+ }
 }
 void launch_dspark_silu_packed(const __nv_bfloat16* p, __nv_bfloat16* out, int T, int inter, cudaStream_t stream) {
  if(T>0) dspark_silu_packed_kernel<<<dim3(T,(inter/8+255)/256),256,0,stream>>>(p,out,inter);

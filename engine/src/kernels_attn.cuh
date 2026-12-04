@@ -7,7 +7,8 @@
 namespace i2m {
 // Cache must retain every key visible to every query until this launch completes.
 struct AttentionParams {
-    const __nv_bfloat16 *q, *r, *rel_proj, *gate, *sink, *k_cache, *v_cache;
+    const __nv_bfloat16 *q, *r, *rel_proj, *gate, *sink;
+    const uint8_t *k_cache, *v_cache;
     __nv_bfloat16* out;
     const int *cu_seqlens_q, *seq_ids, *start_pos;
     int batch, max_q_len, local_q_heads, local_kv_heads, kv_stride;
@@ -15,10 +16,12 @@ struct AttentionParams {
     int sm_count = 0;
     size_t ws_bytes = 0;
     bool is_local, is_ring;
-    const __nv_bfloat16* global_kv_pool = nullptr;
+    float kv_k_inv_scale = 1.0f;
+    float kv_v_inv_scale = 1.0f;
+    const uint8_t* global_kv_pool = nullptr;
     const int32_t* block_table = nullptr;
     int max_blocks_per_seq = 0, global_layer_idx = -1;
-    const __nv_bfloat16 *k_cur = nullptr, *v_cur = nullptr;
+    const uint8_t *k_cur = nullptr, *v_cur = nullptr;
     const uint32_t* tree_mask = nullptr;
     const int32_t* tree_depth = nullptr;
 };

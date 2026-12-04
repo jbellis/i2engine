@@ -1,4 +1,5 @@
 #include "model.hpp"
+#include "fp4_fp8_ptx.cuh"
 #include "sampling_math.hpp"
 
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
 
 namespace i2m {
 
@@ -220,29 +222,31 @@ __global__ void sconv_prefill_kernel(
     }
 }
 
-__device__ __forceinline__ bf16* kv_store_address(bf16* cache, bf16* pool, const int32_t* table, int blocks, int layer, int seq, int pos, int heads, int head, int col, bool value) {
+__device__ __forceinline__ uint8_t* kv_store_address_fp8(uint8_t* cache, uint8_t* pool, const int32_t* table, int blocks, int layer, int seq, int pos, int heads, int head, int col, bool value) {
     if (layer >= 0) {
-        int blk = table[size_t(seq)*blocks + pos/32];
-        return pool + ((size_t(blk)*18 + layer*2 + int(value))*32 + pos%32)*heads*128 + head*128 + col;
+        int blk=table[size_t(seq)*blocks+pos/32];
+        return reinterpret_cast<uint8_t*>(pool)+((size_t(blk)*18+layer*2+int(value))*32+pos%32)*heads*128+head*128+col;
     }
-    return cache + ((size_t(seq)*Inkling2Worker::kLocalKvStride + pos%Inkling2Worker::kLocalKvStride)*heads+head)*128+col;
+    return reinterpret_cast<uint8_t*>(cache)+((size_t(seq)*Inkling2Worker::kLocalKvStride+pos%Inkling2Worker::kLocalKvStride)*heads+head)*128+col;
 }
 
-__global__ void commit_local_kv_ring_kernel(const bf16* k, const bf16* v, bf16* kc, bf16* vc, const int32_t* cu, const int32_t* ids, const int32_t* starts, int dim) {
+__global__ void commit_local_kv_ring_kernel(const uint8_t* k, const uint8_t* v, uint8_t* kc, uint8_t* vc, const int32_t* cu, const int32_t* ids, const int32_t* starts, int dim) {
     int b=blockIdx.x, len=cu[b+1]-cu[b], begin=cu[b];
     int qi0=max(0,len-Inkling2Worker::kLocalKvStride);
     int count=min(len,Inkling2Worker::kLocalKvStride);
     int r0=(starts[b]+qi0)%Inkling2Worker::kLocalKvStride;
-    int width=dim%8 == 0 ? dim/8 : dim;
+    int width=dim%16 == 0 ? dim/16 : dim;
     for (size_t i=size_t(blockIdx.y)*blockDim.x+threadIdx.x; i<size_t(count)*width; i+=size_t(gridDim.y)*blockDim.x) {
         int token=int(i/width), c=int(i%width), slot=r0+token;
         if (slot>=Inkling2Worker::kLocalKvStride) slot-=Inkling2Worker::kLocalKvStride;
         size_t dst=(size_t(ids[b])*Inkling2Worker::kLocalKvStride+slot)*dim;
         size_t src=size_t(begin+qi0+token)*dim;
-        if (dim%8 == 0) {
-            reinterpret_cast<uint4*>(kc+dst)[c]=reinterpret_cast<const uint4*>(k+src)[c];
-            reinterpret_cast<uint4*>(vc+dst)[c]=reinterpret_cast<const uint4*>(v+src)[c];
-        } else { kc[dst+c]=k[src+c]; vc[dst+c]=v[src+c]; }
+        {
+            auto *kd=reinterpret_cast<uint8_t*>(kc), *vd=reinterpret_cast<uint8_t*>(vc);
+            auto *ks=reinterpret_cast<const uint8_t*>(k), *vs=reinterpret_cast<const uint8_t*>(v);
+            if (dim%16 == 0) { reinterpret_cast<uint4*>(kd+dst)[c]=reinterpret_cast<const uint4*>(ks+src)[c]; reinterpret_cast<uint4*>(vd+dst)[c]=reinterpret_cast<const uint4*>(vs+src)[c]; }
+            else { kd[dst+c]=ks[src+c]; vd[dst+c]=vs[src+c]; }
+        }
     }
 }
 __global__ void seq_max_positions(const int32_t* ids,const int32_t* pos,int T,int32_t* maxpos) {
@@ -251,9 +255,9 @@ __global__ void seq_max_positions(const int32_t* ids,const int32_t* pos,int T,in
 }
 
 // Decode/tree path: convolve and normalize one head before storing it.
-__global__ void sconv_kv_store_fused_kernel(const bf16* k,const bf16* v,const bf16* kw,const bf16* vw,bf16* kh,bf16* vh,const int32_t* cu,const int32_t* ids,const int32_t* starts,const int32_t* positions,const int16_t* lag,bf16* kc,bf16* vc,int heads,int hs,int xs,bool dyn,bool verify,bf16* pool,const int32_t* table,int blocks,int layer) {
+__global__ void sconv_kv_store_fused_kernel(const bf16* k,const bf16* v,const bf16* kw,const bf16* vw,bf16* kh,bf16* vh,const int32_t* cu,const int32_t* ids,const int32_t* starts,const int32_t* positions,const int16_t* lag,uint8_t* kc,uint8_t* vc,int heads,int hs,int xs,bool dyn,bool verify,uint8_t* pool,const int32_t* table,int blocks,int layer) {
  int b=blockIdx.x,h2=blockIdx.y,isv=h2>=heads,head=h2%heads,j=threadIdx.x,C=heads*128,c=head*128+j,begin=cu[b],len=cu[b+1]-begin,seq=ids[b],pos0=starts[b];
- const bf16* x=isv?v:k;const bf16* w=isv?vw:kw;bf16* hist=isv?vh:kh;bf16* cache=isv?vc:kc;float sw[4],h[3]={};
+ const bf16* x=isv?v:k;const bf16* w=isv?vw:kw;bf16* hist=isv?vh:kh;uint8_t* cache=isv?vc:kc;float sw[4],h[3]={};
  for(int l=0;l<4;l++)sw[l]=__bfloat162float(w[dyn?l*C+c:c*4+3-l]);
  for(int l=1;l<=3;l++)if(pos0>=l)h[l-1]=__bfloat162float(hist[(size_t(seq)*hs+(pos0-l)%Inkling2Worker::kSconvRing)*C+c]);
  __shared__ float sm[4];
@@ -263,18 +267,19 @@ __global__ void sconv_kv_store_fused_kernel(const bf16* k,const bf16* v,const bf
   float z;if(verify){z=0.f;z+=ww[0]*x0;for(int l=0;l<3;l++)if(lag?(lag[t*3+l]>=0||pos0+lag[t*3+l]>=0):pos>=l+1)z+=ww[l+1]*hh[l];z=(z+x0)*(dyn?1.f/3.f:0.4472135955f);}else z=(ww[0]*x0+ww[1]*hh[0]+ww[2]*hh[1]+ww[3]*hh[2]+x0)*(dyn?1.f/3.f:0.4472135955f);
   float val=__bfloat162float(__float2bfloat16_rn(z));hist[(size_t(seq)*hs+(lag?Inkling2Worker::kSconvRing+qi:pos%Inkling2Worker::kSconvRing))*C+c]=xb;if(!lag){h[2]=h[1];h[1]=h[0];h[0]=x0;}
   float ss=val*val;for(int d=16;d;d>>=1)ss+=__shfl_xor_sync(0xffffffffu,ss,d);if((j&31)==0)sm[j/32]=ss;__syncthreads();ss=(j&31)<4?sm[j&31]:0.f;for(int d=16;d;d>>=1)ss+=__shfl_xor_sync(0xffffffffu,ss,d);__syncthreads();
-  int kp=positions?positions[t]:pos; *kv_store_address(cache,pool,table,blocks,layer,seq,kp,heads,head,j,isv)=__float2bfloat16_rn(val*(isv?rsqrtf(ss/128.f+1e-6f):fminf(1.f,22.627416997969522f/(sqrtf(ss)+1e-6f))));
+  int kp=positions?positions[t]:pos; float out_val=val*(isv?rsqrtf(ss/128.f+1e-6f):fminf(1.f,22.627416997969522f/(sqrtf(ss)+1e-6f)));
+  *kv_store_address_fp8(cache,pool,table,blocks,layer,seq,kp,heads,head,j,isv)=quantize_f32_to_fp8_e4m3(out_val*(isv?kTargetKvVScale:kTargetKvKScale));
  }
 }
 
 // Prefill tiles read initial history before a separate tail-history launch.
 __global__ void sconv_kv_prefill(const bf16* k,const bf16* v,const bf16* kw,const bf16* vw,
     const bf16* kh,const bf16* vh,const int32_t* cu,const int32_t* ids,const int32_t* starts,
-    bf16* kc,bf16* vc,int heads,int hs,int xs,bool dyn,bf16* pool,const int32_t* table,int blocks,int layer) {
+    uint8_t* kc,uint8_t* vc,int heads,int hs,int xs,bool dyn,uint8_t* pool,const int32_t* table,int blocks,int layer) {
     int b=blockIdx.x, h2=blockIdx.y, isv=h2>=heads, head=h2%heads, j=threadIdx.x;
     int C=heads*128,c=head*128+j,begin=cu[b],len=cu[b+1]-begin,seq=ids[b],pos0=starts[b],q0=blockIdx.z*32;
     if(q0>=len) return;
-    const bf16 *x=isv?v:k,*w=isv?vw:kw,*hist=isv?vh:kh; bf16* cache=isv?vc:kc;
+    const bf16 *x=isv?v:k,*w=isv?vw:kw,*hist=isv?vh:kh; uint8_t* cache=isv?vc:kc;
     float sw[4],h[3]={};
     for(int l=0;l<4;l++) sw[l]=__bfloat162float(w[dyn?l*C+c:c*4+3-l]);
     for(int l=1;l<=3;l++) if(pos0+q0>=l) h[l-1]=__bfloat162float(q0>=l?x[size_t(begin+q0-l)*xs+c]:hist[(size_t(seq)*hs+(pos0+q0-l)%Inkling2Worker::kSconvRing)*C+c]);
@@ -287,8 +292,11 @@ __global__ void sconv_kv_prefill(const bf16* k,const bf16* v,const bf16* kw,cons
         float ss=val*val;for(int d=16;d;d>>=1)ss+=__shfl_xor_sync(0xffffffffu,ss,d);
         if((j&31)==0)sm[j/32]=ss;__syncthreads();ss=(j&31)<4?sm[j&31]:0.f;
         for(int d=16;d;d>>=1)ss+=__shfl_xor_sync(0xffffffffu,ss,d);__syncthreads();
-        bf16* dst = layer < 0 ? cache + size_t(t)*C+c : kv_store_address(cache,pool,table,blocks,layer,seq,pos,heads,head,j,isv);
-        *dst=__float2bfloat16_rn(val*(isv?rsqrtf(ss/128.f+1e-6f):fminf(1.f,22.627416997969522f/(sqrtf(ss)+1e-6f))));
+        float out_val=val*(isv?rsqrtf(ss/128.f+1e-6f):fminf(1.f,22.627416997969522f/(sqrtf(ss)+1e-6f)));
+        {
+            uint8_t* dst=layer<0 ? reinterpret_cast<uint8_t*>(cache)+size_t(t)*C+c : kv_store_address_fp8(cache,pool,table,blocks,layer,seq,pos,heads,head,j,isv);
+            *dst=quantize_f32_to_fp8_e4m3(out_val*(isv?kTargetKvVScale:kTargetKvKScale));
+        }
     }
 }
 __global__ void sconv_kv_prefill_history(const bf16* x,bf16* hist,const int32_t* cu,const int32_t* ids,const int32_t* starts,int C,int stride,int xs) {
@@ -722,8 +730,8 @@ void Inkling2Worker::init(const std::string& model_dir, int dev, int tp_sz, int 
     const size_t sconv_h_elems = static_cast<size_t>(max_batch) * kSconvStride * H;
     for (int v = 0; v < kMaxVisits; ++v) {
         if (visit_local_idx[v] >= 0) {
-            k_cache[v] = dev_alloc<bf16>(kv_elems);
-            v_cache[v] = dev_alloc<bf16>(kv_elems);
+            k_cache[v] = dev_alloc<uint8_t>(kv_elems);
+            v_cache[v] = dev_alloc<uint8_t>(kv_elems);
         }
         k_sconv_hist[v] = dev_alloc<bf16>(sconv_kv_elems);
         v_sconv_hist[v] = dev_alloc<bf16>(sconv_kv_elems);
@@ -734,8 +742,8 @@ void Inkling2Worker::init(const std::string& model_dir, int dev, int tp_sz, int 
     // DSpark KV caches (3 layers, full 8 KV heads)
     const size_t ds_kv_elems = static_cast<size_t>(max_batch) * kLocalKvStride * (cfg.mtp_num_key_value_heads / tp_size) * cfg.mtp_head_dim;
     for (int i : {0, 2}) {
-        dspark_k_cache[i] = dev_alloc<bf16>(ds_kv_elems);
-        dspark_v_cache[i] = dev_alloc<bf16>(ds_kv_elems);
+        dspark_k_cache[i] = dev_alloc<uint8_t>(ds_kv_elems);
+        dspark_v_cache[i] = dev_alloc<uint8_t>(ds_kv_elems);
     }
 
     // Activation scratch buffers
@@ -761,8 +769,8 @@ void Inkling2Worker::init(const std::string& model_dir, int dev, int tp_sz, int 
     buf_sink = dev_alloc<bf16>(static_cast<size_t>(max_tokens) * local_q_heads);
     buf_k_raw = dev_alloc<bf16>(static_cast<size_t>(max_tokens) * (kv_dim + local_kv_heads * 4));
     buf_v_raw = dev_alloc<bf16>(static_cast<size_t>(max_tokens) * (kv_dim + local_kv_heads * 4));
-    buf_k_conv = dev_alloc<bf16>(static_cast<size_t>(max_tokens) * kv_dim);
-    buf_v_conv = dev_alloc<bf16>(static_cast<size_t>(max_tokens) * kv_dim);
+    buf_k_conv = dev_alloc<uint8_t>(static_cast<size_t>(max_tokens) * kv_dim);
+    buf_v_conv = dev_alloc<uint8_t>(static_cast<size_t>(max_tokens) * kv_dim);
     buf_dyn_k = dev_alloc<bf16>(static_cast<size_t>(max_tokens) * local_kv_heads * 4);
     buf_dyn_v = dev_alloc<bf16>(static_cast<size_t>(max_tokens) * local_kv_heads * 4);
     buf_attn_out_heads = dev_alloc<bf16>(static_cast<size_t>(max_tokens) * q_dim);
@@ -898,7 +906,7 @@ void Inkling2Worker::init(const std::string& model_dir, int dev, int tp_sz, int 
     CUDA_CHECK(cudaMallocHost(&h_state_sync, 2*max_batch*sizeof(int32_t)));
     d_visit_caches=dev_alloc<bf16*>(kMaxVisits*6);
     bf16* table[kMaxVisits*6];
-    for(int v=0;v<kMaxVisits;++v) {table[v*6]=k_cache[v]; table[v*6+1]=v_cache[v]; table[v*6+2]=k_sconv_hist[v]; table[v*6+3]=v_sconv_hist[v]; table[v*6+4]=attn_sconv_hist[v]; table[v*6+5]=mlp_sconv_hist[v];}
+    for(int v=0;v<kMaxVisits;++v) {table[v*6]=reinterpret_cast<bf16*>(k_cache[v]); table[v*6+1]=reinterpret_cast<bf16*>(v_cache[v]); table[v*6+2]=k_sconv_hist[v]; table[v*6+3]=v_sconv_hist[v]; table[v*6+4]=attn_sconv_hist[v]; table[v*6+5]=mlp_sconv_hist[v];}
     CUDA_CHECK(cudaMemcpyAsync(d_visit_caches,table,sizeof(table),cudaMemcpyHostToDevice,stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
@@ -940,7 +948,7 @@ void Inkling2Worker::reset_caches() {
     const int kv_dim = local_kv_heads * cfg.head_dim;
     const size_t sconv_kv_bytes = static_cast<size_t>(max_batch) * kSconvStride * kv_dim * sizeof(bf16);
     const size_t sconv_h_bytes = static_cast<size_t>(max_batch) * kSconvStride * H * sizeof(bf16);
-    const size_t local_bytes = size_t(max_batch) * kLocalKvStride * kv_dim * sizeof(bf16);
+    const size_t local_bytes = size_t(max_batch) * kLocalKvStride * kv_dim;
     for (int v = 0; v < kMaxVisits; ++v) {
         if (k_cache[v]) {
             CUDA_CHECK(cudaMemsetAsync(k_cache[v], 0, local_bytes, stream));
@@ -978,12 +986,12 @@ template<class F> void for_each_tail(Inkling2Worker& w, int slot, F fn) {
     const size_t dim=size_t(w.local_kv_heads)*w.cfg.head_dim, H=w.cfg.hidden_size;
     const size_t ring=size_t(w.kLocalKvStride)*dim;
     for(int v=0;v<w.kMaxVisits;++v) if(w.visit_local_idx[v]>=0) {
-        fn(w.k_cache[v]+size_t(slot)*ring,ring*sizeof(bf16));
-        fn(w.v_cache[v]+size_t(slot)*ring,ring*sizeof(bf16));
+        fn(w.k_cache[v]+size_t(slot)*ring,ring);
+        fn(w.v_cache[v]+size_t(slot)*ring,ring);
     }
     for(int i : {0,2}) {
-        fn(w.dspark_k_cache[i]+size_t(slot)*ring,ring*sizeof(bf16));
-        fn(w.dspark_v_cache[i]+size_t(slot)*ring,ring*sizeof(bf16));
+        fn(w.dspark_k_cache[i]+size_t(slot)*ring,ring);
+        fn(w.dspark_v_cache[i]+size_t(slot)*ring,ring);
     }
     for(int v=0;v<w.kMaxVisits;++v) {
         fn(w.k_sconv_hist[v]+size_t(slot)*w.kSconvStride*dim,size_t(w.kSconvRing)*dim*sizeof(bf16));
@@ -996,30 +1004,30 @@ template<class F> void for_each_tail(Inkling2Worker& w, int slot, F fn) {
 }
 size_t Inkling2Worker::tail_snapshot_bytes() const {
     size_t dim=size_t(local_kv_heads)*cfg.head_dim,H=cfg.hidden_size;
-    return (size_t(42)*2*kLocalKvStride*dim + size_t(kMaxVisits)*kSconvRing*(2*dim+2*H)+4*H)*sizeof(bf16);
+    return size_t(42)*2*kLocalKvStride*dim + (size_t(kMaxVisits)*kSconvRing*(2*dim+2*H)+4*H)*sizeof(bf16);
 }
 void Inkling2Worker::snapshot_slot_tail_d2h(int slot, void* dst_host) {
     if(slot<0 || slot>=max_batch || !dst_host) throw std::out_of_range("invalid tail snapshot");
     CUDA_CHECK(cudaSetDevice(device)); char* dst=static_cast<char*>(dst_host);
-    for_each_tail(*this,slot,[&](bf16* src,size_t n){ CUDA_CHECK(cudaMemcpyAsync(dst,src,n,cudaMemcpyDeviceToHost,stream)); dst+=n; });
+    for_each_tail(*this,slot,[&](auto* src,size_t n){ CUDA_CHECK(cudaMemcpyAsync(dst,src,n,cudaMemcpyDeviceToHost,stream)); dst+=n; });
 }
 void Inkling2Worker::restore_slot_tail_h2d(int slot, const void* src_host) {
     if(slot<0 || slot>=max_batch || !src_host) throw std::out_of_range("invalid tail restore");
     CUDA_CHECK(cudaSetDevice(device)); const char* src=static_cast<const char*>(src_host);
-    for_each_tail(*this,slot,[&](bf16* dst,size_t n){ CUDA_CHECK(cudaMemcpyAsync(dst,src,n,cudaMemcpyHostToDevice,stream)); src+=n; });
+    for_each_tail(*this,slot,[&](auto* dst,size_t n){ CUDA_CHECK(cudaMemcpyAsync(dst,src,n,cudaMemcpyHostToDevice,stream)); src+=n; });
 }
 void Inkling2Worker::copy_slot_tail_d2d(int dst_slot, int src_slot) {
     if(dst_slot<0 || dst_slot>=max_batch || src_slot<0 || src_slot>=max_batch) throw std::out_of_range("invalid tail copy");
     if(dst_slot==src_slot) return;
     CUDA_CHECK(cudaSetDevice(device));
-    std::vector<bf16*> sources;
-    for_each_tail(*this,src_slot,[&](bf16* src,size_t){ sources.push_back(src); });
+    std::vector<void*> sources;
+    for_each_tail(*this,src_slot,[&](auto* src,size_t){ sources.push_back(src); });
     size_t i=0;
-    for_each_tail(*this,dst_slot,[&](bf16* dst,size_t n){ CUDA_CHECK(cudaMemcpyAsync(dst,sources[i++],n,cudaMemcpyDeviceToDevice,stream)); });
+    for_each_tail(*this,dst_slot,[&](auto* dst,size_t n){ CUDA_CHECK(cudaMemcpyAsync(dst,sources[i++],n,cudaMemcpyDeviceToDevice,stream)); });
 }
 
 size_t Inkling2Worker::kv_block_bytes() const {
-    return size_t(kNumGlobalKvLayers) * 2 * kKvBlockSize * local_kv_heads * 128 * sizeof(bf16);
+    return size_t(kNumGlobalKvLayers) * 2 * kKvBlockSize * local_kv_heads * cfg.head_dim;
 }
 
 size_t Inkling2Worker::estimate_free_kv_blocks(float gpu_mem_util, size_t extra_reserve_bytes) const {
@@ -1038,7 +1046,7 @@ void Inkling2Worker::allocate_kv_pool(int num_blocks) {
     if (num_blocks <= 0 || global_kv_pool || d_block_table || max_blocks_per_seq <= 0)
         throw std::invalid_argument("invalid or repeated KV pool allocation");
     CUDA_CHECK(cudaSetDevice(device));
-    global_kv_pool = dev_alloc<bf16>(size_t(num_blocks) * kv_block_bytes() / sizeof(bf16));
+    global_kv_pool = dev_alloc<uint8_t>(size_t(num_blocks) * kv_block_bytes());
     d_block_table = dev_alloc<int32_t>(size_t(max_batch) * max_blocks_per_seq);
     CUDA_CHECK(cudaMemsetAsync(d_block_table, 0, size_t(max_batch) * max_blocks_per_seq * sizeof(int32_t), stream));
     num_gpu_blocks = num_blocks;
@@ -1268,6 +1276,8 @@ void Inkling2Worker::enqueue_forward_target_body(int B, int T, int max_q_len, in
 
         // Relative-bias GQA attention + sink + sigmoid gate
         AttentionParams ap{};
+        ap.kv_k_inv_scale = kTargetKvKInvScale;
+        ap.kv_v_inv_scale = kTargetKvVInvScale;
         ap.sm_count = sm_count;
         ap.tree_mask = tree_mode ? d_tree_mask : nullptr;
         ap.tree_depth = tree_mode ? d_tree_depth : nullptr;
@@ -1298,7 +1308,7 @@ void Inkling2Worker::enqueue_forward_target_body(int B, int T, int max_q_len, in
             kv_bucket == 0 ? (tree_mode ? (short_splits ? short_splits : (B <= 3 ? 8 : (B >= 7 ? 3 : 4))) : (max_q_len <= 8 ? 8 : 1)) :
             !L.is_local ? global_decode_splits(B, kv_bucket, local_kv_heads, sm_count) : local_decode_splits(B, local_kv_heads, sm_count);
         launch_inkling_attention(ap, attn_splits, buf_attn_ws, stream);
-        if (L.is_local && !fused_kv) commit_local_kv_ring_kernel<<<dim3(B,std::max(16,(std::max(sm_count,64)+std::max(1,B)-1)/std::max(1,B))),256,0,stream>>>(buf_k_conv,buf_v_conv,k_cache[visit],v_cache[visit],d_cu_seqlens_q_ptr,d_req_seq_ids_ptr,d_start_pos_ptr,kv_dim);
+        if (L.is_local && !fused_kv) { commit_local_kv_ring_kernel<<<dim3(B,std::max(16,(std::max(sm_count,64)+std::max(1,B)-1)/std::max(1,B))),256,0,stream>>>(buf_k_conv,buf_v_conv,k_cache[visit],v_cache[visit],d_cu_seqlens_q_ptr,d_req_seq_ids_ptr,d_start_pos_ptr,kv_dim); }
         double pt4 = do_prof ? prof_stamp() : 0.0;
         if (do_prof) prof.attn_core_ms += (pt4 - pt3);
 
@@ -1641,6 +1651,7 @@ void Inkling2Worker::enqueue_dspark_propose_body(int B, int block_size, int tree
 
         AttentionParams ap{};
         ap.sm_count = sm_count;
+        ap.kv_k_inv_scale = 1.0f; ap.kv_v_inv_scale = 1.0f;
         ap.q = buf_ds_q;
         ap.r = nullptr;
         ap.rel_proj = nullptr;
@@ -1851,7 +1862,8 @@ void Inkling2Worker::dspark_propose(
     for (int pos : block_start_pos) max_kv = std::max(max_kv, pos + block_size);
     int kv_bucket = attention_kv_bucket(max_kv);
     auto enqueue = [&]() { enqueue_dspark_propose_body(B, block_size, tree_size, tree_tau, kv_bucket, d_token_ids_ptr, d_seq_ids_ptr, d_positions_ptr, d_cu_seqlens_q_ptr, d_req_seq_ids_ptr, d_start_pos_ptr, d_logit_indices_ptr, true); };
-    const bool graph_ok = !prof.enabled && fast_meta && block_size == 8;
+    const bool graph_ok = !prof.enabled && fast_meta && block_size == 8
+        ;
     if (graph_ok) {
         DsparkGraphKey key{B, block_size, tree_size, markov_top_l, kv_bucket, tree_tau};
         auto it = std::find_if(dspark_graphs.begin(), dspark_graphs.end(), [&](const DsparkGraphEntry& e) { return key.B == e.key.B && key.block_size == e.key.block_size && key.tree_size == e.key.tree_size && key.top_l == e.key.top_l && key.kv_bucket == e.key.kv_bucket && key.tau == e.key.tau; });
@@ -1981,9 +1993,14 @@ __global__ void compact_tree_caches_kernel(bf16** caches, const int32_t* path, c
     for(int j=0;j<lens[i];++j) {
         int pj=path[i*8+j];
         if(pj!=j && caches[visit*6]) for(int which=0;which<2;++which) {
-            int4* dst=reinterpret_cast<int4*>(caches[visit*6+which]+(size_t(seq)*max_seq+(pos+j)%max_seq)*kv_dim);
-            const int4* src=reinterpret_cast<const int4*>(caches[visit*6+which]+(size_t(seq)*max_seq+(pos+pj)%max_seq)*kv_dim);
-            for(int x=threadIdx.x;x<kv_dim/8;x+=blockDim.x) dst[x]=src[x];
+            size_t dst_off=(size_t(seq)*max_seq+(pos+j)%max_seq)*kv_dim;
+            size_t src_off=(size_t(seq)*max_seq+(pos+pj)%max_seq)*kv_dim;
+            {
+                auto* cache=reinterpret_cast<uint8_t*>(caches[visit*6+which]);
+                auto* dst=reinterpret_cast<int2*>(cache+dst_off);
+                auto* src=reinterpret_cast<const int2*>(cache+src_off);
+                for(int x=threadIdx.x;x<kv_dim/8;x+=blockDim.x) dst[x]=src[x];
+            }
         }
         for(int which=2;which<6;++which) {
             int C=which<4?kv_dim:H;
@@ -1995,23 +2012,24 @@ __global__ void compact_tree_caches_kernel(bf16** caches, const int32_t* path, c
     }
 }
 
-__global__ void compact_paged_and_draft(bf16* pool,const int32_t* table,int blocks,bf16* dk0,bf16* dv0,bf16* dk2,bf16* dv2,const int32_t* path,const int32_t* lens,const int32_t* sids,const int32_t* pos0,int dim) {
+__global__ void compact_paged_and_draft(uint8_t* pool,const int32_t* table,int blocks,uint8_t* dk0,uint8_t* dv0,uint8_t* dk2,uint8_t* dv2,const int32_t* path,const int32_t* lens,const int32_t* sids,const int32_t* pos0,int dim) {
     int layer=blockIdx.x, i=blockIdx.y, seq=sids[i], pos=pos0[i];
     for(int j=0;j<lens[i];++j) {
         int pj=path[i*8+j];
         if(pj!=j) for(int v=0;v<2;++v) {
-            bf16 *dst,*src;
+            using Elem = uint8_t;
+            Elem *dst,*src;
             if(layer<9) {
                 int dp=pos+j,sp=pos+pj;
                 int db=table[size_t(seq)*blocks+dp/32],sb=table[size_t(seq)*blocks+sp/32];
-                dst=pool+((size_t(db)*18+layer*2+v)*32+dp%32)*dim;
-                src=pool+((size_t(sb)*18+layer*2+v)*32+sp%32)*dim;
+                dst=reinterpret_cast<Elem*>(pool)+((size_t(db)*18+layer*2+v)*32+dp%32)*dim;
+                src=reinterpret_cast<Elem*>(pool)+((size_t(sb)*18+layer*2+v)*32+sp%32)*dim;
             } else {
-                bf16* cache=layer==9?(v?dv0:dk0):(v?dv2:dk2);
+                Elem* cache=reinterpret_cast<Elem*>(layer==9?(v?dv0:dk0):(v?dv2:dk2));
                 dst=cache+(size_t(seq)*Inkling2Worker::kLocalKvStride+(pos+j)%Inkling2Worker::kLocalKvStride)*dim;
                 src=cache+(size_t(seq)*Inkling2Worker::kLocalKvStride+(pos+pj)%Inkling2Worker::kLocalKvStride)*dim;
             }
-            for(int x=threadIdx.x;x<dim/8;x+=blockDim.x) reinterpret_cast<int4*>(dst)[x]=reinterpret_cast<int4*>(src)[x];
+            for(int x=threadIdx.x;x<dim/8;x+=blockDim.x) { reinterpret_cast<int2*>(dst)[x]=reinterpret_cast<int2*>(src)[x]; }
         }
         __syncthreads();
     }
@@ -2020,20 +2038,21 @@ __global__ void compact_paged_and_draft(bf16* pool,const int32_t* table,int bloc
 // Shared generation loop driving either 1 worker (TP=1) or 2 workers in lockstep (TP=2).
 // Copy one head shard from the TP=1 slot to a TP=2 sequence slot. The
 // destination may be peer memory; the source stream owns all writes.
-__global__ void dp_copy_kv(const bf16* src, bf16* dst, const bf16* sp, bf16* dp, const int32_t* st, const int32_t* dt, int sb, int db, int layer, int value, int start, int count, int sw, int dw, int shard, int dst_seq) {
+__global__ void dp_copy_kv(const uint8_t* src, uint8_t* dst, const uint8_t* sp, uint8_t* dp, const int32_t* st, const int32_t* dt, int sb, int db, int layer, int value, int start, int count, int sw, int dw, int shard, int dst_seq) {
     size_t n=size_t(count)*(dw/8);
     for(size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;i<n;i+=size_t(blockDim.x)*gridDim.x) {
         int pos=start+int(i/(dw/8)), c=int(i%(dw/8))*8;
-        const bf16* a; bf16* b;
+        using Elem = uint8_t;
+        const Elem* a; Elem* b;
         if(layer>=0) {
             int sblk=st[pos/32],dblk=dt[size_t(dst_seq)*db+pos/32];
-            a=sp+((size_t(sblk)*18+layer*2+value)*32+pos%32)*sw+shard*dw+c;
-            b=dp+((size_t(dblk)*18+layer*2+value)*32+pos%32)*dw+c;
+            a=reinterpret_cast<const Elem*>(sp)+((size_t(sblk)*18+layer*2+value)*32+pos%32)*sw+shard*dw+c;
+            b=reinterpret_cast<Elem*>(dp)+((size_t(dblk)*18+layer*2+value)*32+pos%32)*dw+c;
         } else {
-            a=src+size_t(pos%Inkling2Worker::kLocalKvStride)*sw+shard*dw+c;
-            b=dst+(size_t(dst_seq)*Inkling2Worker::kLocalKvStride+pos%Inkling2Worker::kLocalKvStride)*dw+c;
+            a=reinterpret_cast<const Elem*>(src)+size_t(pos%Inkling2Worker::kLocalKvStride)*sw+shard*dw+c;
+            b=reinterpret_cast<Elem*>(dst)+(size_t(dst_seq)*Inkling2Worker::kLocalKvStride+pos%Inkling2Worker::kLocalKvStride)*dw+c;
         }
-        *reinterpret_cast<int4*>(b)=*reinterpret_cast<const int4*>(a);
+        *reinterpret_cast<int2*>(b)=*reinterpret_cast<const int2*>(a);
     }
     (void)sb;
 }
@@ -2151,8 +2170,8 @@ GenMetrics run_coordinated_generation(
                         auto* dst = workers[d];
                         int width = dst->local_kv_heads * dst->cfg.head_dim;
                         for (int kv = 0; kv < 2; ++kv) {
-                            const bf16* in = kv ? src->v_cache[visit] : src->k_cache[visit];
-                            bf16* outp = kv ? dst->v_cache[visit] : dst->k_cache[visit];
+                            const uint8_t* in = kv ? src->v_cache[visit] : src->k_cache[visit];
+                            uint8_t* outp = kv ? dst->v_cache[visit] : dst->k_cache[visit];
                             dp_copy_kv<<<128,256,0,src->stream>>>(in,outp,src->global_kv_pool,dst->global_kv_pool,src->d_block_table,dst->d_block_table,src->max_blocks_per_seq,dst->max_blocks_per_seq,src->visit_global_idx[visit],kv,start,L-start,2*width,width,d,b);
                         }
                         for (int h = 0; h < 4; ++h) {

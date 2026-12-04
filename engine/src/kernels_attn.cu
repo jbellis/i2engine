@@ -22,18 +22,31 @@ __device__ __forceinline__ void cp_async_ca_16(void* dst, const void* src, int b
 }
 __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
 __device__ __forceinline__ void cp_async_wait0() { asm volatile("cp.async.wait_group 0;" ::: "memory"); }
-__device__ __forceinline__ void issue_global_tile(const AttentionParams& p, int b, int kvh, int base,
-                                                    int n, __nv_bfloat16 (*sk)[136], __nv_bfloat16 (*sv)[136]) {
+
+// FP8 stages occupy the unused second BF16 tile; each row has eight 16-byte chunks.
+__device__ __forceinline__ void issue_global_tile_fp8_async(const AttentionParams& p, int b, int kvh, int base,
+                                                              int n, uint8_t (*sk)[128], uint8_t (*sv)[128]) {
     int dim=p.local_kv_heads*128;
     int blk=p.block_table[size_t(p.seq_ids[b])*p.max_blocks_per_seq+(base>>5)];
-    const __nv_bfloat16* kp=p.global_kv_pool+((size_t(blk)*18+p.global_layer_idx*2)*32+(base&31))*dim+kvh*128;
-    const __nv_bfloat16* vp=kp+size_t(32)*dim;
-    for (int i=threadIdx.x; i<n*16; i+=blockDim.x) {
-        int kr=i>>4, col=(i&15)*8;
+    const uint8_t* kp=reinterpret_cast<const uint8_t*>(p.global_kv_pool)+
+        ((size_t(blk)*18+p.global_layer_idx*2)*32+(base&31))*dim+kvh*128;
+    const uint8_t* vp=kp+size_t(32)*dim;
+    for (int i=threadIdx.x; i<n*8; i+=blockDim.x) {
+        int kr=i>>3, col=(i&7)*16;
         cp_async_cg_16(&sk[kr][col],kp+size_t(kr)*dim+col);
         cp_async_cg_16(&sv[kr][col],vp+size_t(kr)*dim+col);
     }
     cp_async_commit();
+}
+
+__device__ __forceinline__ void unpack_global_tile_fp8(int n, const uint8_t (*sk_fp8)[128],
+                                                         const uint8_t (*sv_fp8)[128],
+                                                         __nv_bfloat16 (*sk)[136], __nv_bfloat16 (*sv)[136]) {
+    for (int i=threadIdx.x; i<n*16; i+=blockDim.x) {
+        int kr=i>>4, col=(i&15)*8;
+        *reinterpret_cast<uint4*>(&sk[kr][col])=fp8x8_e4m3_to_f16x8(*reinterpret_cast<const uint2*>(&sk_fp8[kr][col]));
+        *reinterpret_cast<uint4*>(&sv[kr][col])=fp8x8_e4m3_to_f16x8(*reinterpret_cast<const uint2*>(&sv_fp8[kr][col]));
+    }
 }
 
 __device__ __forceinline__ void ldmatrix_x4(uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d, const void* ptr) {
@@ -47,16 +60,17 @@ __device__ __forceinline__ void ldmatrix_x4_trans(uint32_t& a, uint32_t& b, uint
                  : "=r"(a), "=r"(b), "=r"(c), "=r"(d) : "r"(addr));
 }
 
-__device__ __forceinline__ const __nv_bfloat16* kv_address(const AttentionParams& p, int b, int pos, int head, int col, bool value) {
+
+__device__ __forceinline__ const uint8_t* kv_address_fp8(const AttentionParams& p, int b, int pos, int head, int col, bool value) {
     const int dim = p.local_kv_heads * 128;
     if (p.global_layer_idx >= 0) {
         int block = p.block_table[size_t(p.seq_ids[b]) * p.max_blocks_per_seq + pos / 32];
-        return p.global_kv_pool + ((size_t(block) * 18 + p.global_layer_idx * 2 + int(value)) * 32 + pos % 32) * dim + head * 128 + col;
+        return reinterpret_cast<const uint8_t*>(p.global_kv_pool) + ((size_t(block) * 18 + p.global_layer_idx * 2 + int(value)) * 32 + pos % 32) * dim + head * 128 + col;
     }
     if (p.k_cur && pos >= p.start_pos[b])
-        return (value ? p.v_cur : p.k_cur) + size_t(p.cu_seqlens_q[b] + pos - p.start_pos[b]) * dim + head * 128 + col;
+        return reinterpret_cast<const uint8_t*>(value ? p.v_cur : p.k_cur) + size_t(p.cu_seqlens_q[b] + pos - p.start_pos[b]) * dim + head * 128 + col;
     int index = p.is_ring ? pos % p.kv_stride : pos;
-    return (value ? p.v_cache : p.k_cache) + (size_t(p.seq_ids[b]) * p.kv_stride + index) * dim + head * 128 + col;
+    return reinterpret_cast<const uint8_t*>(value ? p.v_cache : p.k_cache) + (size_t(p.seq_ids[b]) * p.kv_stride + index) * dim + head * 128 + col;
 }
 
 __device__ __forceinline__ float4 unpack(uint2 x) {
@@ -71,16 +85,23 @@ __device__ __forceinline__ uint2 pack(float4 x) {
                       unsigned(__bfloat16_as_ushort(__float2bfloat16(x.z))) |
                       (unsigned(__bfloat16_as_ushort(__float2bfloat16(x.w))) << 16));
 }
-__device__ __forceinline__ uint32_t pack_probs(float a, float b) {
-    return unsigned(__bfloat16_as_ushort(__float2bfloat16(a))) |
-           (unsigned(__bfloat16_as_ushort(__float2bfloat16(b))) << 16);
+__device__ __forceinline__ void mma_attn(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1, float c0, float c1, float c2, float c3) {
+    mma_f16_m16n8k16(d0,d1,d2,d3,a0,a1,a2,a3,b0,b1,c0,c1,c2,c3);
 }
+__device__ __forceinline__ uint32_t pack_probs_attn(float a, float b) {
+    return pack_probs_f16(a, b);
+}
+
 __device__ __forceinline__ void output(AttentionParams p, bool draft, int t, int h,
                                        int lane, float m, float l, float4 o) {
     float4 v = make_float4(0, 0, 0, 0);
     int64_t idx = (int64_t(t) * p.local_q_heads + h) * 128 + lane * 4;
     if (l > 0) {
         v = make_float4(o.x / l, o.y / l, o.z / l, o.w / l);
+        { v.x *= p.kv_v_inv_scale; v.y *= p.kv_v_inv_scale; v.z *= p.kv_v_inv_scale; v.w *= p.kv_v_inv_scale; }
         if (!draft) {
             float lse = m + logf(l);
             float sink = __bfloat162float(p.sink[int64_t(t) * p.local_q_heads + h]);
@@ -121,25 +142,31 @@ __global__ void attention_partial(AttentionParams p, int splits, float* tmp, boo
     for (int g = 0; g < 3; ++g) {
         int h = kvh * 3 + g;
         q[g] = valid ? unpack(*reinterpret_cast<const uint2*>(p.q + (int64_t(t)*p.local_q_heads+h)*128 + lane*4)) : make_float4(0,0,0,0);
-        q[g].x *= 0.12751743082469005f; q[g].y *= 0.12751743082469005f;
-        q[g].z *= 0.12751743082469005f; q[g].w *= 0.12751743082469005f;
+        const float q_scale = 0.12751743082469005f * p.kv_k_inv_scale;
+        q[g].x *= q_scale; q[g].y *= q_scale;
+        q[g].z *= q_scale; q[g].w *= q_scale;
         r[g] = valid && !draft && lane < 16 ? __bfloat162float(p.r[(int64_t(t)*p.local_q_heads+h)*16+lane]) : 0;
         o[g] = make_float4(0,0,0,0); m[g] = -CUDART_INF_F; l[g] = 0;
     }
-    __shared__ __align__(16) __nv_bfloat16 ks[BK * 128], vs[BK * 128];
+    __shared__ __align__(16) uint8_t ks[BK * 128], vs[BK * 128];
     for (int base = begin; base < end; base += BK) {
         int nk = min(BK, end - base);
         for (int i = threadIdx.x; i < nk * 16; i += blockDim.x) {
             int k = base + i / 16;
-            reinterpret_cast<uint4*>(ks)[i] = *reinterpret_cast<const uint4*>(kv_address(p,b,k,kvh,(i%16)*8,false));
-            reinterpret_cast<uint4*>(vs)[i] = *reinterpret_cast<const uint4*>(kv_address(p,b,k,kvh,(i%16)*8,true));
+            {
+                reinterpret_cast<uint2*>(ks)[i] = *reinterpret_cast<const uint2*>(kv_address_fp8(p,b,k,kvh,(i%16)*8,false));
+                reinterpret_cast<uint2*>(vs)[i] = *reinterpret_cast<const uint2*>(kv_address_fp8(p,b,k,kvh,(i%16)*8,true));
+            }
         }
         __syncthreads();
         for (int kk = 0; kk < nk; ++kk) {
             int k = base + kk;
             if (valid && k >= first && k <= last) {
-                float4 key = unpack(*reinterpret_cast<const uint2*>(ks+kk*128+lane*4));
-                float4 value = unpack(*reinterpret_cast<const uint2*>(vs+kk*128+lane*4));
+                float4 key, value;
+                {
+                    key = fp8x4_e4m3_to_float4(*reinterpret_cast<const uint32_t*>(ks+kk*128+lane*4));
+                    value = fp8x4_e4m3_to_float4(*reinterpret_cast<const uint32_t*>(vs+kk*128+lane*4));
+                }
                 float rp = !draft && pos-k < 1024 && lane < 16 ? __bfloat162float(p.rel_proj[(pos-k)*16+lane]) : 0;
                 #pragma unroll
                 for (int g = 0; g < 3; ++g) {
@@ -233,6 +260,7 @@ __global__ void attention_tensor(AttentionParams p, int splits, float* tmp, bool
             int t = p.cu_seqlens_q[b] + qi, h = kvh * 3 + row % 3;
             v = *reinterpret_cast<const uint4*>(p.q + (int64_t(t)*p.local_q_heads+h)*128 + col*8);
         }
+        v = bf16x8_to_f16x8(v);
         *reinterpret_cast<uint4*>(&sq[row][col*8]) = v;
     }
     if (!draft) for (int i = tid; i < 32 * 2; i += 64) {
@@ -254,7 +282,7 @@ __global__ void attention_tensor(AttentionParams p, int splits, float* tmp, bool
     float o[16][4] = {};
     float m[2] = {-CUDART_INF_F, -CUDART_INF_F}, l[2] = {0,0};
     int rows[2] = {warp*16+gid, warp*16+gid+8};
-    constexpr float scale = 0.08838834764831845f * 1.4426950408889634f;
+    const float scale = 0.08838834764831845f * 1.4426950408889634f * p.kv_k_inv_scale;
     constexpr float log2e = 1.4426950408889634f;
     int far_end=begin;
     int far_limit=draft ? (p.start_pos[b]-1) : (p.start_pos[b]-1024);
@@ -262,16 +290,22 @@ __global__ void attention_tensor(AttentionParams p, int splits, float* tmp, bool
         int max_far=min(end,far_limit+1);
         far_end=begin+((max_far-begin)&~15);
     }
+    auto sk_fp8=reinterpret_cast<uint8_t (*)[16][128]>(skbuf[1]);
+    auto sv_fp8=reinterpret_cast<uint8_t (*)[16][128]>(svbuf[1]);
     if (far_end>begin) {
-        issue_global_tile(p,b,kvh,begin,16,skbuf[0],svbuf[0]);
+        issue_global_tile_fp8_async(p,b,kvh,begin,16,sk_fp8[0],sv_fp8[0]);
         cp_async_wait0();
         __syncthreads();
     }
     for (int base=begin; base<far_end; base+=16) {
         int stage=((base-begin)/16)&1;
-        auto sk=stage ? skbuf[1] : skbuf[0];
-        auto sv=stage ? svbuf[1] : svbuf[0];
-        if (base+16<far_end) issue_global_tile(p,b,kvh,base+16,16,stage ? skbuf[0] : skbuf[1],stage ? svbuf[0] : svbuf[1]);
+        auto sk=skbuf[0];
+        auto sv=svbuf[0];
+        {
+            if (base+16<far_end) issue_global_tile_fp8_async(p,b,kvh,base+16,16,sk_fp8[1-stage],sv_fp8[1-stage]);
+            unpack_global_tile_fp8(16,sk_fp8[stage],sv_fp8[stage],sk,sv);
+            __syncthreads();
+        }
         float s[2][4] = {};
         #pragma unroll
         for (int d=0; d<128; d+=16) {
@@ -281,8 +315,8 @@ __global__ void attention_tensor(AttentionParams p, int splits, float* tmp, bool
             for (int half=0; half<2; half+=2) {
                 uint32_t b0,b1,b2,b3;
                 ldmatrix_x4(b0,b1,b2,b3,&sk[half*8+(lane/16)*8+(lane%8)][d+((lane/8)%2)*8]);
-                mma_bf16_m16n8k16(s[half][0],s[half][1],s[half][2],s[half][3],a0,a1,a2,a3,b0,b1,s[half][0],s[half][1],s[half][2],s[half][3]);
-                mma_bf16_m16n8k16(s[half+1][0],s[half+1][1],s[half+1][2],s[half+1][3],a0,a1,a2,a3,b2,b3,s[half+1][0],s[half+1][1],s[half+1][2],s[half+1][3]);
+                mma_attn(s[half][0],s[half][1],s[half][2],s[half][3],a0,a1,a2,a3,b0,b1,s[half][0],s[half][1],s[half][2],s[half][3]);
+                mma_attn(s[half+1][0],s[half+1][1],s[half+1][2],s[half+1][3],a0,a1,a2,a3,b2,b3,s[half+1][0],s[half+1][1],s[half+1][2],s[half+1][3]);
             }
         }
         #pragma unroll
@@ -304,16 +338,16 @@ __global__ void attention_tensor(AttentionParams p, int splits, float* tmp, bool
             ps+=__shfl_xor_sync(FULL,ps,1); ps+=__shfl_xor_sync(FULL,ps,2);
             l[row]+=ps; m[row]=nm;
         }
-        uint32_t a0=pack_probs(prob[0][0],prob[0][1]);
-        uint32_t a1=pack_probs(prob[1][0],prob[1][1]);
-        uint32_t a2=pack_probs(prob[0][2],prob[0][3]);
-        uint32_t a3=pack_probs(prob[1][2],prob[1][3]);
+        uint32_t a0=pack_probs_attn(prob[0][0],prob[0][1]);
+        uint32_t a1=pack_probs_attn(prob[1][0],prob[1][1]);
+        uint32_t a2=pack_probs_attn(prob[0][2],prob[0][3]);
+        uint32_t a3=pack_probs_attn(prob[1][2],prob[1][3]);
         #pragma unroll
         for (int dt=0;dt<16;dt+=2) {
             uint32_t b0,b1,b2,b3;
             ldmatrix_x4_trans(b0,b1,b2,b3,&sv[lane%16][(dt+lane/16)*8]);
-            mma_bf16_m16n8k16(o[dt][0],o[dt][1],o[dt][2],o[dt][3],a0,a1,a2,a3,b0,b1,o[dt][0],o[dt][1],o[dt][2],o[dt][3]);
-            mma_bf16_m16n8k16(o[dt+1][0],o[dt+1][1],o[dt+1][2],o[dt+1][3],a0,a1,a2,a3,b2,b3,o[dt+1][0],o[dt+1][1],o[dt+1][2],o[dt+1][3]);
+            mma_attn(o[dt][0],o[dt][1],o[dt][2],o[dt][3],a0,a1,a2,a3,b0,b1,o[dt][0],o[dt][1],o[dt][2],o[dt][3]);
+            mma_attn(o[dt+1][0],o[dt+1][1],o[dt+1][2],o[dt+1][3],a0,a1,a2,a3,b2,b3,o[dt+1][0],o[dt+1][1],o[dt+1][2],o[dt+1][3]);
         }
         if (base+16<far_end) { cp_async_wait0(); __syncthreads(); }
     }
@@ -334,21 +368,15 @@ __global__ void attention_tensor(AttentionParams p, int splits, float* tmp, bool
     for (int base=far_end; base<end; base+=16) {
         auto sk=skbuf[0]; auto sv=svbuf[0];
         int nk=min(16,end-base), dlo=p.start_pos[b]+(tree ? 0 : qstart)-(base+15);
-        bool page_aligned = p.global_layer_idx >= 0 && (base & 15) == 0;
-        const __nv_bfloat16* page_k = nullptr;
-        if (page_aligned) {
-            int blk = p.block_table[size_t(p.seq_ids[b]) * p.max_blocks_per_seq + (base >> 5)];
-            page_k = p.global_kv_pool + ((size_t(blk) * 18 + p.global_layer_idx * 2) * 32 + (base & 31)) * (p.local_kv_heads * 128) + kvh * 128;
-        }
         for (int i = tid; i < 16*16; i += 64) {
             int kr = i/16, col = i%16;
             uint4 k = make_uint4(0,0,0,0), v = k;
             if (kr < nk) {
                 int pos = base+kr;
-                const __nv_bfloat16* kp = page_aligned ? page_k + size_t(kr) * p.local_kv_heads * 128 + col*8 : kv_address(p,b,pos,kvh,col*8,false);
-                const __nv_bfloat16* vp = page_aligned ? kp + size_t(32) * p.local_kv_heads * 128 : kv_address(p,b,pos,kvh,col*8,true);
-                k = *reinterpret_cast<const uint4*>(kp);
-                v = *reinterpret_cast<const uint4*>(vp);
+                {
+                    k = fp8x8_e4m3_to_f16x8(*reinterpret_cast<const uint2*>(kv_address_fp8(p,b,pos,kvh,col*8,false)));
+                    v = fp8x8_e4m3_to_f16x8(*reinterpret_cast<const uint2*>(kv_address_fp8(p,b,pos,kvh,col*8,true)));
+                }
             }
             *reinterpret_cast<uint4*>(&sk[kr][col*8]) = k;
             *reinterpret_cast<uint4*>(&sv[kr][col*8]) = v;
@@ -374,8 +402,8 @@ __global__ void attention_tensor(AttentionParams p, int splits, float* tmp, bool
             for (int half=0; half<2; half+=2) {
                 uint32_t b0,b1,b2,b3;
                 ldmatrix_x4(b0,b1,b2,b3,&sk[half*8+(lane/16)*8+(lane%8)][d+((lane/8)%2)*8]);
-                mma_bf16_m16n8k16(s[half][0],s[half][1],s[half][2],s[half][3],a0,a1,a2,a3,b0,b1,s[half][0],s[half][1],s[half][2],s[half][3]);
-                mma_bf16_m16n8k16(s[half+1][0],s[half+1][1],s[half+1][2],s[half+1][3],a0,a1,a2,a3,b2,b3,s[half+1][0],s[half+1][1],s[half+1][2],s[half+1][3]);
+                mma_attn(s[half][0],s[half][1],s[half][2],s[half][3],a0,a1,a2,a3,b0,b1,s[half][0],s[half][1],s[half][2],s[half][3]);
+                mma_attn(s[half+1][0],s[half+1][1],s[half+1][2],s[half+1][3],a0,a1,a2,a3,b2,b3,s[half+1][0],s[half+1][1],s[half+1][2],s[half+1][3]);
             }
         }
         #pragma unroll
@@ -427,16 +455,16 @@ __global__ void attention_tensor(AttentionParams p, int splits, float* tmp, bool
             ps+=__shfl_xor_sync(FULL,ps,1); ps+=__shfl_xor_sync(FULL,ps,2);
             if (has_val) { l[row]+=ps; m[row]=nm; }
         }
-        uint32_t a0=pack_probs(prob[0][0],prob[0][1]);
-        uint32_t a1=pack_probs(prob[1][0],prob[1][1]);
-        uint32_t a2=pack_probs(prob[0][2],prob[0][3]);
-        uint32_t a3=pack_probs(prob[1][2],prob[1][3]);
+        uint32_t a0=pack_probs_attn(prob[0][0],prob[0][1]);
+        uint32_t a1=pack_probs_attn(prob[1][0],prob[1][1]);
+        uint32_t a2=pack_probs_attn(prob[0][2],prob[0][3]);
+        uint32_t a3=pack_probs_attn(prob[1][2],prob[1][3]);
         #pragma unroll
         for (int dt=0;dt<16;dt+=2) {
             uint32_t b0,b1,b2,b3;
             ldmatrix_x4_trans(b0,b1,b2,b3,&sv[lane%16][(dt+lane/16)*8]);
-            mma_bf16_m16n8k16(o[dt][0],o[dt][1],o[dt][2],o[dt][3],a0,a1,a2,a3,b0,b1,o[dt][0],o[dt][1],o[dt][2],o[dt][3]);
-            mma_bf16_m16n8k16(o[dt+1][0],o[dt+1][1],o[dt+1][2],o[dt+1][3],a0,a1,a2,a3,b2,b3,o[dt+1][0],o[dt+1][1],o[dt+1][2],o[dt+1][3]);
+            mma_attn(o[dt][0],o[dt][1],o[dt][2],o[dt][3],a0,a1,a2,a3,b0,b1,o[dt][0],o[dt][1],o[dt][2],o[dt][3]);
+            mma_attn(o[dt+1][0],o[dt+1][1],o[dt+1][2],o[dt+1][3],a0,a1,a2,a3,b2,b3,o[dt+1][0],o[dt+1][1],o[dt+1][2],o[dt+1][3]);
         }
         __syncthreads();
     }
@@ -449,11 +477,6 @@ __global__ void attention_tensor(AttentionParams p, int splits, float* tmp, bool
         float mn=m[row]>-1e30f ? m[row]*0.6931471805599453f : -CUDART_INF_F;
         int64_t off=((int64_t(t)*p.local_q_heads+h)*splits+split)*STRIDE;
         if (eff_splits>1 && tg==0) { tmp[off+128]=mn; tmp[off+129]=l[row]; }
-        float factor=0;
-        if (eff_splits==1 && l[row]>0) {
-            factor=1.0f/l[row];
-            if (!draft) factor*=1.0f/(1.0f+expf(__bfloat162float(p.sink[int64_t(t)*p.local_q_heads+h])-mn-logf(l[row])));
-        }
         #pragma unroll
         for (int dt=0;dt<16;++dt) {
             int d=dt*8+tg*2;
@@ -461,7 +484,14 @@ __global__ void attention_tensor(AttentionParams p, int splits, float* tmp, bool
             if (eff_splits>1) *reinterpret_cast<float2*>(tmp+off+d)=make_float2(x,y);
             else {
                 int64_t idx=(int64_t(t)*p.local_q_heads+h)*128+d;
-                x*=factor; y*=factor;
+                {
+                    x=l[row]>0 ? x/l[row] : 0; y=l[row]>0 ? y/l[row] : 0;
+                    x*=p.kv_v_inv_scale; y*=p.kv_v_inv_scale;
+                    if (!draft && l[row]>0) {
+                        float sink_factor=1.0f/(1.0f+expf(__bfloat162float(p.sink[int64_t(t)*p.local_q_heads+h])-mn-logf(l[row])));
+                        x*=sink_factor; y*=sink_factor;
+                    }
+                }
                 if (!draft) { x*=1.0f/(1.0f+expf(-__bfloat162float(p.gate[idx]))); y*=1.0f/(1.0f+expf(-__bfloat162float(p.gate[idx+1]))); }
                 *reinterpret_cast<__nv_bfloat162*>(p.out+idx)=__floats2bfloat162_rn(x,y);
             }
@@ -495,37 +525,29 @@ __global__ __launch_bounds__(192, 2) void attention_prefill_local(AttentionParam
             int t = p.cu_seqlens_q[b] + qi, h = kvh * 3 + row % 3;
             v = *reinterpret_cast<const uint4*>(p.q + (int64_t(t)*p.local_q_heads+h)*128 + col*8);
         }
+        v = bf16x8_to_f16x8(v);
         *reinterpret_cast<uint4*>(&sq[row][col*8]) = v;
     }
     __syncthreads();
     float o[16][4]={};
     float m[2]={-CUDART_INF_F,-CUDART_INF_F}, l[2]={0,0};
-    constexpr float scale=0.08838834764831845f*1.4426950408889634f;
+    const float scale=0.08838834764831845f*1.4426950408889634f*p.kv_k_inv_scale;
     constexpr float log2e=1.4426950408889634f;
     int blk_first=max(0,p.start_pos[b]+qstart-1023);
     int end=p.start_pos[b]+min(qstart+32,qlen);
     int qi_min_w=qstart+(warp*16)/3;
     for (int base=blk_first;base<end;base+=32) {
-        int nk=min(32,end-base), dim=p.local_kv_heads*128;
-        int r0=p.is_ring ? base%p.kv_stride : base;
+        int nk=min(32,end-base);
         int dlo=p.start_pos[b]+qstart-(base+31);
-        bool all_current=p.k_cur && base>=p.start_pos[b];
-        bool all_cache=!p.k_cur || base+nk<=p.start_pos[b];
         for (int i=tid;i<32*16;i+=192) {
-            int kr=i/16, col=(i%16)*8, slot=r0+kr;
-            if (p.is_ring && slot>=p.kv_stride) slot-=p.kv_stride;
-            const __nv_bfloat16 *kp=p.k_cache, *vp=p.v_cache;
+            int kr=i/16, col=(i%16)*8;
+            uint4 k=make_uint4(0,0,0,0), v=k;
             if (kr<nk) {
-                if (all_current || (!all_cache && base+kr>=p.start_pos[b])) {
-                    size_t off=size_t(p.cu_seqlens_q[b]+base+kr-p.start_pos[b])*dim+kvh*128+col;
-                    kp=p.k_cur+off; vp=p.v_cur+off;
-                } else {
-                    size_t off=(size_t(p.seq_ids[b])*p.kv_stride+slot)*dim+kvh*128+col;
-                    kp=p.k_cache+off; vp=p.v_cache+off;
-                }
+                k=fp8x8_e4m3_to_f16x8(*reinterpret_cast<const uint2*>(kv_address_fp8(p,b,base+kr,kvh,col,false)));
+                v=fp8x8_e4m3_to_f16x8(*reinterpret_cast<const uint2*>(kv_address_fp8(p,b,base+kr,kvh,col,true)));
             }
-            cp_async_ca_16(&sk[kr][col],kp,kr<nk ? 16 : 0);
-            cp_async_ca_16(&sv[kr][col],vp,kr<nk ? 16 : 0);
+            *reinterpret_cast<uint4*>(&sk[kr][col])=k;
+            *reinterpret_cast<uint4*>(&sv[kr][col])=v;
         }
         for (int i=tid;i<68*2;i+=192) {
             int dr=i/2, dist=dlo+dr, col=(i%2)*8;
@@ -543,8 +565,8 @@ __global__ __launch_bounds__(192, 2) void attention_prefill_local(AttentionParam
             for (int half=0; half<4; half+=2) {
                 uint32_t b0,b1,b2,b3;
                 ldmatrix_x4(b0,b1,b2,b3,&sk[half*8+(lane/16)*8+(lane%8)][d+((lane/8)%2)*8]);
-                mma_bf16_m16n8k16(s[half][0],s[half][1],s[half][2],s[half][3],a0,a1,a2,a3,b0,b1,s[half][0],s[half][1],s[half][2],s[half][3]);
-                mma_bf16_m16n8k16(s[half+1][0],s[half+1][1],s[half+1][2],s[half+1][3],a0,a1,a2,a3,b2,b3,s[half+1][0],s[half+1][1],s[half+1][2],s[half+1][3]);
+                mma_attn(s[half][0],s[half][1],s[half][2],s[half][3],a0,a1,a2,a3,b0,b1,s[half][0],s[half][1],s[half][2],s[half][3]);
+                mma_attn(s[half+1][0],s[half+1][1],s[half+1][2],s[half+1][3],a0,a1,a2,a3,b2,b3,s[half+1][0],s[half+1][1],s[half+1][2],s[half+1][3]);
             }
         }
         __syncthreads();
@@ -615,20 +637,20 @@ __global__ __launch_bounds__(192, 2) void attention_prefill_local(AttentionParam
                 if (has_val) { l[row]+=ps; m[row]=nm; }
             }
         }
-        uint32_t a0=pack_probs(prob[0][0],prob[0][1]);
-        uint32_t a1=pack_probs(prob[1][0],prob[1][1]);
-        uint32_t a2=pack_probs(prob[0][2],prob[0][3]);
-        uint32_t a3=pack_probs(prob[1][2],prob[1][3]);
-        uint32_t a4=pack_probs(prob[0][4],prob[0][5]);
-        uint32_t a5=pack_probs(prob[1][4],prob[1][5]);
-        uint32_t a6=pack_probs(prob[0][6],prob[0][7]);
-        uint32_t a7=pack_probs(prob[1][6],prob[1][7]);
+        uint32_t a0=pack_probs_attn(prob[0][0],prob[0][1]);
+        uint32_t a1=pack_probs_attn(prob[1][0],prob[1][1]);
+        uint32_t a2=pack_probs_attn(prob[0][2],prob[0][3]);
+        uint32_t a3=pack_probs_attn(prob[1][2],prob[1][3]);
+        uint32_t a4=pack_probs_attn(prob[0][4],prob[0][5]);
+        uint32_t a5=pack_probs_attn(prob[1][4],prob[1][5]);
+        uint32_t a6=pack_probs_attn(prob[0][6],prob[0][7]);
+        uint32_t a7=pack_probs_attn(prob[1][6],prob[1][7]);
         #pragma unroll
         for (int dt=0;dt<16;++dt) {
             uint32_t b0,b1,b2,b3;
             ldmatrix_x4_trans(b0,b1,b2,b3,&sv[lane][dt*8]);
-            mma_bf16_m16n8k16(o[dt][0],o[dt][1],o[dt][2],o[dt][3],a0,a1,a2,a3,b0,b1,o[dt][0],o[dt][1],o[dt][2],o[dt][3]);
-            mma_bf16_m16n8k16(o[dt][0],o[dt][1],o[dt][2],o[dt][3],a4,a5,a6,a7,b2,b3,o[dt][0],o[dt][1],o[dt][2],o[dt][3]);
+            mma_attn(o[dt][0],o[dt][1],o[dt][2],o[dt][3],a0,a1,a2,a3,b0,b1,o[dt][0],o[dt][1],o[dt][2],o[dt][3]);
+            mma_attn(o[dt][0],o[dt][1],o[dt][2],o[dt][3],a4,a5,a6,a7,b2,b3,o[dt][0],o[dt][1],o[dt][2],o[dt][3]);
         }
         __syncthreads();
     }
@@ -638,16 +660,20 @@ __global__ __launch_bounds__(192, 2) void attention_prefill_local(AttentionParam
         if (qi>=qlen) continue;
         int t=p.cu_seqlens_q[b]+qi, h=kvh*3+qr%3;
         float mn=m[row]>-1e30f ? m[row]*0.6931471805599453f : -CUDART_INF_F;
-        float factor=0;
-        if (l[row]>0) {
-            factor=1.0f/l[row];
-            factor*=1.0f/(1.0f+expf(__bfloat162float(p.sink[int64_t(t)*p.local_q_heads+h])-mn-logf(l[row])));
-        }
         #pragma unroll
         for (int dt=0;dt<16;++dt) {
             int d=dt*8+tg*2;
             int64_t idx=(int64_t(t)*p.local_q_heads+h)*128+d;
-            float x=o[dt][row*2]*factor, y=o[dt][row*2+1]*factor;
+            float x, y;
+            {
+                x=l[row]>0 ? o[dt][row*2]/l[row] : 0;
+                y=l[row]>0 ? o[dt][row*2+1]/l[row] : 0;
+                x*=p.kv_v_inv_scale; y*=p.kv_v_inv_scale;
+                if (l[row]>0) {
+                    float sink_factor=1.0f/(1.0f+expf(__bfloat162float(p.sink[int64_t(t)*p.local_q_heads+h])-mn-logf(l[row])));
+                    x*=sink_factor; y*=sink_factor;
+                }
+            }
             x*=1.0f/(1.0f+expf(-__bfloat162float(p.gate[idx])));
             y*=1.0f/(1.0f+expf(-__bfloat162float(p.gate[idx+1])));
             *reinterpret_cast<__nv_bfloat162*>(p.out+idx)=__floats2bfloat162_rn(x,y);
@@ -684,6 +710,7 @@ __global__ void attention_prefill(AttentionParams p, int splits, float* tmp) {
             int t = p.cu_seqlens_q[b] + qi, h = kvh * 3 + row % 3;
             v = *reinterpret_cast<const uint4*>(p.q + (int64_t(t)*p.local_q_heads+h)*128 + col*8);
         }
+        v = bf16x8_to_f16x8(v);
         *reinterpret_cast<uint4*>(&sq[row][col*8]) = v;
     }
     for (int i = tid; i < 96 * 2; i += 192) {
@@ -699,7 +726,7 @@ __global__ void attention_prefill(AttentionParams p, int splits, float* tmp) {
     float o[16][4] = {};
     float m[2] = {-CUDART_INF_F, -CUDART_INF_F}, l[2] = {0,0};
     int rows[2] = {warp*16+gid, warp*16+gid+8};
-    constexpr float scale = 0.08838834764831845f * 1.4426950408889634f;
+    const float scale = 0.08838834764831845f * 1.4426950408889634f * p.kv_k_inv_scale;
     constexpr float log2e = 1.4426950408889634f;
     int far_end=begin;
     int far_limit=p.start_pos[b]+qstart-1024;
@@ -707,16 +734,22 @@ __global__ void attention_prefill(AttentionParams p, int splits, float* tmp) {
         int max_far=min(end,far_limit+1);
         far_end=begin+((max_far-begin)&~31);
     }
+    auto sk_fp8=reinterpret_cast<uint8_t (*)[32][128]>(sk1);
+    auto sv_fp8=reinterpret_cast<uint8_t (*)[32][128]>(sv1);
     if (far_end>begin) {
-        issue_global_tile(p,b,kvh,begin,32,sk0,sv0);
+        issue_global_tile_fp8_async(p,b,kvh,begin,32,sk_fp8[0],sv_fp8[0]);
         cp_async_wait0();
         __syncthreads();
     }
     for (int base=begin; base<far_end; base+=32) {
         int stage=((base-begin)/32)&1;
-        auto sk=stage ? sk1 : sk0;
-        auto sv=stage ? sv1 : sv0;
-        if (base+32<far_end) issue_global_tile(p,b,kvh,base+32,32,stage ? sk0 : sk1,stage ? sv0 : sv1);
+        auto sk=sk0;
+        auto sv=sv0;
+        {
+            if (base+32<far_end) issue_global_tile_fp8_async(p,b,kvh,base+32,32,sk_fp8[1-stage],sv_fp8[1-stage]);
+            unpack_global_tile_fp8(32,sk_fp8[stage],sv_fp8[stage],sk,sv);
+            __syncthreads();
+        }
         float s[4][4] = {};
         #pragma unroll
         for (int d=0; d<128; d+=16) {
@@ -726,8 +759,8 @@ __global__ void attention_prefill(AttentionParams p, int splits, float* tmp) {
             for (int half=0; half<4; half+=2) {
                 uint32_t b0,b1,b2,b3;
                 ldmatrix_x4(b0,b1,b2,b3,&sk[half*8+(lane/16)*8+(lane%8)][d+((lane/8)%2)*8]);
-                mma_bf16_m16n8k16(s[half][0],s[half][1],s[half][2],s[half][3],a0,a1,a2,a3,b0,b1,s[half][0],s[half][1],s[half][2],s[half][3]);
-                mma_bf16_m16n8k16(s[half+1][0],s[half+1][1],s[half+1][2],s[half+1][3],a0,a1,a2,a3,b2,b3,s[half+1][0],s[half+1][1],s[half+1][2],s[half+1][3]);
+                mma_attn(s[half][0],s[half][1],s[half][2],s[half][3],a0,a1,a2,a3,b0,b1,s[half][0],s[half][1],s[half][2],s[half][3]);
+                mma_attn(s[half+1][0],s[half+1][1],s[half+1][2],s[half+1][3],a0,a1,a2,a3,b2,b3,s[half+1][0],s[half+1][1],s[half+1][2],s[half+1][3]);
             }
         }
         #pragma unroll
@@ -750,20 +783,20 @@ __global__ void attention_prefill(AttentionParams p, int splits, float* tmp) {
             ps+=__shfl_xor_sync(FULL,ps,1); ps+=__shfl_xor_sync(FULL,ps,2);
             l[row]+=ps; m[row]=nm;
         }
-        uint32_t a0=pack_probs(prob[0][0],prob[0][1]);
-        uint32_t a1=pack_probs(prob[1][0],prob[1][1]);
-        uint32_t a2=pack_probs(prob[0][2],prob[0][3]);
-        uint32_t a3=pack_probs(prob[1][2],prob[1][3]);
-        uint32_t a4=pack_probs(prob[0][4],prob[0][5]);
-        uint32_t a5=pack_probs(prob[1][4],prob[1][5]);
-        uint32_t a6=pack_probs(prob[0][6],prob[0][7]);
-        uint32_t a7=pack_probs(prob[1][6],prob[1][7]);
+        uint32_t a0=pack_probs_attn(prob[0][0],prob[0][1]);
+        uint32_t a1=pack_probs_attn(prob[1][0],prob[1][1]);
+        uint32_t a2=pack_probs_attn(prob[0][2],prob[0][3]);
+        uint32_t a3=pack_probs_attn(prob[1][2],prob[1][3]);
+        uint32_t a4=pack_probs_attn(prob[0][4],prob[0][5]);
+        uint32_t a5=pack_probs_attn(prob[1][4],prob[1][5]);
+        uint32_t a6=pack_probs_attn(prob[0][6],prob[0][7]);
+        uint32_t a7=pack_probs_attn(prob[1][6],prob[1][7]);
         #pragma unroll
         for (int dt=0;dt<16;++dt) {
             uint32_t b0,b1,b2,b3;
             ldmatrix_x4_trans(b0,b1,b2,b3,&sv[lane][dt*8]);
-            mma_bf16_m16n8k16(o[dt][0],o[dt][1],o[dt][2],o[dt][3],a0,a1,a2,a3,b0,b1,o[dt][0],o[dt][1],o[dt][2],o[dt][3]);
-            mma_bf16_m16n8k16(o[dt][0],o[dt][1],o[dt][2],o[dt][3],a4,a5,a6,a7,b2,b3,o[dt][0],o[dt][1],o[dt][2],o[dt][3]);
+            mma_attn(o[dt][0],o[dt][1],o[dt][2],o[dt][3],a0,a1,a2,a3,b0,b1,o[dt][0],o[dt][1],o[dt][2],o[dt][3]);
+            mma_attn(o[dt][0],o[dt][1],o[dt][2],o[dt][3],a4,a5,a6,a7,b2,b3,o[dt][0],o[dt][1],o[dt][2],o[dt][3]);
         }
         if (base+32<far_end) { cp_async_wait0(); __syncthreads(); }
     }
@@ -781,21 +814,15 @@ __global__ void attention_prefill(AttentionParams p, int splits, float* tmp) {
     for (int base=far_end; base<end; base+=32) {
         auto sk=sk0; auto sv=sv0;
         int nk=min(32,end-base), dlo=p.start_pos[b]+qstart-(base+31);
-        bool page_aligned = p.global_layer_idx >= 0 && (base & 31) == 0;
-        const __nv_bfloat16* page_k = nullptr;
-        if (page_aligned) {
-            int blk = p.block_table[size_t(p.seq_ids[b]) * p.max_blocks_per_seq + (base >> 5)];
-            page_k = p.global_kv_pool + ((size_t(blk) * 18 + p.global_layer_idx * 2) * 32 + (base & 31)) * (p.local_kv_heads * 128) + kvh * 128;
-        }
         for (int i = tid; i < 32*16; i += 192) {
             int kr = i/16, col = i%16;
             uint4 k = make_uint4(0,0,0,0), v = k;
             if (kr < nk) {
                 int pos = base+kr;
-                const __nv_bfloat16* kp = page_aligned ? page_k + size_t(kr) * p.local_kv_heads * 128 + col*8 : kv_address(p,b,pos,kvh,col*8,false);
-                const __nv_bfloat16* vp = page_aligned ? kp + size_t(32) * p.local_kv_heads * 128 : kv_address(p,b,pos,kvh,col*8,true);
-                k = *reinterpret_cast<const uint4*>(kp);
-                v = *reinterpret_cast<const uint4*>(vp);
+                {
+                    k = fp8x8_e4m3_to_f16x8(*reinterpret_cast<const uint2*>(kv_address_fp8(p,b,pos,kvh,col*8,false)));
+                    v = fp8x8_e4m3_to_f16x8(*reinterpret_cast<const uint2*>(kv_address_fp8(p,b,pos,kvh,col*8,true)));
+                }
             }
             *reinterpret_cast<uint4*>(&sk[kr][col*8]) = k;
             *reinterpret_cast<uint4*>(&sv[kr][col*8]) = v;
@@ -821,8 +848,8 @@ __global__ void attention_prefill(AttentionParams p, int splits, float* tmp) {
             for (int half=0; half<4; half+=2) {
                 uint32_t b0,b1,b2,b3;
                 ldmatrix_x4(b0,b1,b2,b3,&sk[half*8+(lane/16)*8+(lane%8)][d+((lane/8)%2)*8]);
-                mma_bf16_m16n8k16(s[half][0],s[half][1],s[half][2],s[half][3],a0,a1,a2,a3,b0,b1,s[half][0],s[half][1],s[half][2],s[half][3]);
-                mma_bf16_m16n8k16(s[half+1][0],s[half+1][1],s[half+1][2],s[half+1][3],a0,a1,a2,a3,b2,b3,s[half+1][0],s[half+1][1],s[half+1][2],s[half+1][3]);
+                mma_attn(s[half][0],s[half][1],s[half][2],s[half][3],a0,a1,a2,a3,b0,b1,s[half][0],s[half][1],s[half][2],s[half][3]);
+                mma_attn(s[half+1][0],s[half+1][1],s[half+1][2],s[half+1][3],a0,a1,a2,a3,b2,b3,s[half+1][0],s[half+1][1],s[half+1][2],s[half+1][3]);
             }
         }
         #pragma unroll
@@ -868,20 +895,20 @@ __global__ void attention_prefill(AttentionParams p, int splits, float* tmp) {
             ps+=__shfl_xor_sync(FULL,ps,1); ps+=__shfl_xor_sync(FULL,ps,2);
             if (has_val) { l[row]+=ps; m[row]=nm; }
         }
-        uint32_t a0=pack_probs(prob[0][0],prob[0][1]);
-        uint32_t a1=pack_probs(prob[1][0],prob[1][1]);
-        uint32_t a2=pack_probs(prob[0][2],prob[0][3]);
-        uint32_t a3=pack_probs(prob[1][2],prob[1][3]);
-        uint32_t a4=pack_probs(prob[0][4],prob[0][5]);
-        uint32_t a5=pack_probs(prob[1][4],prob[1][5]);
-        uint32_t a6=pack_probs(prob[0][6],prob[0][7]);
-        uint32_t a7=pack_probs(prob[1][6],prob[1][7]);
+        uint32_t a0=pack_probs_attn(prob[0][0],prob[0][1]);
+        uint32_t a1=pack_probs_attn(prob[1][0],prob[1][1]);
+        uint32_t a2=pack_probs_attn(prob[0][2],prob[0][3]);
+        uint32_t a3=pack_probs_attn(prob[1][2],prob[1][3]);
+        uint32_t a4=pack_probs_attn(prob[0][4],prob[0][5]);
+        uint32_t a5=pack_probs_attn(prob[1][4],prob[1][5]);
+        uint32_t a6=pack_probs_attn(prob[0][6],prob[0][7]);
+        uint32_t a7=pack_probs_attn(prob[1][6],prob[1][7]);
         #pragma unroll
         for (int dt=0;dt<16;++dt) {
             uint32_t b0,b1,b2,b3;
             ldmatrix_x4_trans(b0,b1,b2,b3,&sv[lane][dt*8]);
-            mma_bf16_m16n8k16(o[dt][0],o[dt][1],o[dt][2],o[dt][3],a0,a1,a2,a3,b0,b1,o[dt][0],o[dt][1],o[dt][2],o[dt][3]);
-            mma_bf16_m16n8k16(o[dt][0],o[dt][1],o[dt][2],o[dt][3],a4,a5,a6,a7,b2,b3,o[dt][0],o[dt][1],o[dt][2],o[dt][3]);
+            mma_attn(o[dt][0],o[dt][1],o[dt][2],o[dt][3],a0,a1,a2,a3,b0,b1,o[dt][0],o[dt][1],o[dt][2],o[dt][3]);
+            mma_attn(o[dt][0],o[dt][1],o[dt][2],o[dt][3],a4,a5,a6,a7,b2,b3,o[dt][0],o[dt][1],o[dt][2],o[dt][3]);
         }
         __syncthreads();
     }
@@ -894,11 +921,6 @@ __global__ void attention_prefill(AttentionParams p, int splits, float* tmp) {
         float mn=m[row]>-1e30f ? m[row]*0.6931471805599453f : -CUDART_INF_F;
         int64_t off=((int64_t(t)*p.local_q_heads+h)*splits+split)*STRIDE;
         if (splits>1 && tg==0) { tmp[off+128]=mn; tmp[off+129]=l[row]; }
-        float factor=0;
-        if (splits==1 && l[row]>0) {
-            factor=1.0f/l[row];
-            factor*=1.0f/(1.0f+expf(__bfloat162float(p.sink[int64_t(t)*p.local_q_heads+h])-mn-logf(l[row])));
-        }
         #pragma unroll
         for (int dt=0;dt<16;++dt) {
             int d=dt*8+tg*2;
@@ -906,7 +928,14 @@ __global__ void attention_prefill(AttentionParams p, int splits, float* tmp) {
             if (splits>1) *reinterpret_cast<float2*>(tmp+off+d)=make_float2(x,y);
             else {
                 int64_t idx=(int64_t(t)*p.local_q_heads+h)*128+d;
-                x*=factor; y*=factor;
+                {
+                    x=l[row]>0 ? x/l[row] : 0; y=l[row]>0 ? y/l[row] : 0;
+                    x*=p.kv_v_inv_scale; y*=p.kv_v_inv_scale;
+                    if (l[row]>0) {
+                        float sink_factor=1.0f/(1.0f+expf(__bfloat162float(p.sink[int64_t(t)*p.local_q_heads+h])-mn-logf(l[row])));
+                        x*=sink_factor; y*=sink_factor;
+                    }
+                }
                 { x*=1.0f/(1.0f+expf(-__bfloat162float(p.gate[idx]))); y*=1.0f/(1.0f+expf(-__bfloat162float(p.gate[idx+1]))); }
                 *reinterpret_cast<__nv_bfloat162*>(p.out+idx)=__floats2bfloat162_rn(x,y);
             }

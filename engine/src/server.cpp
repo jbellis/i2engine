@@ -496,6 +496,7 @@ int run_server(const ServerConfig& config) {
         IpcReadyInfo ready; ready.model=config.model; ready.max_batch=config.max_batch; ready.max_context=max_ctx; ready.gpu_kv_blocks=blocks; ready.gpu_kv_tokens=int64_t(blocks)*32; ready.cpu_kv_blocks=kc.max_cpu_blocks;
         ipc.start(config.socket,ready);
         std::cerr << "Serving devices"; for (int d:config.devices) std::cerr << ' ' << d;
+        std::cerr << "; KV=FP8";
         if(disk_store) std::cerr << "; Disk KV blocks=" << disk_blocks << " tails=" << config.disk_tail_slots;
         std::cerr << "; GPU KV blocks=" << blocks << " tokens=" << ready.gpu_kv_tokens << "; CPU blocks=" << kc.max_cpu_blocks << " tails=" << kc.max_cpu_tail_slots << "; batch=" << config.max_batch << " context=" << max_ctx << "; socket=" << config.socket << '\n';
         using Req = std::shared_ptr<ActiveRequest>;

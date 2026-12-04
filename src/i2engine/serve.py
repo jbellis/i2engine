@@ -810,10 +810,10 @@ def plan_replicas(gpus, avail_ram_gib=None, explicit_groups=None, host_ram_gb=No
         vram = min(usable_mib(g) for g in group) / 1024
         util, reserve = (.95, .35) if vram < 20 else (.94, .60)
         head = max(.8, vram * util - reserve - (22.4 if tp == 1 else 12.0))
-        slot = .180 if tp == 1 else .093
+        slot = .102 if tp == 1 else .057
         raw = int(head * .30 / slot)
         batch = max(4, min(32 if head >= 40 else 24, (raw + 1) // 2 * 2))
-        estimates.append(int(max(.5, head - batch * slot) * tp * 1024 / 1.125 * 32))
+        estimates.append(int(max(.5, head - batch * slot) * tp * 1024 / 0.5625 * 32))
         scores = [factors(g) for g in group]
         pw, dw = min(x[0] for x in scores), min(x[1] for x in scores)
         if tp == 2:
@@ -837,8 +837,13 @@ def plan_replicas(gpus, avail_ram_gib=None, explicit_groups=None, host_ram_gb=No
     return specs
 
 
+HOST_TAIL_GIB = .097
+DISK_TAIL_GIB = .098
+
+
 def _scale_host_cache(specs, budget, explicit=False):
-    footprint = sum(s['cpu_kv_gb'] + s['cpu_tail_slots'] * .185 for s in specs)
+    tail_gib = HOST_TAIL_GIB
+    footprint = sum(s['cpu_kv_gb'] + s['cpu_tail_slots'] * tail_gib for s in specs)
     scale = budget / footprint if footprint > 0 else 0.0
     if not explicit:
         scale = min(1.0, scale)
@@ -847,7 +852,7 @@ def _scale_host_cache(specs, budget, explicit=False):
         spec['cpu_tail_slots'] = min(512, int(spec['cpu_tail_slots'] * scale)) if explicit else int(spec['cpu_tail_slots'] * scale)
         spec['cpu_kv_gb'] = round(spec['cpu_kv_gb'] * scale, 2)
     if explicit and footprint > 0:
-        remaining = max(0.0, budget - sum(s['cpu_tail_slots'] * .185 for s in specs))
+        remaining = max(0.0, budget - sum(s['cpu_tail_slots'] * tail_gib for s in specs))
         total = sum(weights)
         for spec, weight in zip(specs, weights):
             spec['cpu_kv_gb'] = math.floor((remaining * weight / total if total else remaining / len(specs)) * 100 + 1e-9) / 100
@@ -866,15 +871,15 @@ def plan_disk_cache(specs, disk_kv_dir, disk_kv_gb=None, explicit_disk_tail_slot
     for spec, weight in zip(specs, weights):
         share = total * weight / weight_total if weight_total else total / len(specs)
         if explicit_disk_tail_slots is not None:
-            tails = min(explicit_disk_tail_slots, int((share + 1e-12) / .186))
+            tails = min(explicit_disk_tail_slots, int((share + 1e-12) / DISK_TAIL_GIB))
         else:
             max_auto_tails = max(48, int(spec.get('max_batch', 24)) * 3)
-            tails = min(max_auto_tails, int(share * (.50 if spec.get('soft_prompt_cap') is not None else .40) / .186))
+            tails = min(max_auto_tails, int(share * (.50 if spec.get('soft_prompt_cap') is not None else .40) / DISK_TAIL_GIB))
             if share < .5:
                 tails = 0
-            elif share >= 1.0 and max(4, tails) * .186 <= share * .55:
+            elif share >= 1.0 and max(4, tails) * DISK_TAIL_GIB <= share * .55:
                 tails = max(4, tails)
-        remaining = max(0.0, share - tails * .186)
+        remaining = max(0.0, share - tails * DISK_TAIL_GIB)
         kv = round(remaining, 2)
         if kv > remaining:
             kv = math.floor(remaining * 100 + 1e-9) / 100

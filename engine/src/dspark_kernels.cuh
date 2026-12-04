@@ -73,8 +73,8 @@ void launch_dspark_ctx_kv_store(
     const __nv_bfloat16* k_norm_ctx_gamma,
     const int32_t* seq_ids,
     const int32_t* positions,
-    __nv_bfloat16* k_cache,
-    __nv_bfloat16* v_cache,
+    uint8_t* k_cache,
+    uint8_t* v_cache,
     int T,
     int nkv,
     int head_dim,
@@ -90,8 +90,8 @@ void launch_dspark_self_kv_store(
     const __nv_bfloat16* V_in,
     const int32_t* seq_ids,
     const int32_t* positions,
-    __nv_bfloat16* k_cache,
-    __nv_bfloat16* v_cache,
+    uint8_t* k_cache,
+    uint8_t* v_cache,
     int T,
     int nkv,
     int head_dim,
@@ -149,8 +149,8 @@ void launch_dspark_markov_build_ctx_in(
 // Given base_logits[B, local_vocab] BF16 (for this step i), bias[B, local_vocab] BF16:
 // Computes local max of bf16(base + bias) over global_id < unpadded_vocab_size (treating NaN as -inf).
 // Outputs local_max_val[B] FP32 and local_max_id[B] int32 (global ID = vocab_offset + local_idx).
-void launch_dspark_qkv_packed(const __nv_bfloat16*, __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const int32_t*, const int32_t*, __nv_bfloat16*, __nv_bfloat16*, int, int, int, int, int, bool, float, float, __nv_bfloat16*, const int32_t*, int, int, cudaStream_t);
-void launch_dspark_ctx_packed(const __nv_bfloat16*, const __nv_bfloat16*, const int32_t*, const int32_t*, __nv_bfloat16*, __nv_bfloat16*, int, int, int, int, bool, float, float, __nv_bfloat16*, const int32_t*, int, int, const int32_t*, cudaStream_t);
+void launch_dspark_qkv_packed(const __nv_bfloat16*, __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const int32_t*, const int32_t*, uint8_t*, uint8_t*, int, int, int, int, int, bool, float, float, uint8_t*, const int32_t*, int, int, cudaStream_t);
+void launch_dspark_ctx_packed(const __nv_bfloat16*, const __nv_bfloat16*, const int32_t*, const int32_t*, uint8_t*, uint8_t*, int, int, int, int, bool, float, float, uint8_t*, const int32_t*, int, int, const int32_t*, cudaStream_t);
 void launch_dspark_silu_packed(const __nv_bfloat16*, __nv_bfloat16*, int, int, cudaStream_t);
 
 void launch_dspark_markov_add_argmax(

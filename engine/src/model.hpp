@@ -180,7 +180,7 @@ struct Inkling2Worker {
     int visit_global_idx[kMaxVisits] = {};
     int visit_local_idx[kMaxVisits] = {};
     int32_t* d_seq_max_pos = nullptr;
-    bf16* global_kv_pool = nullptr;
+    uint8_t* global_kv_pool = nullptr;
     int num_gpu_blocks = 0;
     int max_blocks_per_seq = 0;
     int32_t* d_block_table = nullptr;
@@ -213,16 +213,16 @@ struct Inkling2Worker {
     const bf16* mtp_fold_bias = nullptr;     // [local_vocab]
 
     // KV caches & sconv histories (48 visits)
-    bf16* k_cache[kMaxVisits] = {};
-    bf16* v_cache[kMaxVisits] = {};
+    uint8_t* k_cache[kMaxVisits] = {};
+    uint8_t* v_cache[kMaxVisits] = {};
     bf16* k_sconv_hist[kMaxVisits] = {};
     bf16* v_sconv_hist[kMaxVisits] = {};
     bf16* attn_sconv_hist[kMaxVisits] = {};
     bf16* mlp_sconv_hist[kMaxVisits] = {};
 
     // DSpark KV caches (3 draft layers, replicated full 8 KV heads)
-    bf16* dspark_k_cache[3] = {};
-    bf16* dspark_v_cache[3] = {};
+    uint8_t* dspark_k_cache[3] = {};
+    uint8_t* dspark_v_cache[3] = {};
 
     // Activation scratch buffers (preallocated for max_tokens)
     bf16* buf_stack = nullptr;         // [5, max_tokens, H]
@@ -247,8 +247,8 @@ struct Inkling2Worker {
     bf16* buf_sink = nullptr;          // [max_tokens, local_q_heads]
     bf16* buf_k_raw = nullptr;         // [max_tokens, kv_dim]
     bf16* buf_v_raw = nullptr;         // [max_tokens, kv_dim]
-    bf16* buf_k_conv = nullptr;        // [max_tokens, kv_dim]
-    bf16* buf_v_conv = nullptr;        // [max_tokens, kv_dim]
+    uint8_t* buf_k_conv = nullptr;        // [max_tokens, kv_dim]
+    uint8_t* buf_v_conv = nullptr;        // [max_tokens, kv_dim]
     bf16* buf_dyn_k = nullptr;         // [max_tokens, local_kv_heads * 4]
     bf16* buf_dyn_v = nullptr;         // [max_tokens, local_kv_heads * 4]
     bf16* buf_attn_out_heads = nullptr;// [max_tokens, q_dim]

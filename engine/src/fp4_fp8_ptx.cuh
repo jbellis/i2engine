@@ -8,6 +8,15 @@
 
 namespace i2m {
 
+inline constexpr float kTargetKvKScale = 16.0f;
+inline constexpr float kTargetKvKInvScale = 0.0625f;
+inline constexpr float kTargetKvVScale = 32.0f;
+inline constexpr float kTargetKvVInvScale = 0.03125f;
+
+__device__ __forceinline__ uint8_t quantize_f32_to_fp8_e4m3(float x) {
+    return __nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3);
+}
+
 // Software E2M1 nibble decode fallback for SM86/SM89 (used in 4-GPU heterogeneous mode).
 __device__ __forceinline__ float e2m1_nibble_to_f32_sw(uint32_t code) {
     // 16-entry exact E2M1 table: 0, 0.5, 1, 1.5, 2, 3, 4, 6 and negatives
@@ -122,6 +131,40 @@ __device__ __forceinline__ uint32_t half2_to_bf16x2_u32(__half2 h) {
     float2 f = __half22float2(h);
     __nv_bfloat162 b = __float22bfloat162_rn(f);
     return *reinterpret_cast<uint32_t*>(&b);
+}
+
+__device__ __forceinline__ float4 fp8x4_e4m3_to_float4(uint32_t packed4) {
+    __half2 h0, h1;
+    fp8x4_e4m3_to_half2x2(packed4, h0, h1);
+    float2 a = __half22float2(h0), b = __half22float2(h1);
+    return make_float4(a.x, a.y, b.x, b.y);
+}
+
+__device__ __forceinline__ uint4 fp8x8_e4m3_to_f16x8(uint2 packed8) {
+    __half2 h0, h1, h2, h3;
+    fp8x4_e4m3_to_half2x2(packed8.x, h0, h1);
+    fp8x4_e4m3_to_half2x2(packed8.y, h2, h3);
+    return make_uint4(*reinterpret_cast<uint32_t*>(&h0), *reinterpret_cast<uint32_t*>(&h1),
+                      *reinterpret_cast<uint32_t*>(&h2), *reinterpret_cast<uint32_t*>(&h3));
+}
+
+__device__ __forceinline__ uint4 bf16x8_to_f16x8(uint4 x) {
+    uint32_t in[4] = {x.x, x.y, x.z, x.w};
+    uint32_t out[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float a = __bfloat162float(__ushort_as_bfloat16(in[i] & 0xffff));
+        float b = __bfloat162float(__ushort_as_bfloat16(in[i] >> 16));
+        __half2 h = __floats2half2_rn(fminf(fmaxf(a, -65504.0f), 65504.0f),
+                                       fminf(fmaxf(b, -65504.0f), 65504.0f));
+        out[i] = *reinterpret_cast<uint32_t*>(&h);
+    }
+    return make_uint4(out[0], out[1], out[2], out[3]);
+}
+
+__device__ __forceinline__ uint32_t pack_probs_f16(float a, float b) {
+    __half2 h = __floats2half2_rn(a, b);
+    return *reinterpret_cast<uint32_t*>(&h);
 }
 
 __device__ __forceinline__ void mma_bf16_m16n8k16(
