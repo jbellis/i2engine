@@ -157,7 +157,7 @@ def test_replica_routing():
     assert router2.select(turn1, block_hashes(turn1))[0] is tiny
     turn2 = turn1 + list(range(4000, 24000))
     assert router2.select(turn2, block_hashes(turn2))[0] is big
-    # Heterogeneous routing: large prompts always route to large-VRAM replicas,
+    # Heterogeneous routing: idle large-VRAM replicas attract large prompts,
     # while shorter prompts spread across all replicas once large replicas carry load.
     fast0 = ReplicaEndpoint('fast0', Client(500000), speed_weight=1.0, prefill_weight=1.0, decode_weight=1.0)
     fast1 = ReplicaEndpoint('fast1', Client(500000), speed_weight=1.0, prefill_weight=1.0, decode_weight=1.0)
@@ -209,7 +209,7 @@ def test_replica_health_metrics(tmp_path):
                 await send({'type': 'ready', 'model': 'test', 'max_context': 4096 + index, 'max_batch': 10 + index})
                 while line := await reader.readline():
                     if json.loads(line)['type'] == 'stats':
-                        await send({'type': 'stats_resp', 'running': index + 1, 'gen_tokens_total': 10 * (index + 1), 'mean_accept_len': index + 1})
+                        await send({'type': 'stats_resp', 'running': index + 1, 'gen_tokens_total': 10 * (index + 1), 'mean_accept_len': index + 1, **{k: index + 1 for k in ('disk_blocks_cached', 'disk_blocks_max', 'disk_tails_cached', 'disk_tails_max', 'disk_block_restores', 'disk_tail_restores', 'disk_evictions')}})
                 writer.close()
             path = str(tmp_path / f'{i}.sock')
             servers.append(await asyncio.start_unix_server(engine, path))
@@ -218,6 +218,8 @@ def test_replica_health_metrics(tmp_path):
             health = await (await client.get('/health')).json()
             assert (health['replicas'], health['max_batch'], health['max_context']) == (2, 21, 4097)
             metrics = await (await client.get('/metrics')).json()
+            for field in ('disk_blocks_cached', 'disk_blocks_max', 'disk_tails_cached', 'disk_tails_max', 'disk_block_restores', 'disk_tail_restores', 'disk_evictions'):
+                assert metrics[field] == 3
             assert metrics['running'] == 3
             assert metrics['gen_tokens_total'] == 30
             assert metrics['mean_accept_len'] == 5 / 3
@@ -239,7 +241,7 @@ def test_hardware_replica_plans():
     assert [(s['devices'], s['tp'], s['max_batch'], s['prefill_chunk']) for s in specs] == [
         ('1', 1, 24, 4096), ('3', 1, 24, 4096), ('0,2', 2, 10, 2048),
     ]
-    assert specs[0]['soft_prompt_cap'] is None and specs[2]['soft_prompt_cap'] == 23552
+    assert specs[0]['soft_prompt_cap'] is None and specs[2]['soft_prompt_cap'] == 35840
     assert 0.40 <= specs[2]['prefill_weight'] <= 0.50 and 0.75 <= specs[2]['decode_weight'] <= 0.90
     assert [(s['cpu_kv_gb'], s['cpu_tail_slots']) for s in specs] == [(12.0, 64), (12.0, 64), (8.0, 96)]
     h100 = plan_replicas([gpu(0, 80, 9), gpu(1, 24, 8.9, 10501), gpu(2, 24, 8.9, 10501)], 128)
@@ -247,7 +249,7 @@ def test_hardware_replica_plans():
         ('0', 1, 32, None), ('1,2', 2, 24, None),
     ]
     h100_5090 = plan_replicas([gpu(0, 80, 9), gpu(1, 32, 12, 14001)], 128)
-    assert h100_5090[0]['soft_prompt_cap'] is None and 24576 <= h100_5090[1]['soft_prompt_cap'] <= 32768
+    assert h100_5090[0]['soft_prompt_cap'] is None and h100_5090[1]['soft_prompt_cap'] == 47104
     assert [s['tp'] for s in plan_replicas([gpu(0, 32, 12), gpu(1, 24, 8.9)])] == [2]
     assert [s['devices'] for s in plan_replicas([gpu(0, 48, 12), gpu(1, 16, 8.6)])] == ['0']
     mixed4 = plan_replicas([gpu(0, 24, 8.6), gpu(1, 24, 8.9), gpu(2, 24, 8.6), gpu(3, 24, 8.9)])
@@ -407,3 +409,159 @@ def test_disconnect_during_prompt_encode_returns_503():
             assert resp.status == 503
 
     asyncio.run(run())
+
+
+def test_explicit_host_budgets():
+    from i2engine.serve import GpuInfo, plan_replicas
+    gpus = [GpuInfo(i, 48 * 1024, 12) for i in range(2)]
+    for budget in (0, 16, 128, 1000):
+        specs = plan_replicas(gpus, 256, host_ram_gb=budget)
+        used = sum(s['cpu_kv_gb'] + .185 * s['cpu_tail_slots'] for s in specs)
+        assert used <= budget + 1e-9
+        assert budget - used < .03
+        assert all(s['cpu_tail_slots'] <= 512 for s in specs)
+
+
+def test_nested_cgroups(monkeypatch):
+    from pathlib import Path
+    from i2engine.serve import _cgroup_available_ram_gib
+    gib = 1024 ** 3
+    files = {'/proc/self/cgroup': '0::/a/b\n5:cpu,memory:/x/y\n',
+             '/sys/fs/cgroup/a/b/memory.max': str(10*gib),
+             '/sys/fs/cgroup/a/b/memory.current': str(4*gib),
+             '/sys/fs/cgroup/a/memory.max': str(8*gib),
+             '/sys/fs/cgroup/a/memory.current': str(6*gib),
+             '/sys/fs/cgroup/memory/x/y/memory.limit_in_bytes': str(20*gib),
+             '/sys/fs/cgroup/memory/x/y/memory.usage_in_bytes': str(19*gib)}
+    def read(path, *args, **kwargs):
+        if str(path) not in files:
+            raise FileNotFoundError(str(path))
+        return files[str(path)]
+    monkeypatch.setattr(Path, 'read_text', read)
+    assert _cgroup_available_ram_gib() == 1
+    files['/sys/fs/cgroup/memory/x/y/memory.limit_in_bytes'] = str(18*gib)
+    assert _cgroup_available_ram_gib() == 0
+
+
+def test_disk_planning_and_manager(tmp_path, capsys):
+    from i2engine.serve import plan_disk_cache, EngineSubprocessManager
+    specs = [{'prefill_weight': 1, 'decode_weight': 1}, {'prefill_weight': 3, 'decode_weight': 3}]
+    plan_disk_cache(specs, tmp_path, 100, free_disk_gib=40)
+    assert 'capped' in capsys.readouterr().err
+    used = [s['disk_kv_gb'] + s['disk_tail_slots'] * .186 for s in specs]
+    assert used[0] <= 7.5 and used[1] <= 22.5
+    assert abs(used[1] / used[0] - 3) < .01
+    plan_disk_cache(specs, tmp_path, 1, explicit_disk_tail_slots=100, free_disk_gib=100)
+    assert sum(s['disk_kv_gb'] + s['disk_tail_slots'] * .186 for s in specs) <= 1
+    plan_disk_cache(specs, tmp_path, 0, explicit_disk_tail_slots=10, free_disk_gib=100)
+    assert all(s['disk_kv_gb'] == s['disk_tail_slots'] == 0 for s in specs)
+    for directory, kv, tails, enabled in [(None, 1, 1, False), (str(tmp_path), 0, 0, False), (str(tmp_path), 1, 0, True), (str(tmp_path), 0, 1, True)]:
+        manager = EngineSubprocessManager(disk_kv_dir=directory, disk_kv_gb=kv, disk_tail_slots=tails)
+        assert all((flag in manager.args) == enabled for flag in ('--disk-kv-dir', '--disk-kv-gb', '--disk-tail-slots'))
+        manager.tempdir.cleanup()
+
+
+def test_cli_manual_cache_and_validation(monkeypatch, tmp_path):
+    import sys
+    import pytest
+    import i2engine.serve as serve
+    captured = []
+    monkeypatch.setattr(serve.web, 'run_app', lambda app, **kwargs: captured.append(app))
+    monkeypatch.setattr(serve, 'create_app', lambda **kwargs: kwargs)
+    monkeypatch.setattr(serve.shutil, 'disk_usage', lambda path: type('Usage', (), {'free': 100 * 1024**3})())
+    def run(*args):
+        monkeypatch.setattr(sys, 'argv', ['serve', *args])
+        serve.main()
+    run('--tp', '2', '--host-ram-gb', '12', '--disk-kv-dir', str(tmp_path), '--disk-kv-gb', '8')
+    args = captured[-1]['manager'].args
+    def value(flag):
+        return args[args.index(flag) + 1]
+    assert float(value('--cpu-kv-gb')) + int(value('--cpu-tail-slots')) * .185 <= 12
+    assert float(value('--disk-kv-gb')) + int(value('--disk-tail-slots')) * .186 <= 8
+    run('--tp', '2', '--host-ram-gb', '0', '--cpu-kv-gb', '5')
+    assert captured[-1]['manager'].args[captured[-1]['manager'].args.index('--cpu-kv-gb') + 1] == '5.0'
+    for args in [('--host-ram-gb', 'nan'), ('--host-ram-gb', '-1'), ('--disk-kv-gb', '2'), ('--disk-tail-slots', '-1', '--disk-kv-dir', str(tmp_path)), ('--disk-kv-gb', 'inf', '--disk-kv-dir', str(tmp_path)), ('--disk-kv-dir', str(tmp_path / 'missing'))]:
+        with pytest.raises(SystemExit):
+            run(*args)
+
+
+def test_soft_prompt_cap_spills_under_backlog():
+    from types import SimpleNamespace
+    from i2engine.serve import ReplicaEndpoint, ReplicaRouter
+    def client(capacity):
+        return SimpleNamespace(connected=True, ready={'max_context': 200000, 'gpu_kv_tokens': capacity})
+    fast = ReplicaEndpoint('fast', client(500000))
+    small = ReplicaEndpoint('small', client(112000), prefill_weight=.45, decode_weight=.8, soft_prompt_cap=55296)
+    router = ReplicaRouter([fast, small])
+    prompt = [0] * 70000
+    assert router.select(prompt, [])[0] is fast
+    fast.in_flight_reqs = 20
+    assert router.select(prompt, [])[0] is small
+    assert router.select([0] * 100000, [])[0] is fast
+
+
+def test_disk_tail_allocation_ratios():
+    from i2engine.serve import plan_disk_cache
+    specs = [{'soft_prompt_cap': None}, {'soft_prompt_cap': 55000}]
+    plan_disk_cache(specs, '/unused', 40, free_disk_gib=100)
+    assert specs[0]['disk_tail_slots'] == int(20 * .40 / .186)
+    assert specs[1]['disk_tail_slots'] == int(20 * .50 / .186)
+    for spec in specs:
+        assert spec['disk_kv_gb'] + spec['disk_tail_slots'] * .186 <= 20
+    for budget, expected in ((.4, 0), (1.5, 4)):
+        spec = {'soft_prompt_cap': None}
+        plan_disk_cache([spec], '/unused', budget, free_disk_gib=100)
+        assert spec['disk_tail_slots'] == expected
+
+
+def test_cold_continuous_vram_pressure():
+    from types import SimpleNamespace
+    from i2engine.serve import ReplicaEndpoint, ReplicaRouter
+    def choose(in_flight):
+        small = ReplicaEndpoint('small', SimpleNamespace(connected=True, ready={'max_context': 200000, 'gpu_kv_tokens': 100000}), in_flight_tokens=in_flight)
+        large = ReplicaEndpoint('large', SimpleNamespace(connected=True, ready={'max_context': 200000, 'gpu_kv_tokens': 200000}), prefill_weight=.8)
+        return ReplicaRouter([small, large]).select([0] * 40000, [])[0].name
+    assert choose(70000) == 'small'
+    assert choose(130000) == 'large'
+
+
+def test_warm_spillover_and_graduation():
+    from types import SimpleNamespace
+    from i2engine.serve import ReplicaEndpoint, ReplicaRouter
+    def choose(best_cap=100000, alt_cap=200000, best_tokens=90000, alt_tokens=0,
+               alt_reqs=0, best_soft=35000, alt_soft=None, length=40000):
+        def client(cap):
+            return SimpleNamespace(connected=True, ready={'max_context': 300000, 'gpu_kv_tokens': cap})
+        best = ReplicaEndpoint('best', client(best_cap), soft_prompt_cap=best_soft, in_flight_tokens=best_tokens)
+        alt = ReplicaEndpoint('alt', client(alt_cap), soft_prompt_cap=alt_soft, in_flight_tokens=alt_tokens, in_flight_reqs=alt_reqs)
+        router = ReplicaRouter([best, alt])
+        router._record_hash(2, 0)
+        selected, work = router.select([0] * length, [1, 2])
+        return selected.name, work
+    # Graduation may use a non-idle full-size replica with sufficient headroom.
+    name, work = choose(alt_reqs=1)
+    assert name == 'alt' and work == 40000 * (1 + 40000 / 524288)
+    # Idle equal-size replicas can drain a backlog regardless of cap.
+    assert choose(alt_cap=100000, best_soft=None)[0] == 'alt'
+    assert choose(best_tokens=85000)[0] == 'best'  # exactly 1.25 waves
+    assert choose(best_cap=200000, alt_cap=100000, best_tokens=220000)[0] == 'best'
+    assert choose(alt_tokens=120000)[0] == 'best'  # no immediate headroom
+    assert choose(alt_reqs=1, best_soft=None)[0] == 'best'
+    # Batch-queue oversubscription (in_flight_reqs > max_batch) also spills to an idle equal/larger replica.
+    c_small = SimpleNamespace(connected=True, ready={'max_context': 200000, 'gpu_kv_tokens': 110000, 'max_batch': 10})
+    c_big = SimpleNamespace(connected=True, ready={'max_context': 200000, 'gpu_kv_tokens': 512000, 'max_batch': 24})
+    ep_s = ReplicaEndpoint('small', c_small, soft_prompt_cap=36000, in_flight_reqs=11, in_flight_tokens=60000)
+    ep_b = ReplicaEndpoint('big', c_big, in_flight_reqs=0, in_flight_tokens=0)
+    r_batch = ReplicaRouter([ep_s, ep_b])
+    r_batch._record_hash(2, 0)
+    assert r_batch.select([0] * 10000, [1, 2])[0] is ep_b
+    # Cold routing scales per-request decode pressure by 24 / max_batch.
+    ep_s2 = ReplicaEndpoint('small', c_small, prefill_weight=1.0, decode_weight=1.0, in_flight_reqs=5)
+    ep_b2 = ReplicaEndpoint('big', c_big, prefill_weight=1.0, decode_weight=1.0, in_flight_reqs=8)
+    assert ReplicaRouter([ep_s2, ep_b2]).select([0] * 2000, [])[0] is ep_b2
+    # Large disk budgets cap auto-allocated disk_tail_slots at max(48, max_batch * 3) to favor KV blocks.
+    from i2engine.serve import plan_disk_cache
+    large_specs = [{'max_batch': 24, 'soft_prompt_cap': None}, {'max_batch': 10, 'soft_prompt_cap': 36000}]
+    plan_disk_cache(large_specs, '/unused', 200, free_disk_gib=400)
+    assert large_specs[0]['disk_tail_slots'] == 72 and large_specs[1]['disk_tail_slots'] == 48
+    assert large_specs[0]['disk_kv_gb'] > 85.0 and large_specs[1]['disk_kv_gb'] > 90.0

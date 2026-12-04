@@ -9,6 +9,12 @@
 
 namespace i2m {
 struct KvTransferOps {
+ std::function<int()> disk_alloc_block, disk_alloc_tail;
+ std::function<void(int)> disk_free_block, disk_free_tail;
+ std::function<void(int,void*,std::function<void(void*)>)> disk_write_block_async;
+ std::function<bool(const std::vector<std::pair<int,int>>&)> blocks_disk_to_gpu_batch;
+ std::function<void(int,void*,void*,std::function<void(void*)>)> disk_write_tail_async;
+ std::function<bool(int,int,int,int)> tail_disk_to_gpu;
  std::function<void*(size_t)> alloc_host;
  std::function<void(void*)> free_host;
  std::function<void(const std::vector<std::pair<int,void*>>&)> blocks_d2h_batch;
@@ -27,11 +33,14 @@ struct KvTransferOps {
 struct KvCacheConfig {
  int tp_size=2, max_batch=24, max_context=131072, block_size=32, num_gpu_blocks=0;
  size_t kv_block_bytes=0, tail_snapshot_bytes=0, max_cpu_blocks=0, max_cpu_tail_slots=0;
+ size_t max_disk_blocks=0, max_disk_tail_slots=0;
 };
 struct KvCacheStats {
  int active_slots=0,idle_cached_slots=0,free_slots=0;
  int gpu_blocks_active=0,gpu_blocks_cached=0,gpu_blocks_free=0,gpu_blocks_total=0;
  size_t cpu_blocks_cached=0,cpu_blocks_max=0,cpu_tails_cached=0,cpu_tails_max=0,block_metadata_entries=0;
+ size_t disk_blocks_cached=0,disk_blocks_max=0,disk_tails_cached=0,disk_tails_max=0;
+ uint64_t disk_block_restores=0,disk_tail_restores=0,disk_evictions=0;
  uint64_t prefix_hits=0,prefix_misses=0,cpu_block_restores=0,cpu_tail_restores=0,gpu_evictions=0,cpu_evictions=0,total_matched_tokens=0,total_prompt_tokens=0;
 };
 struct BlockKey {
@@ -57,6 +66,7 @@ public:
  void save_prefill_checkpoint(int slot,const std::vector<int32_t>& prompt_tokens);
  void release_slot(int slot,const std::vector<int32_t>& full_tokens,int committed_len,bool save_checkpoint);
  bool preempt_slot_to_cpu(int slot,const std::vector<int32_t>& full_tokens,int committed_len);
+ uint64_t epoch() const;
  KvCacheStats stats() const;
 private:
  struct Impl; std::unique_ptr<Impl> p_;

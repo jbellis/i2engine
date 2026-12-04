@@ -33,6 +33,8 @@ struct IpcStatsPayload {
     size_t cpu_blocks_max = 0;
     size_t cpu_tails_cached = 0;
     size_t cpu_tails_max = 0;
+    size_t disk_blocks_cached = 0, disk_blocks_max = 0, disk_tails_cached = 0, disk_tails_max = 0;
+    uint64_t disk_block_restores = 0, disk_tail_restores = 0, disk_evictions = 0;
     uint64_t prefix_hits = 0;
     uint64_t prefix_misses = 0;
     uint64_t cpu_block_restores = 0;

@@ -1,0 +1,69 @@
+#include "disk_kv.hpp"
+#include <cassert>
+#include <atomic>
+#include <cstring>
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
+#include <vector>
+#include <unistd.h>
+#include <fcntl.h>
+#include <cstdarg>
+#include <cerrno>
+static bool force_buffered=false;
+extern "C" int __real_open(const char*,int,...);
+extern "C" int __wrap_open(const char* path,int flags,...) {
+ va_list args; va_start(args,flags); int mode=(flags&O_CREAT)?va_arg(args,int):0; va_end(args);
+ if(force_buffered && (flags&O_DIRECT)) { errno=EINVAL; return -1; }
+ return __real_open(path,flags,mode);
+}
+using namespace i2m;
+static void run(const char* dir, bool require_direct=false, bool require_buffered=false) {
+ auto before=std::distance(std::filesystem::directory_iterator(dir),std::filesystem::directory_iterator());
+ std::atomic<int> released=0;
+ {
+  DiskKvStore store(dir, 5000, 8, 7000, 2, 4);
+  if (require_direct || require_buffered) {
+   int direct=0;
+   for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd")) {
+    std::error_code ec; auto path=std::filesystem::read_symlink(entry.path(),ec).string();
+    if (!ec && path.find(std::string(dir)+"/.i2m-")==0) {
+     int fd=std::stoi(entry.path().filename().string());
+     if (fcntl(fd,F_GETFL)&O_DIRECT) ++direct;
+    }
+   }
+   assert(direct==(require_direct?2:0));
+  }
+  int a=store.alloc_block_slot(), b=store.alloc_block_slot(), t=store.alloc_tail_slot();
+  auto alloc=[](size_t n,int c) { auto p=std::malloc(n); assert(p); std::memset(p,c,n); return p; };
+  auto release=[&](void* p) { std::free(p); ++released; };
+  store.write_block_async(a,alloc(5000,42),release);
+  store.write_block_async(b,alloc(5000,43),release);
+  store.write_tail_async(t,alloc(7000,44),alloc(5000,45),release);
+  std::vector<char> x(5000),y(5000),tail(7000),part(5000);
+  assert(store.read_blocks_batch({{a,x.data()},{b,y.data()}}));
+  assert(store.read_tail(t,tail.data(),part.data()));
+  for(char v:x) assert(v==42);
+  for(char v:y) assert(v==43);
+  for(char v:tail) assert(v==44);
+  for(char v:part) assert(v==45);
+  store.write_block_async(a,alloc(5000,46),release); store.free_block_slot(a);
+  assert(store.alloc_block_slot()==a); store.free_block_slot(a); store.free_block_slot(b); store.free_tail_slot(t);
+  assert(released==5);
+  assert(before==std::distance(std::filesystem::directory_iterator(dir),std::filesystem::directory_iterator()));
+ }
+ assert(before==std::distance(std::filesystem::directory_iterator(dir),std::filesystem::directory_iterator()));
+}
+static void striped(const char* dir,bool unaligned) {
+ const size_t tail_size=1024*1024+137, block_size=8192;
+ DiskKvStore store(dir,block_size,1,tail_size,1,8); int slot=store.alloc_tail_slot();
+ void* raw=nullptr; assert(posix_memalign(&raw,4096,tail_size+4096)==0);
+ void* tail=static_cast<char*>(raw)+(unaligned?1:0); std::memset(tail,71,tail_size);
+ void* part=nullptr; assert(posix_memalign(&part,4096,block_size)==0); std::memset(part,72,block_size);
+ std::atomic<int> released=0; store.write_tail_async(slot,tail,part,[&](void*){++released;});
+ std::vector<char> out(tail_size+1),pout(block_size+1);
+ assert(store.read_tail(slot,out.data()+1,pout.data()+1));
+ assert(released==2); for(size_t i=0;i<tail_size;++i) assert(out[i+1]==71); for(size_t i=0;i<block_size;++i) assert(pout[i+1]==72);
+ store.free_tail_slot(slot); std::free(raw); std::free(part);
+}
+int main() { const char* base=std::getenv("TMPDIR"); std::string tmpl=std::string(base&&*base?base:"/tmp")+"/i2m-disk-test-XXXXXX"; std::vector<char> tmp(tmpl.begin(),tmpl.end()); tmp.push_back('\0'); assert(mkdtemp(tmp.data())); run(tmp.data()); striped(tmp.data(),false); striped(tmp.data(),true); force_buffered=true; run(tmp.data(),false,true); striped(tmp.data(),false); force_buffered=false; assert(rmdir(tmp.data())==0); if(access("/mnt/optane/tmp",W_OK)==0) { char path[]="/mnt/optane/tmp/i2m-disk-test-XXXXXX"; assert(mkdtemp(path)); run(path,true); striped(path,false); striped(path,true); assert(rmdir(path)==0); std::cout<<"optane I/O passed\n"; } }

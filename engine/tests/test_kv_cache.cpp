@@ -5,6 +5,8 @@
 #include <cstdlib>
 #include <iostream>
 #include <random>
+#include <map>
+#include <cstring>
 #include <vector>
 using namespace i2m;
 struct Fake {
@@ -31,7 +33,113 @@ struct Fake {
 };
 KvCacheConfig config(int blocks,int slots,int cpu,int tails) { KvCacheConfig c; c.tp_size=2;c.max_batch=slots;c.max_context=5000;c.num_gpu_blocks=blocks;c.kv_block_bytes=64;c.tail_snapshot_bytes=20;c.max_cpu_blocks=cpu;c.max_cpu_tail_slots=tails;return c; }
 void invariants(KvPrefixCacheManager& m) { auto s=m.stats(); assert(s.active_slots+s.idle_cached_slots+s.free_slots==4); assert(s.gpu_blocks_active+s.gpu_blocks_cached+s.gpu_blocks_free==s.gpu_blocks_total); assert(s.cpu_blocks_cached<=s.cpu_blocks_max); assert(s.cpu_tails_cached<=s.cpu_tails_max); }
+struct FakeDisk {
+ Fake& f; std::map<int,std::vector<uint8_t>> blocks; std::map<int,std::pair<std::vector<uint8_t>,std::vector<uint8_t>>> tails; int next=0,allocs=0,frees=0,host_allocs=0,host_frees=0; bool fail_blocks=false,fail_tail=false;
+ explicit FakeDisk(Fake& fake):f(fake) {}
+ KvTransferOps ops() {
+  auto o=f.ops();
+  o.alloc_host=[this](size_t n){++host_allocs;return std::malloc(n);}; o.free_host=[this](void* p){++host_frees;std::free(p);};
+  o.disk_alloc_block=[this]{int id=next++; blocks[id]={}; ++allocs; return id;};
+  o.disk_free_block=[this](int id){assert(blocks.erase(id)==1); ++frees;};
+  o.disk_write_block_async=[this](int id,void* p,auto release){auto* b=static_cast<uint8_t*>(p); blocks.at(id)={b,b+Fake::B}; release(p);};
+  o.blocks_disk_to_gpu_batch=[this](const auto& jobs){if(fail_blocks)return false; for(auto [b,id]:jobs) f.blocks[b]=blocks.at(id); return true;};
+  o.disk_alloc_tail=[this]{int id=next++; tails[id]={}; ++allocs;return id;};
+  o.disk_free_tail=[this](int id){assert(tails.erase(id)==1);++frees;};
+  o.disk_write_tail_async=[this](int id,void* t,void* p,auto release){auto* b=static_cast<uint8_t*>(t); tails.at(id).first={b,b+Fake::T}; if(p){b=static_cast<uint8_t*>(p); tails.at(id).second={b,b+Fake::B};} release(t);if(p)release(p);};
+  o.tail_disk_to_gpu=[this](int slot,int id,int part,int){if(fail_tail)return false; f.tails[slot]=tails.at(id).first; if(part>=0)f.blocks[part]=tails.at(id).second;return true;};
+  return o;
+ }
+};
+void disk_roundtrip(int cpu,int cpu_tails,bool fail_block,bool fail_tail) {
+ Fake f(4,1); FakeDisk disk(f); auto c=config(4,1,cpu,cpu_tails); c.max_disk_blocks=8; c.max_disk_tail_slots=4;
+ {
+  KvPrefixCacheManager cache(c,disk.ops()); auto initial=cache.epoch();
+  std::vector<int32_t> t(66); for(int i=0;i<66;++i)t[i]=i+17;
+  auto x=cache.acquire_slot_for_prompt(t,65); assert(x.ok); f.write(x.slot,t,0,65); cache.release_slot(x.slot,t,65,true); assert(cache.epoch()>initial);
+  std::vector<int32_t> other(128,999); x=cache.acquire_slot_for_prompt(other,128); assert(x.ok); cache.release_slot(x.slot,other,0,false);
+  auto st=cache.stats(); assert(st.disk_blocks_cached>0); if(!cpu_tails) assert(st.disk_tails_cached==1);
+  disk.fail_blocks=fail_block; disk.fail_tail=fail_tail;
+  x=cache.acquire_slot_for_prompt(t,66); assert(x.ok);
+  if(fail_block || (fail_tail&&!cpu_tails)) assert(x.matched_tokens==0);
+  else {assert(x.matched_tokens==65);f.check(x.slot,t,65);}
+  cache.release_slot(x.slot,t,x.matched_tokens,false);
+  st=cache.stats(); assert(st.gpu_blocks_active+st.gpu_blocks_cached+st.gpu_blocks_free==4); assert(st.disk_blocks_cached<=st.disk_blocks_max); assert(st.disk_tails_cached<=st.disk_tails_max);
+ }
+ assert(disk.allocs==disk.frees); assert(disk.host_allocs==disk.host_frees);
+}
+void superseded_tail_eviction() {
+ Fake f(20,1); auto c=config(20,1,32,3); KvPrefixCacheManager cache(c,f.ops());
+ std::vector<int32_t> slow(65),fast(129); for(int i=0;i<65;++i)slow[i]=10000+i; for(int i=0;i<129;++i)fast[i]=20000+i;
+ auto x=cache.acquire_slot_for_prompt(slow,64); assert(x.ok); f.write(x.slot,slow,0,64); assert(cache.preempt_slot_to_cpu(x.slot,slow,64));
+ x=cache.acquire_slot_for_prompt(fast,64); assert(x.ok); f.write(x.slot,fast,0,64); assert(cache.preempt_slot_to_cpu(x.slot,fast,64));
+ std::vector<int32_t> turn1(fast.begin(),fast.begin()+96); x=cache.acquire_slot_for_prompt(turn1,96); assert(x.ok&&x.matched_tokens==64); f.write(x.slot,turn1,64,96); cache.save_prefill_checkpoint(x.slot,turn1); cache.release_slot(x.slot,turn1,96,false);
+ x=cache.acquire_slot_for_prompt(fast,128); assert(x.ok&&x.matched_tokens==96); f.write(x.slot,fast,96,128); cache.save_prefill_checkpoint(x.slot,{fast.begin(),fast.begin()+128}); cache.release_slot(x.slot,fast,128,false);
+ std::vector<int32_t> old(fast.begin(),fast.begin()+65); assert(cache.peek_match_length(old)==0); assert(cache.peek_match_length(slow)==64);
+ x=cache.acquire_slot_for_prompt(slow,65); assert(x.ok&&x.matched_tokens==64); f.check(x.slot,slow,64); cache.release_slot(x.slot,slow,64,false);
+}
+void superseded_disk_tail_eviction() {
+ Fake f(20,1); FakeDisk disk(f); auto c=config(20,1,32,0); c.max_disk_tail_slots=3; KvPrefixCacheManager cache(c,disk.ops());
+ std::vector<int32_t> slow(65),fast(129); for(int i=0;i<65;++i)slow[i]=10000+i; for(int i=0;i<129;++i)fast[i]=20000+i;
+ auto x=cache.acquire_slot_for_prompt(slow,64); assert(x.ok); f.write(x.slot,slow,0,64); assert(cache.preempt_slot_to_cpu(x.slot,slow,64));
+ x=cache.acquire_slot_for_prompt(fast,64); assert(x.ok); f.write(x.slot,fast,0,64); assert(cache.preempt_slot_to_cpu(x.slot,fast,64));
+ std::vector<int32_t> turn1(fast.begin(),fast.begin()+96); x=cache.acquire_slot_for_prompt(turn1,96); assert(x.ok&&x.matched_tokens==64); f.write(x.slot,turn1,64,96); cache.save_prefill_checkpoint(x.slot,turn1); cache.release_slot(x.slot,turn1,96,false);
+ x=cache.acquire_slot_for_prompt(fast,128); assert(x.ok&&x.matched_tokens==96); f.write(x.slot,fast,96,128); cache.save_prefill_checkpoint(x.slot,{fast.begin(),fast.begin()+128}); cache.release_slot(x.slot,fast,128,false);
+ std::vector<int32_t> old(fast.begin(),fast.begin()+65); assert(cache.peek_match_length(old)==0); assert(cache.peek_match_length(slow)==64);
+ x=cache.acquire_slot_for_prompt(slow,65); assert(x.ok&&x.matched_tokens==64); f.check(x.slot,slow,64); cache.release_slot(x.slot,slow,64,false);
+}
+void disk_randomized() {
+ Fake f(24,4); FakeDisk disk(f); auto c=config(24,4,4,2); c.max_disk_blocks=12; c.max_disk_tail_slots=4;
+ {
+  KvPrefixCacheManager cache(c,disk.ops()); std::vector<std::vector<int32_t>> prompts(25,std::vector<int32_t>(130));
+  for(int i=0;i<25;++i) for(int j=0;j<130;++j) prompts[i][j]=j<32?j:i*1000+j;
+  for(int k=0;k<500;++k) {auto& t=prompts[(k*7)%25]; auto x=cache.acquire_slot_for_prompt(t,129); assert(x.ok); f.check(x.slot,t,x.matched_tokens); f.write(x.slot,t,x.matched_tokens,129); if(k%3==0) cache.preempt_slot_to_cpu(x.slot,t,129); else cache.release_slot(x.slot,t,129,true); auto st=cache.stats(); assert(st.gpu_blocks_active+st.gpu_blocks_cached+st.gpu_blocks_free==24); assert(st.block_metadata_entries<=40);}
+ }
+ assert(disk.allocs==disk.frees); assert(disk.host_allocs==disk.host_frees);
+}
+void disk_tail_cascade() {
+ Fake f(4,1); FakeDisk disk(f); auto c=config(4,1,1,1); c.max_disk_blocks=8; c.max_disk_tail_slots=4;
+ {
+  KvPrefixCacheManager cache(c,disk.ops()); std::vector<int32_t> a(66),b(66); for(int i=0;i<66;++i) {a[i]=i+100;b[i]=i+500;}
+  auto x=cache.acquire_slot_for_prompt(a,65); assert(x.ok); f.write(x.slot,a,0,65); assert(cache.preempt_slot_to_cpu(x.slot,a,65));
+  x=cache.acquire_slot_for_prompt(b,65); assert(x.ok); f.write(x.slot,b,0,65); assert(cache.preempt_slot_to_cpu(x.slot,b,65));
+  assert(cache.stats().disk_tails_cached==1); x=cache.acquire_slot_for_prompt(a,66); assert(x.ok&&x.matched_tokens==65); f.check(x.slot,a,65); assert(cache.stats().disk_tail_restores==1); cache.release_slot(x.slot,a,65,false);
+ }
+ assert(disk.allocs==disk.frees); assert(disk.host_allocs==disk.host_frees);
+}
+void disk_idle_failure() {
+ Fake f(4,2); FakeDisk disk(f); auto c=config(4,2,0,0); c.max_disk_blocks=4; c.max_disk_tail_slots=2;
+ {
+  KvPrefixCacheManager cache(c,disk.ops()); std::vector<int32_t> t(66,11),other(96,22);
+  auto x=cache.acquire_slot_for_prompt(t,65); assert(x.ok); f.write(x.slot,t,0,65); cache.release_slot(x.slot,t,65,true);
+  x=cache.acquire_slot_for_prompt(other,96); assert(x.ok); cache.release_slot(x.slot,other,0,false); assert(cache.stats().disk_blocks_cached>0);
+  disk.fail_blocks=true; x=cache.acquire_slot_for_prompt(t,66); assert(x.ok&&x.matched_tokens==0); assert(cache.stats().active_slots==1); cache.release_slot(x.slot,t,0,false);
+ }
+ assert(disk.allocs==disk.frees); assert(disk.host_allocs==disk.host_frees);
+}
+void disk_pressure() {
+ Fake f(4,1); FakeDisk disk(f); auto c=config(4,1,1,1); c.max_disk_blocks=2; c.max_disk_tail_slots=2;
+ {
+  KvPrefixCacheManager cache(c,disk.ops());
+  for(int k=0;k<150;++k) {
+   std::vector<int32_t> t(65,k+100); auto x=cache.acquire_slot_for_prompt(t,65); assert(x.ok); f.write(x.slot,t,0,65); assert(cache.preempt_slot_to_cpu(x.slot,t,65));
+   auto st=cache.stats(); assert(st.block_metadata_entries<=7); assert(st.disk_blocks_cached<=2&&st.disk_tails_cached<=2); assert(st.gpu_blocks_active+st.gpu_blocks_cached+st.gpu_blocks_free==4);
+  }
+  assert(cache.stats().disk_evictions>0);
+ }
+ assert(disk.allocs==disk.frees); assert(disk.host_allocs==disk.host_frees);
+}
+void disk_commit() {
+ Fake f(2,1); FakeDisk disk(f); auto c=config(2,1,0,0); c.max_disk_blocks=4;c.max_disk_tail_slots=2;
+ {
+  KvPrefixCacheManager cache(c,disk.ops()); std::vector<int32_t> t(32,123); auto x=cache.acquire_slot_for_prompt(t,32); assert(x.ok); f.write(x.slot,t,0,32); cache.release_slot(x.slot,t,32,true);
+  std::vector<int32_t> other(64,456); x=cache.acquire_slot_for_prompt(other,64); assert(x.ok); cache.release_slot(x.slot,other,0,false); assert(cache.stats().disk_blocks_cached==1);
+  x=cache.acquire_slot_for_prompt(t,32); assert(x.ok&&x.matched_tokens==0); f.write(x.slot,t,0,32); cache.commit_full_blocks(x.slot,t,32); assert(cache.stats().disk_blocks_cached==0); cache.release_slot(x.slot,t,32,false);
+ }
+ assert(disk.allocs==disk.frees); assert(disk.host_allocs==disk.host_frees);
+}
 int main() {
+ superseded_tail_eviction(); superseded_disk_tail_eviction(); disk_pressure(); disk_commit(); disk_idle_failure(); disk_tail_cascade(); disk_randomized();
+ disk_roundtrip(0,0,false,false); disk_roundtrip(1,1,false,false); disk_roundtrip(0,0,true,false); disk_roundtrip(0,0,false,true);
  Fake f(128,4); KvPrefixCacheManager m(config(128,4,256,16),f.ops()); std::vector<int32_t> a(550); for(int i=0;i<550;++i) a[i]=i+100;
  auto r=m.acquire_slot_for_prompt(a,550); assert(r.ok&&!r.matched_tokens); f.write(r.slot,a,0,500); m.save_prefill_checkpoint(r.slot,{a.begin(),a.begin()+500}); f.write(r.slot,a,500,550); m.release_slot(r.slot,a,550,true);
  auto divergent=a; divergent.resize(600); for(int i=510;i<600;++i) divergent[i]=i+9000; r=m.acquire_slot_for_prompt(divergent,600); assert(r.ok&&r.matched_tokens==500); f.check(r.slot,divergent,500); m.release_slot(r.slot,divergent,500,false);

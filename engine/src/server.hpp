@@ -16,6 +16,9 @@ struct ServerConfig {
     float gpu_reserve_gb = -1.0f;
     float cpu_kv_gb = 24.0f;
     int cpu_tail_slots = 128;
+    std::string disk_kv_dir;
+    float disk_kv_gb = 0.0f;
+    int disk_tail_slots = 0;
     int tree_size = 5;
     float tree_tau = 1.0f;
 };

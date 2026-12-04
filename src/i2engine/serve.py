@@ -11,6 +11,7 @@ import json
 import math
 import os
 import secrets
+import shutil
 import tempfile
 import time
 import uuid
@@ -112,10 +113,12 @@ STATE_KEY = web.AppKey('state', _AppState)
 
 
 class EngineSubprocessManager:
-    def __init__(self, model_dir=MODEL_DIR, tp=2, devices='1,3', max_batch=24, max_context=131072, prefill_chunk=2048, gpu_mem_util=0.88, cpu_kv_gb=32, cpu_tail_slots=128, tree_size=5, executable=DEFAULT_EXECUTABLE, timeout=180, gpu_reserve_gb=None, name=None, speed_weight=1.0, prefill_weight=None, decode_weight=None, soft_prompt_cap=None):
+    def __init__(self, model_dir=MODEL_DIR, tp=2, devices='1,3', max_batch=24, max_context=131072, prefill_chunk=2048, gpu_mem_util=0.88, cpu_kv_gb=32, cpu_tail_slots=128, tree_size=5, executable=DEFAULT_EXECUTABLE, timeout=180, gpu_reserve_gb=None, name=None, speed_weight=1.0, prefill_weight=None, decode_weight=None, soft_prompt_cap=None, disk_kv_dir=None, disk_kv_gb=0.0, disk_tail_slots=0):
         self.tempdir = tempfile.TemporaryDirectory(prefix='i2m-engine-')
         self.socket = str(Path(self.tempdir.name) / 'engine.sock')
         self.args = [str(executable), '--serve', '--socket', self.socket, '--model', str(model_dir), '--tp', str(tp), '--devices', str(devices), '--max-batch', str(max_batch), '--max-context', str(max_context), '--prefill-chunk', str(prefill_chunk), '--gpu-mem-util', str(gpu_mem_util), '--cpu-kv-gb', str(cpu_kv_gb), '--cpu-tail-slots', str(cpu_tail_slots), '--tree-size', str(tree_size)]
+        if disk_kv_dir and (disk_kv_gb > 0 or disk_tail_slots > 0):
+            self.args += ['--disk-kv-dir', str(disk_kv_dir), '--disk-kv-gb', str(disk_kv_gb), '--disk-tail-slots', str(disk_tail_slots)]
         if gpu_reserve_gb is not None:
             self.args += ['--gpu-reserve-gb', str(gpu_reserve_gb)]
         self.name = name
@@ -361,19 +364,39 @@ class ReplicaRouter:
                 uncached = max(32, length - matches[i])
                 est_work = uncached * (1.0 + length / 524288.0)
                 capacity = int((r.client.ready or {}).get('gpu_kv_tokens') or 1000000)
+                max_batch = max(1, int((r.client.ready or {}).get('max_batch') or 24))
+                batch_scale = 24.0 / max_batch
                 decayed = r.sticky_work * math.exp(-max(0.0, now - r.sticky_ts) / 180.0) if r.sticky_ts > 0.0 else 0.0
                 value = (
                     (r.in_flight_prefill_tokens + est_work) / (10000.0 * r.prefill_weight)
-                    + (r.in_flight_reqs + 1) * 1.20 / r.decode_weight
+                    + (r.in_flight_reqs + 1) * 1.20 * batch_scale / r.decode_weight
                     + 0.50 * decayed
                 )
                 cap = r.soft_prompt_cap if r.soft_prompt_cap is not None else int(capacity * .55)
                 if length > cap:
-                    value += 1000.0 * length / max(1, cap)
-                if r.in_flight_tokens + length > capacity * .85:
-                    value += 10.0
+                    value += 8.0 * (length / max(1, cap)) ** 2
+                kv_waves = (r.in_flight_tokens + length) / max(1, capacity)
+                if kv_waves > .85:
+                    value += 10.0 * (kv_waves - .85) ** 2
                 return value, r.in_flight_reqs, i
             best_i, best = min(connected, key=score)
+        else:
+            best_cap = int((best.client.ready or {}).get('gpu_kv_tokens') or 1000000)
+            best_batch = max(1, int((best.client.ready or {}).get('max_batch') or 24))
+            best_waves = (best.in_flight_tokens + len(tokens)) / max(1, best_cap)
+            if best_waves > 1.25 or best.in_flight_reqs > best_batch:
+                alternatives = []
+                for i, r in connected:
+                    if i == best_i:
+                        continue
+                    alt_cap = int((r.client.ready or {}).get('gpu_kv_tokens') or 1000000)
+                    alt_waves = (r.in_flight_tokens + len(tokens)) / max(1, alt_cap)
+                    if (alt_cap >= best_cap and alt_waves <= .75 and
+                        (r.in_flight_reqs == 0 or
+                         (best.soft_prompt_cap is not None and len(tokens) > best.soft_prompt_cap and r.soft_prompt_cap is None))):
+                        alternatives.append((alt_waves, r.in_flight_reqs, i, r))
+                if alternatives:
+                    _, _, best_i, best = min(alternatives, key=lambda item: item[:3])
         uncached = max(32, len(tokens) - matches[best_i])
         prefill_work = uncached * (1.0 + len(tokens) / 524288.0)
         if hashes:
@@ -381,7 +404,8 @@ class ReplicaRouter:
         if best.sticky_ts > 0.0:
             best.sticky_work *= math.exp(-max(0.0, now - best.sticky_ts) / 180.0)
         best.sticky_ts = now
-        best.sticky_work += prefill_work / (10000.0 * best.prefill_weight) + (1.20 / best.decode_weight if cold else 0.0)
+        best_batch = max(1, int((best.client.ready or {}).get('max_batch') or 24))
+        best.sticky_work += prefill_work / (10000.0 * best.prefill_weight) + (1.20 * (24.0 / best_batch) / best.decode_weight if cold else 0.0)
         best.in_flight_reqs += 1
         best.in_flight_tokens += len(tokens)
         best.in_flight_prefill_tokens += prefill_work
@@ -475,7 +499,7 @@ def create_app(engine=None, formatter=None, *, engine_socket=None, model_dir=MOD
                 pairs = [(r, v) for r, v in zip(replicas, results) if isinstance(v, dict)]
                 if not pairs:
                     raise ConnectionError('Engine disconnected')
-                fields = ('active_decode', 'active_prefill', 'waiting', 'gpu_blocks_active', 'gpu_blocks_cached', 'gpu_blocks_free', 'gpu_blocks_total', 'cpu_blocks_cached', 'cpu_blocks_max', 'cpu_tails_cached', 'cpu_tails_max', 'prefix_hits', 'prefix_misses', 'cpu_block_restores', 'cpu_tail_restores', 'cached_tokens_total', 'prompt_tokens_total', 'gen_tokens_total', 'running')
+                fields = ('active_decode', 'active_prefill', 'waiting', 'gpu_blocks_active', 'gpu_blocks_cached', 'gpu_blocks_free', 'gpu_blocks_total', 'cpu_blocks_cached', 'cpu_blocks_max', 'cpu_tails_cached', 'cpu_tails_max', 'prefix_hits', 'prefix_misses', 'cpu_block_restores', 'cpu_tail_restores', 'disk_blocks_cached', 'disk_blocks_max', 'disk_tails_cached', 'disk_tails_max', 'disk_block_restores', 'disk_tail_restores', 'disk_evictions', 'cached_tokens_total', 'prompt_tokens_total', 'gen_tokens_total', 'running')
                 stats = {k: sum(v.get(k, 0) for _, v in pairs) for k in fields if any(k in v for _, v in pairs)}
                 total = sum(v.get('gen_tokens_total', 0) for _, v in pairs)
                 stats['mean_accept_len'] = sum(v.get('mean_accept_len', 0) * v.get('gen_tokens_total', 0) for _, v in pairs) / total if total else 0
@@ -711,22 +735,36 @@ def _map_visible_gpus(gpus, visible_env=None):
 
 
 def _cgroup_available_ram_gib():
-    for limit_path, usage_path in (
-        ('/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory.current'),
-        ('/sys/fs/cgroup/memory/memory.limit_in_bytes', '/sys/fs/cgroup/memory/memory.usage_in_bytes'),
-    ):
-        try:
-            raw_limit = Path(limit_path).read_text().strip()
-            if raw_limit == 'max':
-                continue
-            limit = int(raw_limit)
-            if limit <= 0 or limit >= (1 << 60):
-                continue
-            usage = int(Path(usage_path).read_text().strip())
-            return max(0.0, (limit - usage) / (1024 ** 3))
-        except (OSError, ValueError):
+    roots = [(Path('/sys/fs/cgroup'), 'memory.max', 'memory.current'),
+             (Path('/sys/fs/cgroup/memory'), 'memory.limit_in_bytes', 'memory.usage_in_bytes')]
+    paths = {}
+    try:
+        for line in Path('/proc/self/cgroup').read_text().splitlines():
+            _, controllers, relative = line.split(':', 2)
+            if not controllers:
+                paths[0] = relative
+            elif 'memory' in controllers.split(','):
+                paths[1] = relative
+    except (OSError, ValueError):
+        pass
+    headrooms = []
+    for index, (root, limit_name, usage_name) in enumerate(roots):
+        parts = Path(paths.get(index, '/')).parts
+        if '..' in parts:
             continue
-    return None
+        current = root.joinpath(*(part for part in parts if part != '/'))
+        while True:
+            try:
+                limit = int((current / limit_name).read_text().strip())
+                if 0 <= limit < (1 << 60):
+                    usage = int((current / usage_name).read_text().strip())
+                    headrooms.append(max(0.0, (limit - usage) / (1024 ** 3)))
+            except (OSError, ValueError):
+                pass
+            if current == root:
+                break
+            current = current.parent
+    return min(headrooms) if headrooms else None
 
 
 def _available_host_ram_gib():
@@ -739,7 +777,7 @@ def _available_host_ram_gib():
     return min(avail, cgroup_avail) if cgroup_avail is not None else avail
 
 
-def plan_replicas(gpus, avail_ram_gib=None, explicit_groups=None):
+def plan_replicas(gpus, avail_ram_gib=None, explicit_groups=None, host_ram_gb=None):
     gpus = list(gpus)
     by_index = {g.index: g for g in gpus}
     def usable_mib(g):
@@ -786,19 +824,61 @@ def plan_replicas(gpus, avail_ram_gib=None, explicit_groups=None):
     if not specs:
         return []
     for spec, estimate, (pw, dw) in zip(specs, estimates, priors):
-        cap = max(8192, min(65536, int(estimate * .22 // 1024) * 1024)) if estimate < max(estimates) * .5 and estimate < 260000 else None
+        cap = max(8192, min(65536, int(estimate * .33 // 1024) * 1024)) if estimate < max(estimates) * .5 and estimate < 260000 else None
         spec['soft_prompt_cap'] = cap
         spec['prefill_weight'] = round(max(.15, pw / max(p[0] for p in priors)), 3)
         spec['decode_weight'] = round(max(.15, dw / max(p[1] for p in priors)), 3)
         spec['speed_weight'] = round((spec['prefill_weight'] + spec['decode_weight']) / 2, 3)
         spec['cpu_kv_gb'], spec['cpu_tail_slots'] = (8.0, 96) if cap else (12.0, 112 if len(specs) == 1 else 64)
     ram = 64.0 if avail_ram_gib is None else avail_ram_gib
-    budget = max(0.0, min(ram * .80, ram - min(6.0, ram * .25)))
+    budget = (max(0.0, float(host_ram_gb)) if host_ram_gb is not None else
+              max(0.0, min(ram * .80, ram - min(6.0, ram * .25))))
+    _scale_host_cache(specs, budget, explicit=host_ram_gb is not None)
+    return specs
+
+
+def _scale_host_cache(specs, budget, explicit=False):
     footprint = sum(s['cpu_kv_gb'] + s['cpu_tail_slots'] * .185 for s in specs)
-    scale = min(1.0, budget / footprint) if footprint > 0 else 0.0
+    scale = budget / footprint if footprint > 0 else 0.0
+    if not explicit:
+        scale = min(1.0, scale)
+    weights = [s['cpu_kv_gb'] for s in specs]
     for spec in specs:
+        spec['cpu_tail_slots'] = min(512, int(spec['cpu_tail_slots'] * scale)) if explicit else int(spec['cpu_tail_slots'] * scale)
         spec['cpu_kv_gb'] = round(spec['cpu_kv_gb'] * scale, 2)
-        spec['cpu_tail_slots'] = int(spec['cpu_tail_slots'] * scale)
+    if explicit and footprint > 0:
+        remaining = max(0.0, budget - sum(s['cpu_tail_slots'] * .185 for s in specs))
+        total = sum(weights)
+        for spec, weight in zip(specs, weights):
+            spec['cpu_kv_gb'] = math.floor((remaining * weight / total if total else remaining / len(specs)) * 100 + 1e-9) / 100
+
+
+def plan_disk_cache(specs, disk_kv_dir, disk_kv_gb=None, explicit_disk_tail_slots=None, free_disk_gib=None):
+    if not specs:
+        return specs
+    free = free_disk_gib if free_disk_gib is not None else shutil.disk_usage(disk_kv_dir).free / (1024 ** 3)
+    requested = 64.0 if disk_kv_gb is None else float(disk_kv_gb)
+    total = min(requested, max(0.0, free * .75))
+    if requested > total:
+        print(f'Warning: requested {requested:.2f} GiB disk cache capped to {total:.2f} GiB ({free:.2f} GiB free)', file=sys.stderr)
+    weights = [s.get('prefill_weight', 1.0) + s.get('decode_weight', 1.0) for s in specs]
+    weight_total = sum(weights)
+    for spec, weight in zip(specs, weights):
+        share = total * weight / weight_total if weight_total else total / len(specs)
+        if explicit_disk_tail_slots is not None:
+            tails = min(explicit_disk_tail_slots, int((share + 1e-12) / .186))
+        else:
+            max_auto_tails = max(48, int(spec.get('max_batch', 24)) * 3)
+            tails = min(max_auto_tails, int(share * (.50 if spec.get('soft_prompt_cap') is not None else .40) / .186))
+            if share < .5:
+                tails = 0
+            elif share >= 1.0 and max(4, tails) * .186 <= share * .55:
+                tails = max(4, tails)
+        remaining = max(0.0, share - tails * .186)
+        kv = round(remaining, 2)
+        if kv > remaining:
+            kv = math.floor(remaining * 100 + 1e-9) / 100
+        spec.update(disk_kv_dir=str(disk_kv_dir), disk_kv_gb=kv, disk_tail_slots=tails)
     return specs
 
 
@@ -830,7 +910,7 @@ def auto_replica_specs(a, explicit_groups=None):
                 for ordinal, (_, p) in enumerate(rows)
             ]
             gpus = _map_visible_gpus(gpus, visible_env)
-            return plan_replicas(gpus, _available_host_ram_gib(), explicit_groups)
+            return plan_replicas(gpus, _available_host_ram_gib(), explicit_groups, getattr(a, 'host_ram_gb', None))
         except (OSError, subprocess.SubprocessError, ValueError, KeyError):
             continue
     return []
@@ -840,6 +920,10 @@ def main():
     p.add_argument('--engine-socket')
     p.add_argument('--replicas')
     p.add_argument('--gpu-reserve-gb', type=float)
+    p.add_argument('--host-ram-gb', type=float)
+    p.add_argument('--disk-kv-dir')
+    p.add_argument('--disk-kv-gb', type=float)
+    p.add_argument('--disk-tail-slots', type=int)
     p.add_argument('--executable', default=str(DEFAULT_EXECUTABLE))
     p.add_argument('--model-dir', default=str(MODEL_DIR))
     p.add_argument('--served-model-name')
@@ -849,6 +933,16 @@ def main():
     for name, typ, default in [('tp', int, 2), ('devices', str, '1,3'), ('max-batch', int, 24), ('max-context', int, 131072), ('prefill-chunk', int, 2048), ('gpu-mem-util', float, .88), ('cpu-kv-gb', float, 32), ('cpu-tail-slots', int, 128), ('tree-size', int, 5)]:
         p.add_argument('--' + name, type=typ, default=default)
     a = p.parse_args()
+    if a.host_ram_gb is not None and (not math.isfinite(a.host_ram_gb) or a.host_ram_gb < 0):
+        p.error('--host-ram-gb must be finite and non-negative')
+    if not a.disk_kv_dir and (a.disk_kv_gb is not None or a.disk_tail_slots is not None):
+        p.error('--disk-kv-gb and --disk-tail-slots require --disk-kv-dir')
+    if a.disk_kv_gb is not None and (not math.isfinite(a.disk_kv_gb) or a.disk_kv_gb < 0):
+        p.error('--disk-kv-gb must be finite and non-negative')
+    if a.disk_tail_slots is not None and a.disk_tail_slots < 0:
+        p.error('--disk-tail-slots must be non-negative')
+    if a.disk_kv_dir and (not Path(a.disk_kv_dir).is_dir() or not os.access(a.disk_kv_dir, os.W_OK | os.X_OK)):
+        p.error('--disk-kv-dir must be an existing writable directory')
     names = ('tp', 'devices', 'max-batch', 'max-context', 'prefill-chunk', 'gpu-mem-util', 'gpu-reserve-gb', 'cpu-kv-gb', 'cpu-tail-slots', 'tree-size')
     defaults = {n.replace('-', '_'): getattr(a, n.replace('-', '_')) for n in names}
     common = dict(model_dir=a.model_dir, executable=a.executable)
@@ -872,10 +966,21 @@ def main():
         enriched = auto_replica_specs(a, [s['devices'].split(',') for s in specs])
         if enriched:
             specs = enriched
+        elif a.host_ram_gb is not None:
+            for spec in specs:
+                spec.update(cpu_kv_gb=defaults['cpu_kv_gb'], cpu_tail_slots=defaults['cpu_tail_slots'])
+            _scale_host_cache(specs, a.host_ram_gb, explicit=True)
     explicit_flags = {name.replace('-', '_') for name in names if any(arg == '--' + name or arg.startswith('--' + name + '=') for arg in sys.argv[1:])}
     for spec in specs:
         for key in explicit_flags - {'tp', 'devices'}:
             spec[key] = defaults[key]
+    if not specs and not a.engine_socket and a.host_ram_gb is not None and not ({'cpu_kv_gb', 'cpu_tail_slots'} & explicit_flags):
+        _scale_host_cache([defaults], a.host_ram_gb, explicit=True)
+    if a.disk_kv_dir and not a.engine_socket:
+        try:
+            plan_disk_cache(specs if specs else [defaults], a.disk_kv_dir, a.disk_kv_gb, a.disk_tail_slots)
+        except OSError as exc:
+            p.error(f'cannot inspect --disk-kv-dir: {exc}')
     if a.engine_socket:
         manager = None
     elif specs:

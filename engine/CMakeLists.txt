@@ -25,6 +25,7 @@ set(ENGINE_SOURCES
     src/server.cpp
     src/server_ipc.cpp
     src/kv_cache.cpp
+    src/disk_kv.cpp
     src/comm.cu
     src/weights.cu
     src/kernels_core.cu
@@ -70,3 +71,9 @@ add_executable(test_server_ipc tests/test_server_ipc.cpp src/server_ipc.cpp)
 target_include_directories(test_server_ipc PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_options(test_server_ipc PRIVATE -UNDEBUG)
 target_link_libraries(test_server_ipc PRIVATE pthread)
+
+add_executable(test_disk_kv tests/test_disk_kv.cpp src/disk_kv.cpp)
+target_include_directories(test_disk_kv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_options(test_disk_kv PRIVATE -UNDEBUG)
+target_link_libraries(test_disk_kv PRIVATE pthread)
+target_link_options(test_disk_kv PRIVATE -Wl,--wrap=open)
