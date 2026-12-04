@@ -61,7 +61,10 @@ struct DiskKvStore::Impl {
  bool io(Slab& s,bool write,int id,void* ptr,size_t size,size_t offset=0) {
   size_t done=0; off_t base=static_cast<off_t>(static_cast<size_t>(id)*s.stride+offset);
   while(done<size) { ssize_t n=write?::pwrite(s.fd,static_cast<char*>(ptr)+done,size-done,base+done): ::pread(s.fd,static_cast<char*>(ptr)+done,size-done,base+done); if(n<0&&errno==EINTR)continue; if(n<=0 || (s.direct && static_cast<size_t>(n)%alignment)) { std::fprintf(stderr,"disk KV %s failed: %s\n",write?"write":"read",n<0?std::strerror(errno):"short I/O"); return false; } done+=static_cast<size_t>(n); }
-  if(!s.direct) posix_fadvise(s.fd,base,size,POSIX_FADV_DONTNEED);
+  if(!s.direct) {
+   if(write) (void)::sync_file_range(s.fd,base,size,SYNC_FILE_RANGE_WRITE|SYNC_FILE_RANGE_WAIT_AFTER);
+   posix_fadvise(s.fd,base,size,POSIX_FADV_DONTNEED);
+  }
   return true;
  }
  // Each region has its own aligned disk offset; the last page is padded locally.
@@ -136,6 +139,8 @@ int DiskKvStore::alloc_block_slot(){return p_->alloc(p_->blocks);} void DiskKvSt
 int DiskKvStore::alloc_tail_slot(){return p_->alloc(p_->tails);} void DiskKvStore::free_tail_slot(int s){p_->release(p_->tails,s);}
 void DiskKvStore::write_block_async(int s,void* b,std::function<void(void*)> f){p_->enqueue_write(p_->blocks,s,b,nullptr,std::move(f),p_->max_inflight_blocks_,false);}
 void DiskKvStore::write_tail_async(int s,void* t,void* b,std::function<void(void*)> f){p_->write_tail(s,t,b,std::move(f));}
+void DiskKvStore::wait_block(int s){std::unique_lock lock(p_->mu); if(p_->valid(p_->blocks,s)) p_->cv.wait(lock,[&]{return !p_->blocks.pending[s];});}
+void DiskKvStore::wait_tail(int s){std::unique_lock lock(p_->mu); if(p_->valid(p_->tails,s)) p_->cv.wait(lock,[&]{return !p_->tails.pending[s];});}
 bool DiskKvStore::read_blocks_batch(const std::vector<std::pair<int,void*>>& jobs){
  auto state=std::make_shared<Impl::BatchState>(jobs.size());
  std::vector<std::function<void()>> tasks; tasks.reserve(jobs.size());

@@ -132,6 +132,23 @@ void disk_shared_prefix_cold_oom() {
  }
  assert(disk.allocs==disk.frees); assert(disk.host_allocs==disk.host_frees);
 }
+void disk_failed_block_cascades_gc() {
+ Fake f(4,2); FakeDisk disk(f); auto c=config(4,2,0,0); c.max_disk_blocks=8; c.max_disk_tail_slots=4;
+ {
+  KvPrefixCacheManager cache(c,disk.ops());
+  std::vector<int32_t> a(97,10),b(97,10); for(int i=64;i<97;++i) {a[i]=1000+i; b[i]=2000+i;}
+  auto x=cache.acquire_slot_for_prompt(a,96); assert(x.ok); f.write(x.slot,a,0,96); assert(cache.preempt_slot_to_cpu(x.slot,a,96));
+  auto y=cache.acquire_slot_for_prompt(b,96); assert(y.ok); f.write(y.slot,b,0,96); assert(cache.preempt_slot_to_cpu(y.slot,b,96));
+  std::vector<int32_t> flush(128,999); auto z=cache.acquire_slot_for_prompt(flush,128); assert(z.ok); cache.release_slot(z.slot,flush,0,false);
+  assert(cache.peek_match_length(a)==96 && cache.peek_match_length(b)==96);
+  disk.fail_blocks=true;
+  auto r=cache.acquire_slot_for_prompt(a,96); assert(r.ok && r.matched_tokens==0);
+  // Shared broken disk prefix block must be invalidated so sibling checkpoint b is also reclaimed by gc().
+  assert(cache.peek_match_length(b)==0);
+  cache.release_slot(r.slot,a,0,false);
+ }
+ assert(disk.allocs==disk.frees); assert(disk.host_allocs==disk.host_frees);
+}
 void disk_pressure() {
  Fake f(4,1); FakeDisk disk(f); auto c=config(4,1,1,1); c.max_disk_blocks=2; c.max_disk_tail_slots=2;
  {
@@ -154,7 +171,7 @@ void disk_commit() {
  assert(disk.allocs==disk.frees); assert(disk.host_allocs==disk.host_frees);
 }
 int main() {
- superseded_tail_eviction(); superseded_disk_tail_eviction(); disk_pressure(); disk_commit(); disk_idle_failure(); disk_shared_prefix_cold_oom(); disk_tail_cascade(); disk_randomized();
+ superseded_tail_eviction(); superseded_disk_tail_eviction(); disk_pressure(); disk_commit(); disk_idle_failure(); disk_shared_prefix_cold_oom(); disk_failed_block_cascades_gc(); disk_tail_cascade(); disk_randomized();
  disk_roundtrip(0,0,false,false); disk_roundtrip(1,1,false,false); disk_roundtrip(0,0,true,false); disk_roundtrip(0,0,false,true);
  Fake f(128,4); KvPrefixCacheManager m(config(128,4,256,16),f.ops()); std::vector<int32_t> a(550); for(int i=0;i<550;++i) a[i]=i+100;
  auto r=m.acquire_slot_for_prompt(a,550); assert(r.ok&&!r.matched_tokens); f.write(r.slot,a,0,500); m.save_prefill_checkpoint(r.slot,{a.begin(),a.begin()+500}); f.write(r.slot,a,500,550); m.release_slot(r.slot,a,550,true);

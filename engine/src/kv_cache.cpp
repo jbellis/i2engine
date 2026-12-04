@@ -217,7 +217,8 @@ AcquireResult KvPrefixCacheManager::acquire_slot_for_prompt_hashed(const std::ve
   std::vector<std::pair<int,const void*>> batch; std::vector<std::pair<int,int>> disk_batch;
   for(int n:q.nodes) { auto& node=p.nodes[n]; if(node.gpu<0) { int b=reserved[next++]; if(node.disk>=0) disk_batch.emplace_back(b,node.disk); else batch.emplace_back(b,node.cpu.data()); } }
   if(!batch.empty()) { if(p.op.blocks_h2d_batch) p.op.blocks_h2d_batch(batch); else for(auto [b,ptr]:batch) p.op.block_h2d(b,ptr); }
-  bool ok=disk_batch.empty()||p.op.blocks_disk_to_gpu_batch(disk_batch);
+  bool blocks_ok=disk_batch.empty()||p.op.blocks_disk_to_gpu_batch(disk_batch);
+  bool ok=blocks_ok;
   int partial=(len%32 && q.idle<0)?reserved[next++]:-1;
   if(ok && q.idle<0) {
    if(q.disk_tail>=0) { ok=p.op.tail_disk_to_gpu(slot,q.disk_tail,partial,len%32); if(ok) ++p.counters.disk_tail_restores; }
@@ -225,6 +226,7 @@ AcquireResult KvPrefixCacheManager::acquire_slot_for_prompt_hashed(const std::ve
   }
   if(!ok) {
    for(int n:q.nodes) if(p.nodes[n].gpu>=0) p.unref(n);
+   if(!blocks_ok) for(int n:q.nodes) { auto& node=p.nodes[n]; if(node.disk>=0) { p.disk_remove(n); p.op.disk_free_block(node.disk); node.disk=-1; --p.disk_blocks; } }
    for(int b:reserved) p.free_block(b);
    p.protected_cp=-1; p.protected_nodes.clear(); p.remove_cp(match); p.gc(); p.gc_dirty=false;
    int cold_need=p.blocks(initial);

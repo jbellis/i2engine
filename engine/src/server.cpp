@@ -394,16 +394,22 @@ int run_server(const ServerConfig& config) {
         size_t disk_blocks=static_cast<size_t>((double(config.disk_kv_gb)*1073741824.0)/double(bbytes));
         size_t raw_cpu_blocks=static_cast<size_t>((double(config.cpu_kv_gb)*1024*1024*1024)/double(bbytes));
         size_t raw_cpu_tails=static_cast<size_t>(config.cpu_tail_slots);
+        size_t stage_blocks=(raw_cpu_blocks || disk_blocks)?64:0;
+        if(disk_blocks || config.disk_tail_slots) stage_blocks+=1;
+        size_t usable_cpu_blocks=raw_cpu_blocks>stage_blocks?raw_cpu_blocks-stage_blocks:0;
+        size_t usable_cpu_tails=raw_cpu_tails>1?raw_cpu_tails-1:0;
         size_t inflight_blocks=0,inflight_tails=0;
         std::unique_ptr<DiskKvStore> disk_store;
         if(disk_blocks || config.disk_tail_slots) {
-            if(disk_blocks) inflight_blocks=raw_cpu_blocks>=2?std::clamp<size_t>(raw_cpu_blocks/5,1,512):1;
-            if(config.disk_tail_slots) inflight_tails=raw_cpu_tails>=2?std::clamp<size_t>(raw_cpu_tails/5,1,4):1;
+            if(disk_blocks) inflight_blocks=usable_cpu_blocks>=3?std::clamp<size_t>(usable_cpu_blocks/5,1,512):1;
+            if(config.disk_tail_slots) inflight_tails=usable_cpu_tails>=3?std::clamp<size_t>(usable_cpu_tails/5,1,4):1;
             disk_store=std::make_unique<DiskKvStore>(config.disk_kv_dir,bbytes,disk_blocks,tbytes,config.disk_tail_slots,8,inflight_blocks,inflight_tails);
             CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&guard.part_stage),bbytes,cudaHostAllocPortable));
         }
-        size_t cpu_blocks=raw_cpu_blocks>=2?raw_cpu_blocks-inflight_blocks:raw_cpu_blocks;
-        size_t cpu_tails=raw_cpu_tails>=2?raw_cpu_tails-inflight_tails:raw_cpu_tails;
+        size_t block_write_reserve=disk_blocks?inflight_blocks+1:0;
+        size_t tail_write_reserve=config.disk_tail_slots?inflight_tails+1:0;
+        size_t cpu_blocks=usable_cpu_blocks>block_write_reserve?usable_cpu_blocks-block_write_reserve:0;
+        size_t cpu_tails=usable_cpu_tails>tail_write_reserve?usable_cpu_tails-tail_write_reserve:0;
         if(cpu_blocks || disk_blocks) for(auto& p:guard.disk_stage) CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&p),32*bbytes,cudaHostAllocPortable));
         KvTransferOps ops;
         const bool prof_on = std::getenv("I2M_PROFILE") != nullptr;
@@ -451,10 +457,10 @@ int run_server(const ServerConfig& config) {
         if(disk_store) {
             ops.disk_alloc_block=[&]{return disk_store->alloc_block_slot();};
             ops.disk_free_block=[&](int s){disk_store->free_block_slot(s);};
-            ops.disk_write_block_async=[&](int s,void* p,std::function<void(void*)> release){double t0=prof_on?Prof::now_ms():0; disk_store->write_block_async(s,p,std::move(release)); if(prof_on) prof.disk_wr_q_ms+=Prof::now_ms()-t0;};
+            ops.disk_write_block_async=[&](int s,void* p,std::function<void(void*)> release){double t0=prof_on?Prof::now_ms():0; disk_store->write_block_async(s,p,std::move(release)); if(!cpu_blocks) disk_store->wait_block(s); if(prof_on) prof.disk_wr_q_ms+=Prof::now_ms()-t0;};
             ops.disk_alloc_tail=[&]{return disk_store->alloc_tail_slot();};
             ops.disk_free_tail=[&](int s){disk_store->free_tail_slot(s);};
-            ops.disk_write_tail_async=[&](int s,void* t,void* p,std::function<void(void*)> release){double t0=prof_on?Prof::now_ms():0; tail_copier.wait_if(t); disk_store->write_tail_async(s,t,p,std::move(release)); if(prof_on) prof.disk_wr_q_ms+=Prof::now_ms()-t0;};
+            ops.disk_write_tail_async=[&](int s,void* t,void* p,std::function<void(void*)> release){double t0=prof_on?Prof::now_ms():0; tail_copier.wait_if(t); disk_store->write_tail_async(s,t,p,std::move(release)); if(!cpu_tails) disk_store->wait_tail(s); if(prof_on) prof.disk_wr_q_ms+=Prof::now_ms()-t0;};
             ops.blocks_disk_to_gpu_batch=[&](const std::vector<std::pair<int,int>>& jobs) {
                 double t0=prof_on?Prof::now_ms():0;
                 bool pending=false;
@@ -481,8 +487,9 @@ int run_server(const ServerConfig& config) {
         const int max_ctx = std::min(config.max_context, blocks * 32);
         KvCacheConfig kc; kc.tp_size=config.tp; kc.max_batch=config.max_batch; kc.max_context=max_ctx; kc.num_gpu_blocks=blocks; kc.kv_block_bytes=block_bytes; kc.tail_snapshot_bytes=tail_bytes;
         kc.max_cpu_blocks=cpu_blocks; kc.max_cpu_tail_slots=cpu_tails; kc.max_disk_blocks=disk_blocks; kc.max_disk_tail_slots=config.disk_tail_slots;
-        if(bbytes==tbytes) host_pool.set_max_retained(bbytes,raw_cpu_blocks+raw_cpu_tails);
-        else { host_pool.set_max_retained(bbytes,raw_cpu_blocks); host_pool.set_max_retained(tbytes,raw_cpu_tails); }
+        size_t retain_blocks=cpu_blocks?usable_cpu_blocks:0, retain_tails=cpu_tails?usable_cpu_tails:0;
+        if(bbytes==tbytes) host_pool.set_max_retained(bbytes,retain_blocks+retain_tails);
+        else { host_pool.set_max_retained(bbytes,retain_blocks); host_pool.set_max_retained(tbytes,retain_tails); }
         if(kc.max_cpu_blocks) host_pool.start_prewarm(bbytes,64,kc.max_cpu_blocks);
         KvPrefixCacheManager kv(kc, ops);
         ServerIpc ipc;

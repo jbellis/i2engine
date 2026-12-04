@@ -22,6 +22,8 @@ public:
  void free_tail_slot(int slot);
  void write_block_async(int slot, void* host_buf, std::function<void(void*)> release_fn);
  void write_tail_async(int slot, void* tail_buf, void* part_buf, std::function<void(void*)> release_fn);
+ void wait_block(int slot);
+ void wait_tail(int slot);
  bool read_blocks_batch(const std::vector<std::pair<int, void*>>& jobs);
  bool read_tail(int slot, void* tail_dst, void* part_dst);
 private:
