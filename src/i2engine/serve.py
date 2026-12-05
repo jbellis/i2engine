@@ -672,7 +672,6 @@ def create_app(engine=None, formatter=None, *, engine_socket=None, model_dir=MOD
                                 parts[key].extend(value)
                             else:
                                 parts[key] += value
-            emitted_ids = []
             while True:
                 try:
                     msg = await asyncio.wait_for(queue.get(), timeout=0.1)
@@ -684,6 +683,7 @@ def create_app(engine=None, formatter=None, *, engine_socket=None, model_dir=MOD
                     toks = msg['tokens']
                     if state.router and endpoint:
                         emitted_ids.extend(toks)
+                        endpoint.in_flight_tokens += len(toks)
                     await emit(parser.feed(toks))
                     if parser.stopped:
                         await client.cancel(req_id)
@@ -754,7 +754,7 @@ def create_app(engine=None, formatter=None, *, engine_socket=None, model_dir=MOD
                 if decode_pending:
                     state.router.on_decode_done(endpoint, len(emitted_ids))
                 endpoint.in_flight_reqs -= 1
-                endpoint.in_flight_tokens -= len(prompt)
+                endpoint.in_flight_tokens -= len(prompt) + len(emitted_ids)
             state.active -= 1
 
     app.on_startup.append(startup)

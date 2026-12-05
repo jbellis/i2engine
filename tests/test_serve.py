@@ -756,6 +756,78 @@ def test_unified_router_blends_obs_prefill_rate():
     assert abs(rates[0] - rates[1]) / rates[0] < 0.25
 
 
+def test_in_flight_tokens_tracks_generated_tokens(tmp_path):
+    from i2engine.serve import EngineClient, ReplicaEndpoint, ReplicaRouter
+
+    async def run():
+        fmt = InklingFormatter()
+        gen_ids = fmt.tokenizer.encode('<|content_text|>hello world from decode', add_special_tokens=False).ids
+        end_ids = fmt.tokenizer.encode('<|end_message|><|content_model_end_sampling|>', add_special_tokens=False).ids
+        prompt_len = []
+        mid_decode = asyncio.Event()
+        finish_req = asyncio.Event()
+        fail_second = asyncio.Event()
+        req_count = 0
+
+        async def engine(reader, writer):
+            nonlocal req_count
+            async def send(msg):
+                writer.write((json.dumps(msg) + '\n').encode())
+                await writer.drain()
+            await send({'type': 'ready', 'model': 'test', 'max_context': 4096, 'max_batch': 24, 'gpu_kv_tokens': 4096})
+            while line := await reader.readline():
+                msg = json.loads(line)
+                if msg['type'] == 'submit':
+                    req_count += 1
+                    prompt_len.append(len(msg['tokens']))
+                    await send({'type': 'prefill_done', 'id': msg['id'], 'prompt_tokens': len(msg['tokens']), 'cached_tokens': 0})
+                    await send({'type': 'tokens', 'id': msg['id'], 'tokens': gen_ids})
+                    if req_count == 1:
+                        mid_decode.set()
+                        await finish_req.wait()
+                        await send({'type': 'tokens', 'id': msg['id'], 'tokens': end_ids})
+                        await send({'type': 'done', 'id': msg['id'], 'finish_reason': 'stop',
+                                    'prompt_tokens': len(msg['tokens']), 'cached_tokens': 0,
+                                    'completion_tokens': len(gen_ids) + len(end_ids)})
+                    else:
+                        await fail_second.wait()
+                        await send({'type': 'error', 'id': msg['id'], 'message': 'boom'})
+            writer.close()
+
+        path = str(tmp_path / 'gen.sock')
+        server = await asyncio.start_unix_server(engine, path)
+        ep = ReplicaEndpoint('r0', EngineClient(path))
+        router = ReplicaRouter([ep])
+        try:
+            async with TestClient(TestServer(create_app(router=router, formatter=fmt))) as client:
+                task = asyncio.create_task(client.post('/v1/chat/completions', json={
+                    'model': 'test', 'messages': [{'role': 'user', 'content': 'hi'}], 'stream': False,
+                }))
+                await asyncio.wait_for(mid_decode.wait(), timeout=2)
+                for _ in range(50):
+                    if ep.in_flight_tokens == prompt_len[0] + len(gen_ids):
+                        break
+                    await asyncio.sleep(0.01)
+                assert ep.in_flight_tokens == prompt_len[0] + len(gen_ids)
+                finish_req.set()
+                resp = await task
+                assert resp.status == 200
+                assert ep.in_flight_reqs == 0 and ep.in_flight_tokens == 0
+
+                # Error mid-decode after streaming tokens must still restore in_flight_tokens to 0.
+                fail_second.set()
+                err_resp = await client.post('/v1/chat/completions', json={
+                    'model': 'test', 'messages': [{'role': 'user', 'content': 'hi again'}], 'stream': False,
+                })
+                assert err_resp.status == 503
+                assert ep.in_flight_reqs == 0 and ep.in_flight_tokens == 0
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    asyncio.run(run())
+
+
 def test_engine_tree_size_forwarding():
     from i2engine.serve import EngineSubprocessManager
 
